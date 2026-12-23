@@ -3549,7 +3549,7 @@ static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void)
 }
 
 /* ---- 2/3-thread futex slice pool for the CVBS decoder (cvbs_cfg_t.parfor) ----
- * The decode thread plus up to two helpers, one slice each; how many and which rows: n3_parfor_plan.h.
+ * The decode thread plus up to two helpers. Coherent QUAD shares out rows on demand.
  * The futex completion barrier never spins for long if a helper is preempted. */
 static u8                       g_par_stack[2][65536u] __attribute__((aligned(16)));
 static volatile u32             g_par_kick[2] = { 0u, 0u };
@@ -3560,6 +3560,9 @@ static volatile int             g_par_rows    = 0;
 static volatile cvbs_slice_fn g_par_fn     = NULL;
 static void *volatile           g_par_ctx     = NULL;
 static int                      g_par_ok      = 0;
+static u32 g_bb_quad_iq;          /* USB thread publishes the actual stream route */
+static int g_par_shared;          /* snapshot for this job, published by g_par_kick */
+static int g_par_next __attribute__((aligned(64)));
 
 static void futex_wait(volatile u32 *addr, u32 expected)
 {
@@ -3769,7 +3772,7 @@ static void bb_ring_put(const u8 *src, u32 n)
 }
 
 /* FM flag FM_FLG_IQ_OUT (ODJI_CAP_IQ_MRC): the hook streams int8 (I, Q) pairs (10 MHz QUAD coherent MRC, 20 MHz one
- * antenna pair-averaged), 2 B a 15.36 MSPS sample. They become int8 FM here, on the stream thread, before the ring: g_bb_ring, its holes, the dump
+ * antenna pair-averaged), 2 B a 15.36 MSPS sample. They become int8 FM on the I/Q thread before the ring: g_bb_ring, its holes, the dump
  * and the arrival times all see the same bytes as from the CP's own detector, one byte a sample. The hook's
  * FM_FILL_WORD (gap filler, CP timeout) arrives as runs of (I, Q) = (+127, -128) and leaves as the same number of FM
  * marker bytes; the filter restarts after each run. */
@@ -3869,7 +3872,12 @@ static void iq_demod_samples(const u8 *iq, u32 ns)
         u32 e = i + (f > 0u ? f : 1u);
         const u32 lim = (ns - i > IQ_FM_TILE) ? i + IQ_FM_TILE : ns;
         while (e < lim) {
-            if (iq_is_fill(iq + 2u * e)) {
+            /* Any full run starting in the next 32 samples, or short run
+             * extending to the end, must include sample 31. One non-marker
+             * there rules out the whole window, including across tile edges. */
+            if (lim - e >= IQ_FILL_RUN && !iq_is_fill(iq + 2u * (e + IQ_FILL_RUN - 1u))) {
+                e += IQ_FILL_RUN;
+            } else if (iq_is_fill(iq + 2u * e)) {
                 const u32 r = iq_fill_len(iq + 2u * e, ns - e);
                 if (r >= IQ_FILL_RUN || e + r == ns) break;
                 e += r;
@@ -3907,7 +3915,7 @@ static void bb_ring_push(const u8 *src, u32 n)
 /* Read one epoch's samples (len USB bytes) for a request with FM flags `flags`. */
 static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const struct odji_req *next);
 
-/* I/Q demod thread. The USB thread (Core 0, FIFO 45) only copies I/Q bytes into g_iq_ring; iq_demod_main (Cores 1-2,
+/* I/Q demod thread. The USB thread (Core 0, FIFO 45) only copies I/Q bytes into g_iq_ring; iq_demod_main (Core 0,
  * FIFO 38) runs the stage above (iq_ring_push -> n3_iq_demod_block -> bb_ring_put). With the demodulator on the USB
  * thread a 32 KiB tile could hold the endpoint unread across a 1 ms tick and the hook's ring snapped (bench: 1.3
  * holes/s, 1:1 with AP ring snaps). Single producer (the USB thread), single consumer (the I/Q thread).
@@ -4430,6 +4438,25 @@ static void spec_discard(int fd)
     }
 }
 
+/* USB and I/Q preempt whichever decode thread lands on Core 0. Let the
+ * others take its unstarted rows. A worker owns its scratch ID throughout.
+ * Kick/done publish the job and its results. Only the row claim needs RMW. */
+static void par_run_rows(int total, u32 nhelp, u32 id, cvbs_slice_fn fn, void *ctx)
+{
+    if (!g_par_shared) {
+        int y0, y1;
+        n3_parfor_slice(total, nhelp, id, &y0, &y1);
+        fn(y0, y1, (int)id, ctx);
+        return;
+    }
+    for (;;) {
+        const int y = __atomic_fetch_add(&g_par_next, N3_PARFOR_BATCH, __ATOMIC_RELAXED);
+        if (y >= total) return;
+        const int end = y + N3_PARFOR_BATCH;
+        fn(y, end < total ? end : total, (int)id, ctx);
+    }
+}
+
 static void par_helper_loop(int id)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
@@ -4452,9 +4479,7 @@ static void par_helper_loop(int id)
         u32 nhelp = g_par_active;
         cvbs_slice_fn fn = g_par_fn;
         void *ctx = g_par_ctx;
-        int y0, y1;
-        n3_parfor_slice(total, nhelp, (u32)id + 1u, &y0, &y1);
-        if (fn && y1 > y0) fn(y0, y1, id + 1, ctx);
+        par_run_rows(total, nhelp, (u32)id + 1u, fn, ctx);
         __atomic_store_n(&g_par_done[id], seen, __ATOMIC_RELEASE);
         __asm__ volatile("dmb ish" ::: "memory");
         if (__atomic_load_n(&g_par_waiter, __ATOMIC_ACQUIRE) != 0u) {
@@ -4467,6 +4492,7 @@ static void par_helper_0(void) { par_helper_loop(0); }
 static void par_helper_1(void) { par_helper_loop(1); }
 
 static u32 g_par_calls, g_par_disp, g_par_disp3;   /* telemetry: parfor calls, of them on helpers, on two helpers */
+static u32 g_par_balanced;
 
 /* Slices and helper count: n3_parfor_plan.h. Three threads from 24 rows on (8 rows a slice) when the decode mask
  * has three cores; two on a two-core mask (exp_dec_cores12). Before §40.2 two helpers needed >= 45 rows. */
@@ -4480,6 +4506,11 @@ static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
     }
     g_par_disp++;
     if (nhelp == 2u) g_par_disp3++;
+    g_par_shared = nhelp == 2u && __atomic_load_n(&g_bb_quad_iq, __ATOMIC_RELAXED);
+    if (g_par_shared) {
+        __atomic_store_n(&g_par_next, 0, __ATOMIC_RELAXED);
+        g_par_balanced++;
+    }
     g_par_rows   = total_rows;
     g_par_active = nhelp;
     g_par_fn     = fn;
@@ -4491,9 +4522,7 @@ static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
         __atomic_store_n(&g_par_kick[i], want[i], __ATOMIC_RELEASE);
         futex_wake(&g_par_kick[i], 1u);
     }
-    int c0, c1;
-    n3_parfor_slice(total_rows, nhelp, 0u, &c0, &c1);
-    fn(c0, c1, 0, ctx);
+    par_run_rows(total_rows, nhelp, 0u, fn, ctx);
     for (u32 i = 0u; i < nhelp; i++) {
         u32 spin = 0u;
         while (__atomic_load_n(&g_par_done[i], __ATOMIC_ACQUIRE) != want[i]) {
@@ -4913,6 +4942,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
                 pp = buf_str(pp, " par3="); pp = buf_u64(pp, (u64)g_par_disp3);   /* of them on three threads */
+                pp = buf_str(pp, " bal="); pp = buf_u64(pp, (u64)g_par_balanced);
                 pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, p_ren_us / p_fields);
                 pp = buf_str(pp, " di_us="); pp = buf_u64(pp, g_di_us_acc / p_fields);   /* native rows, per field */
                 pp = buf_str(pp, " arr2buf_us="); pp = buf_u64(pp, p_arr_n ? p_arr_us / p_arr_n : 0ULL);
@@ -6278,6 +6308,7 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_bb_band,  cur_band,        __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ch,    cur_ch,          __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ant,   sel_ant,         __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_quad_iq, sel_ant == ANT_QUAD && (fm_flags & FM_FLG_IQ_OUT), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_chain, asel,            __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_vmode, (u32)cur_vmode,  __ATOMIC_RELEASE);
                 if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode) {
