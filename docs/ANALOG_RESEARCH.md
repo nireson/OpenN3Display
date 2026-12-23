@@ -2575,6 +2575,8 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 **Not proven yet:** picture quality. Everything here ran on goggles without a transmitter only (§41.6, §41.7), which checks timing, starts and lost data only, and there is no raw recording with four live antennas. The quality numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
 
+**Rejected designs:** §41.8. **Where the full research is:** §41.9.
+
 ### 41.1 Causes
 
 | Cause | Evidence |
@@ -2695,3 +2697,50 @@ That branch (`af11a0a`) and this one repair the same weights in different ways. 
 - **CP** 26.3 cycles a sample, about 2,000 samples a job, as before.
 - **DUAL after a live switch** loses blocks on snow as in §41.6 (239 and 288 holes, about 5 a second).
 - **Restored:** all 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.
+
+### 41.8 Considered and rejected (2026-12-22 to 2026-12-23)
+
+Three complete designs were prototyped and scored by two independent reviews, one for picture quality, one for cost and risk. Nothing in this section ran on goggles. The scores are for the Python prototypes, so they differ a little from the finished code in §41.3.
+
+300 random `[MODEL]` scenes, mean picture error against DUAL:
+
+| Design | Median | Worse than DUAL by over 0.3 dB | Largest loss | Verdict |
+|---|---|---|---|---|
+| **A.** Combine on the CP as today, new weights on the AP, DC and angle on the A55 | +5.2 dB | 2 % | -1.5 dB | **built** (§41.2) |
+| A, only the A55 part | +2.3 dB | 28 % | -24.0 dB | not enough alone |
+| **B.** Back to FM per antenna on the CP (`no_iq_mrc`, mode 7) with DUAL's DC tracking and filter | +1.7 dB | 10 % | -5.2 dB | rejected, keep as plan B |
+| **C.** Combine on the A55 | +5.3 dB, one-beam form | under 1 % | -1.0 dB | rejected, parts used in A |
+| Reference-chain weights that track faster (`af11a0a`) | +0.2 dB | 45 % | -25.6 dB | rejected, parts used (§41.7) |
+
+**Why, and what would reopen it:**
+
+- **All four antennas raw to the A55 (C).** 122.9 MB/s over USB, four times the highest rate shown live, and about 111 % of Core 0 `[MODEL]`. The gain over one well-scaled combined stream is 0.1 dB in the median. Still useful as a short bench recording, not as a receiver.
+- **Two combined beams (C).** 61.4 MB/s, and neither hook fits: AP 177 B and CP 12 B over the limit `[OFFLINE]`. Gain over one beam: 0.0 dB in the median. Weighting the two beams again on the A55 adds 0.01 dB at most.
+- **Other formats at 4 bytes a sample (C).** Only the two strongest antennas loses 2.2 to 2.9 dB against two beams at 12 to 30 dB CNR; four antennas at 4 bits loses 0.3 to 4.3 dB `[MODEL]`.
+- **One beam, C's own version.** As good as A, but its hook was never linked and it fell below DUAL after a 12 dB level step in one review. A took over its pull towards the weights in use.
+- **FM per antenna on the CP (B).** Its `[1,1]` filter holds clean pictures near 37 dB. Without the filter it reaches +3.3 dB in the median (5 % of the scenes worse than DUAL), but loses up to 6.8 dB at very low level. The larger version leaves 4 B in the CP hook and changes the angle table DUAL uses. **Plan B:** the version without the filter in QUAD only, if the A55 load turns out too high in flight. Its hook has not been linked.
+- **A larger angle table instead of the FP16 angle.** 128x128 entries cost 1.1 to 1.6 dB on recordings, FP16 0.16 to 0.19 dB `[OFFLINE]`.
+- **DC tracking without memory of earlier DC.** On flat grey near 38 IRE the carrier stands still and the fit follows it: 12 to 18 dB where the shipped paths give 43 to 44 dB `[MODEL]`. Any future tracker needs a prior there.
+- **Making QUAD the default with the A55 part alone.** Better on still pictures, but worse than DUAL in 28 % of the scenes because the weights stay slow.
+
+**Not known for any design:** real behaviour with four live antennas. If a recording shows RX0/RX1 late against ANT2/ANT3, every design loses. At 25 dB CNR, 0.5 / 1.0 sample late, A gives 40.3 / 35.9 dB, B 34.8 / 32.5, C 40.4 / 35.4, DUAL 34.8 `[MODEL]`, and raw streaming does not help. The remedy to try would be an alignment step on the CP.
+
+### 41.9 Where the research is
+
+Section 41 is the summary. The full material (about 285 MB) is **outside the repository, on the maintainer's PC only**:
+
+`C:\Development\OpenN3Display-quad-research-2026-12`
+
+| Start here | For |
+|---|---|
+| `README.md` | Index of every folder, and what to change before rerunning a script |
+| `findings/1_history_and_maps.md` | What had been tried with QUAD before |
+| `findings/2_verification.md` | How each cause in §41.1 was checked |
+| `findings/3_design_comparison.md`, `d1`, `d2`, `d3`, `j1`, `j2` | §41.8: designs, prototypes, both reviews |
+| `findings/4_build_and_review.md`, `build_2026-12-23` | §41.2 to §41.4 |
+| `findings/5_merge_review.md`, `merge_2026-12-23` | §41.7: scores, review, the hook binary that ran |
+| `goggles_run_2026-12-23`, `goggles_run2_2026-12-23` | Raw logs of §41.6 and §41.7 |
+| `goggles_backup_2026-12-23` | The goggles' files before the first session |
+| `recordings_rx4_live` | The radio recordings (the originals are in the git-ignored `build/overnight/rx4_live`) |
+
+The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sections 41.1 to 41.8 are what is left of it.
