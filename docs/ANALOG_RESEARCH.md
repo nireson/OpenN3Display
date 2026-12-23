@@ -2571,9 +2571,9 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 - `build_userspace.ps1` (NDK r26): `s2_sdr_daemon` `6b017b15…`, `n3_analog_disp` `3ab56c5f…`. `n3_lk_load` and `mod_n3_menu.so` rebuilt byte-identical. `analog.stamp` and `device/prebuilt/analog/SHA256SUMS.txt` updated. M7 hooks untouched.
 - pytest: the targeted suites (`test_iq_mrc`, `test_iq_thread`, `test_atan2_lut`, `test_radio_halt`, `test_goal4_exp_flags`, `test_phase1b_wiring`, `test_wave2_hardening`, `test_exp_vsync_race`, `test_parfor_plan`) 159 passed; `test_analog_native` (every native C suite, golden CVBS hashes included), `test_licenses` and `test_manifest_integrity` 62 passed. Full suite (`pytest tests`): **1430 passed**.
 
-## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23, PC only)
+## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23)
 
-**Not proven yet:** nothing in this section has run on goggles, and there is no raw recording with four live antennas. The numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). Cycle counts come from `llvm-mca` and an instruction model. The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
+**Not proven yet:** picture quality. Everything here ran on goggles once without a transmitter (§41.6), which checks timing, starts and lost data only, and there is no raw recording with four live antennas. The quality numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
 
 ### 41.1 Causes
 
@@ -2612,18 +2612,40 @@ Picture error against an ideal detector, in dB below 100 IRE (higher is better),
 | Variant hook, no flag file | +2.4 / +2.0 dB | 16 % / 30 % | -11.4 dB |
 | **Variant hook + `exp_iq_dc`** | **+4.5 / +7.8 dB** | **2.3 % / 2.9 %** | **-4.5 dB** |
 
-- **14 bench recordings at three levels** `[OFFLINE]`, together with 211 fixed `[MODEL]` cases: both parts together are never below DUAL (295 scores, smallest gain +0.4 / +2.4 dB). The recordings `m1` and `m3` could not be scored. All recordings are still scenes with two live antennas, so they show the DC and angle gain and say nothing about four antennas or fading.
+- **14 bench recordings at three levels** `[OFFLINE]`, together with 211 fixed `[MODEL]` cases: both parts together are never below DUAL (295 scores, smallest gain +0.4 / +2.4 dB). The recordings `m1` and `m3` could not be scored: the files are empty (0 bytes). All recordings are still scenes with two live antennas, so they show the DC and angle gain and say nothing about four antennas or fading.
 - **Where it still loses:** strongest chain at a few codes (DUAL reads 12-bit samples, QUAD int8), and flat grey at low CNR with both RX antennas dead. With the strongest chain at 12 codes or more, 0.9 % of the scenes are worse than DUAL in the mean, by 0.9 dB at most.
+- **At the block length the goggles use** (about 2,000 samples a CP job, §41.6), the 445 scenes with 2,048-sample jobs give: shipped QUAD -2.0 / -3.0 dB, worse than DUAL in 59 % / 72 %; both parts together +4.6 / +8.0 dB, worse in 2.7 % / 3.8 %, largest loss -4.5 dB.
 - **`exp_iq_dc` alone is not a reason to prefer QUAD.** It repairs still pictures, not slow weights.
 
 ### 41.4 Cost and open risks
 
-- **A55** `[MODEL]`: ordinary block 31 to 32 cycles a sample against 33.5 for the old detector. A block with a full step search takes 65 to 71, above the 58.6 that the 75 % budget allows on average, but at two steps per ms such blocks are rare. The I/Q ring (34 ms) absorbs them. Watch `iqpk_kb`, `iqdrop` and `rtdrop`.
+- **A55** `[LIVE]`, a test program on the goggles' processor with the real detector code: 27 to 29 ns a sample (32 to 35 cycles at 1.2 GHz) against 18 to 19 ns (22 cycles) for the old detector, so about 1.5 times the cost. The worst synthetic input took 39 to 41 ns (46 to 49 cycles). The 75 % budget allows 48.8 ns (58.6 cycles). The earlier `llvm-mca` figures (31 to 32 against 33.5) were wrong for the old detector. Load in a running receiver: §41.6.
 - **AP** `[MODEL]`: +1.2 us a job at 2,048 samples, +5.8 us at 512.
-- **Job length** `[ASSUMPTION]`: all smoothing in the hook is per job, and the model gives jobs of 800 to 1,400 samples. Measure it first.
+- **Job length** `[LIVE]`: 1,970 to 2,020 samples on average, limit 2,048. The model had assumed 800 to 1,400. All smoothing in the hook is per job.
 - **Gain loop** `[CODE]`: after a gain step the shipped QUAD hook reports level 0, the variant the real level. The gain may settle differently.
-- **FP16 path:** the per-sample NEON code was checked against the plain C path through a C model of the intrinsics. No AArch64 CPU has run it.
+- **FP16 path** `[LIVE]`: on the goggles' A55 the detector gave the PC's plain C output for 26 inputs (recordings, model scenes, noise, full scale, zeros): same byte counts, and 5 bytes of about 3.5 million differ, each by 1.
 
 ### 41.5 Tests
 
 `tests/test_iq_dc.py` (detector, split invariance, marker positions, flag off = same bytes), `tests/test_quad_pi.py` (weights, DC restart, scale, overflow bounds, size, default build identity, flag bit), `tests/test_parfor_plan.py`, `tests/test_iq_mrc.py`. Full suite: **1529 passed**.
+
+### 41.6 On goggles without a transmitter (2026-12-23)
+
+`[LIVE]`, one N3 on a cable, `A1 5865 MHz`, 10 MHz, one boot. The daemons were bench builds of `9f0dbc8` ("shipped") and of this branch ("new") that also print their counters. The last cold start used the daemon in `device/prebuilt/analog`. Snow has no sync, so `[perf]` never prints and nothing here is about picture quality, `dec_us` or `bal=`.
+
+| Run | I/Q thread, % of Core 0 | USB reader, % of Core 0 | Lost data | Largest I/Q backlog |
+|---|---|---|---|---|
+| Shipped daemon and hook | 44 | 13 | 0 | 88 KiB of 1,024 |
+| New daemon, no flag file, shipped hook | 35 | 14 | 0 | 88 KiB |
+| New daemon, no flag file, variant hook | 35 | 14 | 0 | 136 KiB |
+| `exp_iq_dc`, shipped hook | 48 | 14 | 0 | 168 KiB |
+| **`exp_iq_dc`, variant hook** | **48** | **14** | **0** | **134 KiB** |
+| **The same for 10 minutes** | **48** | **14** | **0** | **102 KiB** |
+
+- "Lost data" is dropped I/Q pushes, holes, ring overruns in the radio and lost real-time priority, all 0. The other runs lasted 40 to 70 s. The I/Q thread may use 75 %.
+- With the old detector the new daemon needs 35 %, the shipped one 44 %. The reason was not looked up.
+- **The two parts agree:** the last word of `readmem 61180970 84` was 0 with the flag file and 1 without.
+- **CP** `[LIVE]`: 26.3 cycles a sample, the same with both AP hooks.
+- **Starts:** all 14 reached QUAD4R streaming. In 5 of them (shipped 2 of 3, new 3 of 11) the first request failed once with `site=5`, `0xe0000006`, and the daemon recovered by itself before the first picture. It is not new, but it is not solved.
+- **DUAL after a live switch from QUAD loses blocks on snow, with the shipped files too:** 140 holes in 30 s (shipped) and 170 (new), about 5 a second, together with ring overruns in the radio (`611ff06c`: 168 and 207). QUAD had none. Earlier runs with a picture had `holes=0` in steady DUAL (§37.5). Not explained. Check `holes=` in DUAL with a transmitter, also after a start directly in DUAL.
+- **Restored:** the 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.
