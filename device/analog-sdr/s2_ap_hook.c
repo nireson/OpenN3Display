@@ -2196,6 +2196,10 @@ static __attribute__((noinline)) void quad_dc_probe(const uint32_t *src, uint32_
     *out_ma = max_ma;
 }
 
+#ifdef ODJI_QUAD_PI                 /* opt-in variant, build_hooks.ps1 -QuadPi; never the shipped hook.
+                                     * quad_dc_probe() has no caller then and is not in the binary */
+#include "s2_quad_pi.h"
+#else
 /* FM flag FM_FLG_IQ_OUT: coherent 4-antenna MRC weights (sdr/n3_mrc4_iq.h) on the same 8 B slots and the negated
  * DC of quad_dc_probe(). Smoothed across chunks and epochs; cold_seed (g_cp_need_reseed: cold arm, gain change)
  * restarts power, reference chain and correlation from this chunk alone. Updated on a cold seed, before the first
@@ -2210,17 +2214,23 @@ static __attribute__((noinline)) void mrc4_iq_weights(const uint32_t *src, uint3
     n3_mrc4_update_weights(&g_mrc4, src, n_slots, dc, cold_seed);
 }
 
+#endif /* ODJI_QUAD_PI */
+
 /* CP_OP_MRC4_IQ_15M parameters, 8 words from seg[0][0] (s2_cp_offload.h): [0..3] = negated DC, [4..7] =
  * {Wr01, Wi01, Wr23, Wi23} in Q8, both as packed int16 lanes. QUAD runs at 15.36 MSPS only (10 MHz), so the
  * words go over as they are. Call only after the job that read seg[] last is done. */
 static __attribute__((noinline)) void mrc4_iq_load(cp_ctrl_t *cpc, const uint32_t dc[4], uint32_t qma)
 {
     volatile uint32_t *pw = &cpc->seg[0][0];
+#ifdef ODJI_QUAD_PI
+    for (uint32_t i = 0u; i < 8u; i++) pw[i] = dc[i];   /* g_pi.w.par: DC, then weights */
+#else
     const uint32_t w[4] = { g_mrc4.wr[0], g_mrc4.wi[0], g_mrc4.wr[1], g_mrc4.wi[1] };
     for (uint32_t i = 0u; i < 4u; i++) {
         pw[i]      = dc[i];
         pw[4u + i] = w[i];
     }
+#endif
     cpc->seg_ma = qma;
     cpc->n_seg  = 0u;
 }
@@ -2452,7 +2462,11 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             (void)cp_exec_job(CP_OP_RESET_STATE, 0u, 0u, 0u, 0u, 1u, NULL);
             g_cp_need_reseed = 1u;
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+#ifdef ODJI_QUAD_PI
+            g_pi.w.nb = 0;
+#else
             g_mrc4.seeded = 0u;
+#endif
 #endif
         }
 #endif
@@ -2507,9 +2521,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 if (quad_mrc) {
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
                     /* 0x00103100 + 0x0f packs 4 x int8 I/Q into 8 B/sample (122.88 MB/s), the stride of AUTO */
+#ifdef ODJI_QUAD_PI
+                    init_mean_abs = quad_pi_probe(psrc, 256u, QUAD_PI_COLD);
+#else
                     uint32_t qdc[4], qma;
                     quad_dc_probe(psrc, 256u, 1, qdc, &qma);
                     init_mean_abs = qma;
+#endif
 #endif
                 } else if (dual_mrc) {
                     dup2 = detect_dual_dup2(psrc);
@@ -2846,11 +2864,17 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 const uint32_t fit_c0 = DWT_CYCCNT_REG;
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
                 if (quad_mrc) {
+#ifdef ODJI_QUAD_PI                 /* the DC words and, for I/Q, the weights */
+                    const uint32_t *const qdc = g_pi.w.par;
+                    const uint32_t qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed |
+                                                       (iq_out ? QUAD_PI_IQ | ((flags >> 16) & QUAD_PI_SLOW) : 0u));
+#else
                     uint32_t qdc[4], qma;
                     /* 15.36 MSPS only: one 8 B slot per output sample */
                     quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);
                     /* AGC gain steps move CH0 and CH1 together: keep smoothed MRC weights across gain steps. */
                     if (iq_out) mrc4_iq_weights(chunk_src, take, qdc, 0);
+#endif
                     if (!cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)) { dma_frozen = 1; break; }
                     if (iq_out) {
                         mrc4_iq_load(cpc, qdc, qma);

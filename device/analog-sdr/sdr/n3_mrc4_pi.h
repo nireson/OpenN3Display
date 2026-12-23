@@ -1,0 +1,149 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * n3_mrc4_pi.h - coherent 4-antenna weights that follow fading: one step of the power method per job, on
+ * differences of nearby samples, and one common scale that fills the int8 I/Q the CP sends.
+ *
+ * Only in the opt-in AP hook variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi) and its host tests. The shipped hook
+ * uses n3_mrc4_iq.h. The CP kernel (CP_OP_MRC4_IQ_15M) is the same for both. Not run on goggles.
+ *
+ *   d_k,c = z_c(probe 2k) - z_c(probe 2k + 1)     5 or 8 samples apart: the DC offset of the chain cancels
+ *   y_k   = sum_c u_c d_k,c                       the combiner output for that difference
+ *   s_c   = sum_k y_k conj(d_k,c) + nb / 256 / 2^N3_PI_PULL u_c
+ *   u_c   = 256 s_c / sum_c |s_c|
+ * s is (sample covariance) x u, so one step lands on the channel vector, which is the MRC weight, to within
+ * noise / signal. There is no reference chain and s keeps the phase of the output, so nothing steps when the strongest
+ * chain changes. nb is the usual size of s: the pull towards the weights in use is 1/16 of a normal job, and holds the
+ * weights in a job whose carrier stands still (flat picture at the receive centre), where the differences are noise.
+ *
+ * Scale: the held peak of the combined probes goes to N3_PI_PEAK codes. It stays while the peak comes out between
+ * N3_PI_LOW and N3_PI_HIGH, so a still scene keeps one scale. Above it drops at once. Below it rises, slowly: a step
+ * is 1 dB, but the held peak falls by 1/32 (0.27 dB) a job and only a fallen peak allows the next step. After a drop of
+ * 6, 10 or 12 dB the output is back at N3_PI_LOW after about 18, 34 and 38 jobs (2 to 5 ms at 2048 samples a job).
+ * That costs little: a scale without any hold gained nothing at 20 dB CNR and at most 0.5 dB noise-free after 6 and
+ * 10 dB (OFFLINE model).
+ * N3_PI_GMAX is 4x because 4x already leaves the ring's own int8 steps as the larger rounding error, and a larger
+ * scale has to drop in one big step when the level rises. In the model (OFFLINE) such a step cost one bad line after
+ * a 12 dB rise at 24x, and none of that size at 4x.
+ *
+ * Bounds, for any ring content (int8) and DC words within +-256 codes (dcf_pack): the magnitude estimate is never
+ * short, so sum |u| <= 256. |d| <= 5770 (1/16 code), |y| <= 1443 after the shift, |s_c| <= 1.0e8, norm and nb
+ * <= 4.8e8: all inside int32. Weights are at most 256 x 4 = 1024 in Q8, so int16 holds them. The CP kernel sums
+ * sum |w| |v| <= 1024 x 384 x 1.42 = 5.6e5 in 32 bits, shifts by 8 and saturates to int8.
+ */
+#ifndef N3_MRC4_PI_H
+#define N3_MRC4_PI_H
+
+#include <stdint.h>
+#include "s2_dcf.h"      /* dcf_sub */
+
+#define N3_PI_PROBES 24u          /* 12 differences a job; also the peak for the scale */
+#define N3_PI_ID     0x31495051u  /* 'QPI1' */
+#define N3_PI_PEAK   104          /* codes: largest |I| or |Q| of the combined probes after the scale */
+#define N3_PI_HIGH   116
+#define N3_PI_LOW    84
+#define N3_PI_GMAX   (4 * 256)    /* Q8 */
+#define N3_PI_PULL   4
+
+typedef struct {
+    uint32_t id;       /* N3_PI_ID, set by the first QUAD job */
+    uint32_t par[8];   /* the CP's 8 words: negated DC in codes {I01, Q01, I23, Q23}, then u x gain in Q8
+                        * {Wr01, Wi01, Wr23, Wi23}, packed int16 pairs */
+    uint32_t dc[4];    /* the same DC per chain, not negated, I | Q << 16 in 1/16 code */
+    uint32_t u[4];     /* weights per chain, Re | Im << 16, sum |u| = 256 */
+    int32_t  gain;     /* Q8; 0 = take the target at once */
+    int32_t  peak;     /* held peak of the combined probes before the scale, 1/8 code */
+    int32_t  nb;       /* usual size of s; 0 = no weights yet: start from equal ones */
+} n3_mrc4_pi_t;
+
+typedef int16_t __attribute__((may_alias)) n3_pi_i16;
+
+#if defined(__ARM_FEATURE_DSP)
+#define N3_PI_MAC(name, op) static inline int32_t name(int32_t s, uint32_t a, uint32_t b) \
+{ int32_t r; __asm__(op " %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
+N3_PI_MAC(n3_pi_add,  "smlad")     /* s + a.lo b.lo + a.hi b.hi */
+N3_PI_MAC(n3_pi_sub,  "smlsd")     /* s + a.lo b.lo - a.hi b.hi */
+N3_PI_MAC(n3_pi_addx, "smladx")    /* s + a.lo b.hi + a.hi b.lo */
+N3_PI_MAC(n3_pi_subx, "smlsdx")    /* s + a.lo b.hi - a.hi b.lo */
+#else
+#define N3_PI_LO(a) ((int32_t)(int16_t)(a))
+#define N3_PI_HI(a) ((int32_t)(a) >> 16)
+static inline int32_t n3_pi_add(int32_t s, uint32_t a, uint32_t b)
+{ return s + N3_PI_LO(a) * N3_PI_LO(b) + N3_PI_HI(a) * N3_PI_HI(b); }
+static inline int32_t n3_pi_sub(int32_t s, uint32_t a, uint32_t b)
+{ return s + N3_PI_LO(a) * N3_PI_LO(b) - N3_PI_HI(a) * N3_PI_HI(b); }
+static inline int32_t n3_pi_addx(int32_t s, uint32_t a, uint32_t b)
+{ return s + N3_PI_LO(a) * N3_PI_HI(b) + N3_PI_HI(a) * N3_PI_LO(b); }
+static inline int32_t n3_pi_subx(int32_t s, uint32_t a, uint32_t b)
+{ return s + N3_PI_LO(a) * N3_PI_HI(b) - N3_PI_HI(a) * N3_PI_LO(b); }
+#endif
+
+static inline int32_t n3_pi_abs(int32_t v) { return v < 0 ? -v : v; }
+
+/* z[c][k]: the probes of chain c, int16 I | Q << 16 at 16x the ring's int8. Probes 2k and 2k + 1 are a pair.
+ * st->par[0..3] and st->dc[] hold the DC of this job. */
+static __attribute__((noinline)) void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROBES])
+{
+    uint32_t *const u = st->u;
+    uint32_t rounds = 1u;
+    if (st->nb == 0) {                                /* equal weights, then a few steps on the first job */
+        for (uint32_t c = 0u; c < 4u; c++) u[c] = 64u;
+        rounds = 4u;
+    }
+    do {
+        int32_t s[8], norm = 0;
+        for (uint32_t c = 0u; c < 4u; c++) {
+            s[2u * c]      = ((st->nb >> 8) * (int16_t)u[c]) >> N3_PI_PULL;
+            s[2u * c + 1u] = ((st->nb >> 8) * ((int32_t)u[c] >> 16)) >> N3_PI_PULL;
+        }
+        for (uint32_t k = 0u; k < N3_PI_PROBES; k += 2u) {
+            uint32_t d[4];
+            int32_t yr = 0, yi = 0;
+            for (uint32_t c = 0u; c < 4u; c++) {
+                d[c] = dcf_sub(z[c][k], z[c][k + 1u]);
+                yr = n3_pi_sub(yr, u[c], d[c]);
+                yi = n3_pi_addx(yi, u[c], d[c]);
+            }
+            const uint32_t y = ((uint32_t)(yr >> 10) & 0xffffu) | ((uint32_t)(yi >> 10) << 16);
+            for (uint32_t c = 0u; c < 4u; c++) {
+                s[2u * c]      = n3_pi_add(s[2u * c], y, d[c]);
+                s[2u * c + 1u] = n3_pi_subx(s[2u * c + 1u], d[c], y);
+            }
+        }
+        for (uint32_t c = 0u; c < 4u; c++) {
+            const int32_t ar = n3_pi_abs(s[2u * c]), ai = n3_pi_abs(s[2u * c + 1u]);
+            norm += (ar > ai) ? (ar + (ai >> 1)) : (ai + (ar >> 1));
+        }
+        st->nb += (norm - st->nb) >> 3;
+        if (norm < 512) break;                        /* nothing received: keep the weights */
+        uint32_t q = 0u;
+        while (norm > 0x3fffff) { norm >>= 1; q++; }
+        for (uint32_t i = 0u; i < 8u; i++) ((n3_pi_i16 *)u)[i] = (int16_t)(((s[i] >> q) * 256) / norm);
+    } while (--rounds);
+
+    int32_t gain = st->gain, pk = gain ? st->peak - (st->peak >> 5) : 0;
+    for (uint32_t k = 0u; k < N3_PI_PROBES; k++) {
+        int32_t yr = 0, yi = 0;
+        for (uint32_t c = 0u; c < 4u; c++) {
+            const uint32_t d = dcf_sub(z[c][k], st->dc[c]);
+            yr = n3_pi_sub(yr, u[c], d);
+            yi = n3_pi_addx(yi, u[c], d);
+        }
+        yr = n3_pi_abs(yr >> 9);
+        yi = n3_pi_abs(yi >> 9);
+        if (yr > pk) pk = yr;
+        if (yi > pk) pk = yi;
+    }
+    st->peak = pk;
+    const int32_t out = (pk * gain) >> 11;            /* codes the peak comes out at with the scale in use */
+    if (gain == 0 || out > N3_PI_HIGH) gain = (N3_PI_PEAK << 11) / (pk + 1);
+    else if (out < N3_PI_LOW) gain += (gain >> 3) + 1;
+    if (gain > N3_PI_GMAX) gain = N3_PI_GMAX;
+    st->gain = gain;
+    for (uint32_t c = 0u; c < 4u; c++) {
+        n3_pi_i16 *const w = (n3_pi_i16 *)&st->par[4] + c + (c & 2u);
+        w[0] = (int16_t)(((int16_t)u[c] * gain) >> 8);
+        w[2] = (int16_t)((((int32_t)u[c] >> 16) * gain) >> 8);
+    }
+}
+
+#endif /* N3_MRC4_PI_H */

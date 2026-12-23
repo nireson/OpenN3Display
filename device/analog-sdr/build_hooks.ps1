@@ -12,13 +12,20 @@
 # Install both at once from PowerShell (powershell -File cannot pass a list):
 #   ./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3
 #
+# -QuadPi builds the opt-in AP hook variant with fast QUAD weights (-DODJI_QUAD_PI, s2_quad_pi.h) to
+# build/hooks/s2_ap_hook_quadpi.bin and nothing else. It works with either A55 detector: the daemon says in each
+# request which one runs. Bench build, never run on goggles so far: -Install refuses to go with it, and no name in
+# -Install stands for it.
+#
 # Flags follow the AnalG3N/analog-n3 sdr/build.sh hook recipe. The N3 AP hook needs
 # -DENABLE_CP_OFFLOAD (CP offload + RFIC gain path) and -I sdr (s2_cp_offload.h).
 param(
     [ValidateSet('s2_ap_hook', 's2_cp_hook_n3')]
-    [string[]]$Install = @()
+    [string[]]$Install = @(),
+    [switch]$QuadPi
 )
 $ErrorActionPreference = 'Stop'
+if ($QuadPi -and $Install) { throw '-QuadPi is a bench build and cannot be installed over the shipped hooks.' }
 
 $gcc = Get-Command 'arm-none-eabi-gcc.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $gcc) {
@@ -43,6 +50,11 @@ try {
         @{ Name = 's2_ap_hook';    Src = "$d/s2_ap_hook.c";    Ld = "$d/s2_ap_hook.ld";    Extra = @('-DENABLE_CP_OFFLOAD'); Entry = 'odji_omc_hook' },
         @{ Name = 's2_cp_hook_n3'; Src = "$d/s2_cp_hook_n3.c"; Ld = "$d/s2_cp_hook_n3.ld"; Extra = @();                       Entry = $null }
     )
+    if ($QuadPi) {
+        $hooks = @(
+            @{ Name = 's2_ap_hook_quadpi'; Src = "$d/s2_ap_hook.c"; Ld = "$d/s2_ap_hook.ld"; Extra = @('-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_PI'); Entry = 'odji_omc_hook' }
+        )
+    }
     foreach ($h in $hooks) {
         $elf = "$out/$($h.Name).elf"
         $binf = "$out/$($h.Name).bin"
@@ -54,9 +66,14 @@ try {
         if (($syms | Select-String -Pattern '__aeabi_' -Quiet)) { throw "$($h.Name) needs libgcc helpers (64-bit division?)" }
         if ($h.Entry -and -not ($syms | Select-String -Pattern " T $($h.Entry)$" -Quiet)) { throw "$($h.Name): entry $($h.Entry) missing" }
         $sha = (Get-FileHash $binf -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Host ("{0,-16} {1,6} B  {2}" -f "$($h.Name).bin", (Get-Item $binf).Length, $sha)
+        Write-Host ("{0,-22} {1,6} B  {2}" -f "$($h.Name).bin", (Get-Item $binf).Length, $sha)
     }
 
+    if ($QuadPi) {
+        Write-Host 'Bench variant built into build/hooks/ only. device/prebuilt/analog/ unchanged.'
+        Write-Host 'Full effect only with /data/local/tmp/odji/exp_iq_dc, made before the daemon starts.'
+        return
+    }
     if (-not $Install) {
         Write-Host 'Built into build/hooks/ only. device/prebuilt/analog/ unchanged (pass -Install <hook> after a bench check).'
         return
