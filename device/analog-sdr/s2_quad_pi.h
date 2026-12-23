@@ -2,7 +2,6 @@
 /*
  * s2_quad_pi.h - QUAD probe, per-chain DC and weights of the opt-in AP hook variant (-DODJI_QUAD_PI). Included by
  * s2_ap_hook.c in place of mrc4_iq_weights(); replaces quad_dc_probe() too. Also built by tests/test_quad_pi.py.
- * Not run on goggles.
  *
  * One set of 24 ring reads a job serves the gain loop, the DC and the weights (n3_mrc4_pi.h).
  *   Coherent I/Q: 12 pairs over the whole job. The CP subtracts a slow DC per chain, 1/16 a job, whose words move only
@@ -29,13 +28,18 @@
  * short for 12 pairs leaves the cold seed to the next one.
  *
  * All smoothing is per job, here and in n3_mrc4_pi.h, and jobs are not all 2048 samples: the read loop waits for 4096
- * only while a CP job runs and takes any backlog of 512 or more once the CP is free. A model of the loop gives a median
- * of 800 to 1400 samples, so the time constants are up to 3 times shorter than with full jobs. Not measured on goggles.
+ * only while a CP job runs and takes any backlog of 512 or more once the CP is free. On goggles the jobs came out at
+ * about 2,000 samples (docs/ANALOG_RESEARCH.md 41.6), 0.13 ms each.
+ *
+ * Noise of each chain (g_pi.noise, for the weights): from the same probes, see quad_pi_probe(). It rises by 1/8 of the
+ * difference a job and falls by 1/32, so a chain with interference that comes and goes stays marked. It starts at 2^15
+ * for all: without that the first 1 to 7 jobs of a stream gave up to a third of the signal away (host tests).
  *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
- *   readmem 61180970 84    N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the last word is
- *                          fast_dc (1 = fast DC in the last job). The shipped hook keeps the power of chain 0 (g_mrc4)
+ *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
+ *                          last word is fast_dc (1 = fast DC in the last job). The shipped hook keeps the power of chain 0 (g_mrc4)
  *                          at that address, which never gets that large.
+ *   readmem 611809e8 10    (16 bytes) noise of RX0, RX1, ANT2, ANT3; all alike within 2x = no chain is turned down.
  */
 #ifndef S2_QUAD_PI_H
 #define S2_QUAD_PI_H
@@ -48,22 +52,27 @@
 #define QUAD_PI_FAR  6144     /* 6 x mean_abs = 3.8 carrier radii, Q10: a DC further off is found from the mean */
 #define QUAD_PI_TRIES 4u      /* jobs in a row without a fit after a cold seed before dcf_fit() takes the mean */
 
-static struct {
+static struct quad_pi {
     n3_mrc4_pi_t w;           /* +0x00; w.id is the word the PC reads */
     uint32_t fast_dc;         /* +0x50: the last job had fast DC words (report only) */
     uint32_t cold;            /* a cold seed waits for a job long enough */
     int32_t  slow[8];         /* smoothed DC, codes in Q14, I and Q of each chain */
+    int32_t  noise[4];        /* smoothed noise power of each chain */
 } g_pi;
 
 /* Fills g_pi.w.par, the CP's parameter words, for the job about to be submitted. Returns the largest mean_abs of the
  * four chains: what the shipped quad_dc_probe() puts in *out_ma. */
-static __attribute__((noinline)) uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t mode)
+N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t mode)
 {
     uint32_t z[4][N3_PI_PROBES];
+    struct quad_pi *pi = &g_pi;
+#if defined(__ARM_FEATURE_DSP)
+    __asm__("" : "+r"(pi));                           /* one base register: short load and store forms */
+#endif
     uint32_t n, pitch = 80u, spans = 10u;             /* mode 7: pairs 5 samples apart, one every 80 */
-    mode |= g_pi.cold;
+    mode |= pi->cold;
     const uint32_t fast = !(mode & QUAD_PI_SLOW);
-    g_pi.fast_dc = fast;
+    pi->fast_dc = fast;
     if (mode) {
         pitch = n_samps / 12u;
         spans = 13u;                                  /* 5 and 8 samples apart, in turn */
@@ -87,39 +96,51 @@ static __attribute__((noinline)) uint32_t quad_pi_probe(const uint32_t *src, uin
         if (k & 1u) { src += 2u * (pitch - span); span = spans - span; }
         else src += 2u * span;
     }
-    const uint32_t cold = n ? (mode & QUAD_PI_COLD) : 0u;
-    g_pi.cold = (mode & QUAD_PI_COLD) ^ cold;
+    uint32_t cold = mode & QUAD_PI_COLD;
+    pi->cold = 0u;
+    if (!n) { pi->cold = cold; cold = 0u; }
     uint32_t max_ma = 0u;
     for (uint32_t c = 0u; c < 4u; c++) {
         int32_t *const q = &g_qdc.dc_q10[2u * c];
         if (cold) {
             int32_t si = 0, sq = 0;
-            for (uint32_t k = 0u; k < n; k++) { si += (int16_t)z[c][k]; sq += (int32_t)z[c][k] >> 16; }
-            si = si * 128 / 3;                        /* / 24 probes * 1024 */
-            sq = sq * 128 / 3;
+            for (uint32_t k = n; k--;) { si += (int16_t)z[c][k]; sq += (int32_t)z[c][k] >> 16; }
+            si *= 43;                                 /* / 24 probes * 1024, to 1 % */
+            sq *= 43;
             const int32_t far = (int32_t)(g_qdc.ma[c] * QUAD_PI_FAR);
             if (n3_pi_abs(si - q[0]) > far || n3_pi_abs(sq - q[1]) > far) { q[0] = si; q[1] = sq; }
             g_qdc.ma[c] = 0u;
             g_qdc.idle[c] = DCF_IDLE - QUAD_PI_TRIES;
-            g_pi.w.gain = 0;
+            pi->w.gain = pi->w.peak = 0;
         }
         const uint32_t d = dcf_fit(z[c], n, &q[0], &q[1], &g_qdc.ma[c], &g_qdc.idle[c]);
         if (g_qdc.ma[c] > max_ma) max_ma = g_qdc.ma[c];
+        /* How noisy the chain is, whatever its level: a carrier's envelope is flat, so the difference of the two
+         * probes of a pair is noise. (sum |p0 - p1|)^2 / sum p, p = power, is ~7,900 x the noise power in codes^2. */
+        uint32_t m = 256u, v = 512u, last = 0u;
+        for (uint32_t k = n; k--;) {
+            const uint32_t p = dcf_sq(dcf_sub(z[c][k], d));
+            m += p;
+            if (!(k & 1u)) v += (uint32_t)n3_pi_abs((int32_t)(p - last));
+            last = p;
+        }
+        int32_t nz = pi->noise[c];
+        if (!nz) nz = 1 << 15;                        /* first job: all alike, 24 probes say little */
+        const int32_t e = (int32_t)((v >> 8) * (v / (m >> 8))) - nz;
+        pi->noise[c] = nz + 16 + (e >> (e > 0 ? 3 : 5));
         for (uint32_t i = 0u; i < 2u; i++) {
             const int32_t f = (i ? (int32_t)d >> 16 : (int16_t)d) * 1024;
-            int32_t *const s = &g_pi.slow[2u * c + i];
-            n3_pi_i16 *const h = (n3_pi_i16 *)&g_pi.w.dc[c] + i;       /* the DC in use, 1/16 code */
+            int32_t *const s = &pi->slow[2u * c + i];
+            n3_pi_i16 *const h = (n3_pi_i16 *)&pi->w.dc[c] + i;       /* the DC in use, 1/16 code */
             *s += (f - *s) >> 4;
-            const int32_t e = *s - *h * 1024;
             if (cold || fast) *s = f;
-            else if (e <= QUAD_PI_BAND && e >= -QUAD_PI_BAND) continue;
-            const int32_t v = (*s + 8192) >> 14;      /* whole codes */
-            *h = (int16_t)(v * 16);
-            ((n3_pi_i16 *)g_pi.w.par)[c + (c & 2u) + 2u * i] = (int16_t)-v;
+            else if (n3_pi_abs(*s - *h * 1024) <= QUAD_PI_BAND) continue;
+            *h = (int16_t)(((*s + 8192) >> 14) * 16); /* whole codes */
         }
     }
-    g_pi.w.id = N3_PI_ID;
-    if (n && (mode & QUAD_PI_IQ)) n3_mrc4_pi_update(&g_pi.w, (const uint32_t (*)[N3_PI_PROBES])z);
+    pi->w.id = N3_PI_ID;
+    n3_pi_put(pi->w.par, pi->w.dc, -16);              /* 1/16 code -> negated codes */
+    if (n && (mode & QUAD_PI_IQ)) n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, pi->noise);
     return max_ma;
 }
 #endif /* S2_QUAD_PI_H */

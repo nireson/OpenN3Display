@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The opt-in AP hook variant with fast QUAD weights (-DODJI_QUAD_PI, s2_quad_pi.h, sdr/n3_mrc4_pi.h).
 
-Host tests of the real headers on synthetic i8x4 rings, all OFFLINE: nothing here has run on goggles. The host build
+Host tests of the real headers on synthetic i8x4 rings, all OFFLINE. The host build
 traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. The shipped hook must
 not change: without the switch the source still gives the shipped binary, byte for byte."""
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -41,6 +42,7 @@ static uint32_t rs = 1u;
 static double rnd(void) { rs = rs * 1664525u + 1013904223u; return (rs >> 8) / 16777216.0; }
 static double gauss(void) { return sqrt(-2.0 * log(rnd() + 1e-12)) * cos(PI2 * rnd()); }
 static double amp[4] = { 40, 40, 40, 40 }, ph0[4] = { 0.3, 1.9, 4.0, 5.3 }, dci[4], dcq[4], hz[4], sigma;
+static double nz[4] = { 1, 1, 1, 1 };         /* noise of each chain, x sigma */
 /* amplitude of chain c over the run: 1 unless a test changes it */
 static double (*env)(int c, double t);
 static void h_at(int c, long n, double *re, double *im)
@@ -60,8 +62,8 @@ static void make(long n)
         for (int c = 0; c < 4; c++) {
             double hr, hi;
             h_at(c, k, &hr, &hi);
-            b[8 * k + 2 * c]     = s8(hr * cos(phi) - hi * sin(phi) + dci[c] + sigma * gauss());
-            b[8 * k + 2 * c + 1] = s8(hr * sin(phi) + hi * cos(phi) + dcq[c] + sigma * gauss());
+            b[8 * k + 2 * c]     = s8(hr * cos(phi) - hi * sin(phi) + dci[c] + sigma * nz[c] * gauss());
+            b[8 * k + 2 * c + 1] = s8(hr * sin(phi) + hi * cos(phi) + dcq[c] + sigma * nz[c] * gauss());
         }
     }
 }
@@ -115,8 +117,6 @@ def _between(src: str, start: str, end: str) -> str:
 
 # The shipped quad_dc_probe() with its state, cut from the hook source.
 SHIPPED = (_between(HOOK, "static struct {\n    int32_t  dc_q10[8];", "} g_qdc;\n") +
-           # it shifts negative bytes left, which GCC defines and the shift check would trap on
-           '__attribute__((no_sanitize("shift")))\n' +
            _between(HOOK, "static __attribute__((noinline)) void quad_dc_probe(", "\n}\n"))
 
 
@@ -163,6 +163,81 @@ int main(void) { amp[0] = amp[1] = amp[3] = 25; amp[2] = 60; env = fade; sigma =
     mid = share[60:210]                                     # the fade itself: down all the way, no bump up
     assert all(b < a + 0.03 for a, b in zip(mid, mid[5:]))
     assert min(j["eff"] for j in out) > 0.96
+
+
+def _snr(job: dict, amp: list[float], nz: list[float]) -> float:
+    """Combined carrier / noise power, 1 = the best any weights can give (chains with noise nz, phases as in HARNESS)."""
+    ph = (0.3, 1.9, 4.0, 5.3)
+    w = [complex(job["w"][c], job["w"][c + 4]) for c in range(4)]
+    s = sum(w[c] * amp[c] * complex(math.cos(ph[c]), math.sin(ph[c])) for c in range(4))
+    n = sum(abs(w[c]) ** 2 * nz[c] ** 2 for c in range(4))
+    return abs(s) ** 2 / n / sum((a / b) ** 2 for a, b in zip(amp, nz))
+
+
+# The four situations below come from the tests of feat/quad4r-tracking-decode, put to this combiner.
+
+@pytest.mark.parametrize("bad", range(4))
+def test_a_loud_chain_with_nothing_but_noise_is_turned_down(tmp_path: Path, bad: int) -> None:
+    """Noise of 40 codes a component, twice the power of the three 40-code carriers."""
+    out = _run(tmp_path, f"int main(void) {{ sigma = 4.0; amp[{bad}] = 0; nz[{bad}] = 10; stream(2048u, 150); return 0; }}")
+    assert max(j["share"][bad] for j in out[50:]) < 0.08
+    amp, nz = [40.0] * 4, [1.0] * 4
+    amp[bad], nz[bad] = 0.0, 10.0
+    tail = [_snr(j, amp, nz) for j in out[50:]]
+    assert sum(tail) / len(tail) > 0.85, sum(tail) / len(tail)
+
+
+@pytest.mark.parametrize("n", [512, 2048])
+def test_a_noisy_chain_with_the_strongest_carrier_does_not_lead(tmp_path: Path, n: int) -> None:
+    out = _run(tmp_path, f"int main(void) {{ sigma = 3.0; amp[1] = 60; nz[1] = 7; stream({n}u, 160); return 0; }}")
+    tail = [_snr(j, [40, 60, 40, 40], [1, 7, 1, 1]) for j in out[60:]]
+    assert sum(tail) / len(tail) > 0.85, sum(tail) / len(tail)
+
+
+@pytest.mark.parametrize("sigma", [2, 3, 4, 6])
+@pytest.mark.parametrize("kind", ["silent", "stuck", "quiet"])
+def test_a_chain_without_any_noise_does_not_silence_the_others(tmp_path: Path, kind: str, sigma: int) -> None:
+    """It has the lowest noise of all. The factor of the live chains must not reach 0: that lost the whole signal."""
+    nz = 1 / sigma if kind == "quiet" else 0.0
+    dc = "dci[3] = dcq[3] = 127;" if kind == "stuck" else ""
+    out = _run(tmp_path, f"int main(void) {{ sigma = {sigma}; amp[3] = 0; nz[3] = {nz}; {dc} stream(2048u, 380); return 0; }}")
+    snr = [_snr(j, [40, 40, 40, 0], [1, 1, 1, nz or 0.01]) for j in out[1:]]
+    assert min(snr) > 0.85 and sum(snr) / len(snr) > 0.98, (min(snr), sum(snr) / len(snr))
+
+
+def test_chains_alike_keep_the_full_gain_of_all_four(tmp_path: Path) -> None:
+    """The noise estimate itself is noisy: 2x between chains is taken as alike."""
+    out = _run(tmp_path, "int main(void) { sigma = 5.0; stream(2048u, 200); return 0; }")
+    eff = [j["eff"] for j in out]
+    assert min(eff) > 0.95 and sum(eff) / len(eff) > 0.985
+
+
+def test_eight_to_one_paths_keep_their_ratio(tmp_path: Path) -> None:
+    out = _run(tmp_path, "int main(void) { amp[0] = 80; amp[1] = 10; amp[2] = amp[3] = 0; stream(2048u, 12); return 0; }")
+    for j in out[1:]:
+        assert 6.5 < j["share"][0] / j["share"][1] < 9.5, j["share"]
+
+
+def test_the_strongest_of_two_rising_chains_wins(tmp_path: Path) -> None:
+    out = _run(tmp_path, r"""
+static double up(int c, double t) { return c == 0 ? 0.25 : c == 3 ? 0.0 : t < 0.004 ? 0.0 : c == 1 ? 1.6 : 1.8; }
+int main(void) { env = up; sigma = 1.0; stream(2048u, 60); return 0; }""")
+    assert out[20]["share"][0] > 0.6
+    for j in out[34:]:
+        assert j["share"][2] == max(j["share"]) and j["eff"] > 0.97
+
+
+def test_a_quarter_turn_of_one_path_is_followed(tmp_path: Path) -> None:
+    out = _run(tmp_path, r"""
+int main(void) { static uint32_t old[2 * 20 * 2048];
+    amp[0] = 60; amp[1] = 40; amp[2] = amp[3] = 0; sigma = 1.0; make(2048l * 40); memcpy(old, ring, sizeof old);
+    ph0[1] += PI2 / 4; rs = 1u; make(2048l * 40); memcpy(ring, old, sizeof old);
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
+    for (int j = 0; j < 40; j++) job(2048l * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD));
+    return 0; }""")
+    # From the first job after it. Not 1: a dead chain reads 2.6x less noisy than one with a carrier, just past the 2x
+    # dead zone, so the live chains are turned down a little, unevenly. It costs 0.1 dB.
+    assert min(j["eff"] for j in out[21:]) > 0.96
 
 
 @pytest.mark.parametrize("dead", ["amp[1] = 0;", "amp[0] = 0; amp[1] = 0;"])
@@ -356,7 +431,7 @@ int main(void) {
             /* a DC word as far off as dcf_pack() allows */
             for (int c = 0; c < 4; c++) g_pi.w.dc[c] = 0xf000f000u;
             for (int j = 0; j < 3; j++) { uint32_t z[4][24]; for (int i = 0; i < 96; i++) z[i / 24][i % 24] = 0x07f007f0u;
-                                          n3_mrc4_pi_update(&g_pi.w, z); }
+                                          n3_mrc4_pi_update(&g_pi.w, z, g_pi.noise); }
         }
     }
     return 0; }""")
@@ -473,7 +548,8 @@ def test_variant_fits_and_needs_no_helpers(tmp_path: Path) -> None:
     assert not [s for s in syms if s.startswith("__aeabi_") or s in ("memcpy", "memset")]
     assert "odji_omc_hook" in syms and not [s for s in syms if s.startswith(("quad_dc_probe", "g_mrc4"))]
     # the address the header gives for the PC
-    assert f"readmem {syms['g_pi']:x} 84" in PROBE_H
+    assert f"readmem {syms['g_pi']:x} 54 " in PROBE_H
+    assert f"readmem {syms['g_pi'] + 0x78:x} 10 " in PROBE_H
     assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
 
 

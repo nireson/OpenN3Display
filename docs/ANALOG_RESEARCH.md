@@ -2573,7 +2573,7 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 ## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23)
 
-**Not proven yet:** picture quality. Everything here ran on goggles once without a transmitter (§41.6), which checks timing, starts and lost data only, and there is no raw recording with four live antennas. The quality numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
+**Not proven yet:** picture quality. Everything here ran on goggles without a transmitter only (§41.6, §41.7), which checks timing, starts and lost data only, and there is no raw recording with four live antennas. The quality numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
 
 ### 41.1 Causes
 
@@ -2591,18 +2591,18 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 |---|---|---|
 | Decode rows handed out four at a time in coherent QUAD (`n3_parfor_plan.h`, `[perf]` `bal=`), and a faster marker scan. Same output bytes | on | none |
 | FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
-| AP hook variant: weights by one power-method step per job, DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 24,553 of 24,576 B |
+| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 24,573 of 24,576 B |
 
 - **Look-ahead.** The detector holds back up to 360 samples (24 us) to see a DC step before it reaches the output. Every place where the stream stops flushes them, so the FM byte count and the marker positions are those of the old detector.
 - **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit. The CP hook is unchanged.
 - **Without the flag file** the I/Q stage gives the same bytes as before. The hook built without the switch is byte-identical to `device/prebuilt/analog/s2_ap_hook.bin`.
-- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 84` starts with `0x31495051` when the variant runs.
+- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 54` (length in hex) starts with `0x31495051` when the variant runs, `readmem 611809e8 10` gives the noise of RX0, RX1, ANT2, ANT3.
 
 ### 41.3 Results
 
 Picture error against an ideal detector, in dB below 100 IRE (higher is better), mean / worst 1 % of TV lines.
 
-780 random `[MODEL]` scenes with new seeds, final code (level, noise, fading, dead and unequal chains, level steps, DC). "Worse" means more than 0.3 dB below DUAL:
+780 random `[MODEL]` scenes with new seeds, before the noise factor of §41.7, which changes scenes like these by -0.02 dB (level, noise, fading, dead and unequal chains, level steps, DC). "Worse" means more than 0.3 dB below DUAL:
 
 | Receiver | Median against DUAL | Scenes worse than DUAL | Largest loss (mean) |
 |---|---|---|---|
@@ -2627,7 +2627,7 @@ Picture error against an ideal detector, in dB below 100 IRE (higher is better),
 
 ### 41.5 Tests
 
-`tests/test_iq_dc.py` (detector, split invariance, marker positions, flag off = same bytes), `tests/test_quad_pi.py` (weights, DC restart, scale, overflow bounds, size, default build identity, flag bit), `tests/test_parfor_plan.py`, `tests/test_iq_mrc.py`. Full suite: **1529 passed**.
+`tests/test_iq_dc.py` (detector, split invariance, marker positions, flag off = same bytes), `tests/test_quad_pi.py` (weights, DC restart, scale, overflow bounds, size, default build identity, flag bit), `tests/test_parfor_plan.py`, `tests/test_iq_mrc.py`. Full suite: **1551 passed**.
 
 ### 41.6 On goggles without a transmitter (2026-12-23)
 
@@ -2644,8 +2644,54 @@ Picture error against an ideal detector, in dB below 100 IRE (higher is better),
 
 - "Lost data" is dropped I/Q pushes, holes, ring overruns in the radio and lost real-time priority, all 0. The other runs lasted 40 to 70 s. The I/Q thread may use 75 %.
 - With the old detector the new daemon needs 35 %, the shipped one 44 %. The reason was not looked up.
-- **The two parts agree:** the last word of `readmem 61180970 84` was 0 with the flag file and 1 without.
+- **The two parts agree:** the last word of `readmem 61180970 54` was 0 with the flag file and 1 without.
 - **CP** `[LIVE]`: 26.3 cycles a sample, the same with both AP hooks.
 - **Starts:** all 14 reached QUAD4R streaming. In 5 of them (shipped 2 of 3, new 3 of 11) the first request failed once with `site=5`, `0xe0000006`, and the daemon recovered by itself before the first picture. It is not new, but it is not solved.
 - **DUAL after a live switch from QUAD loses blocks on snow, with the shipped files too:** 140 holes in 30 s (shipped) and 170 (new), about 5 a second, together with ring overruns in the radio (`611ff06c`: 168 and 207). QUAD had none. Earlier runs with a picture had `holes=0` in steady DUAL (§37.5). Not explained. Check `holes=` in DUAL with a transmitter, also after a start directly in DUAL.
 - **Restored:** the 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.
+
+### 41.7 What came from `feat/quad4r-tracking-decode` (2026-12-23)
+
+That branch (`af11a0a`) and this one repair the same weights in different ways. Part by part:
+
+| Part of `af11a0a` | Decision |
+|---|---|
+| Decode rows shared out, faster marker scan | already here (`20becad`), same compiled daemon |
+| Rate an antenna by how steady its carrier envelope is, not by its power alone | **taken**, rewritten for the power-method weights |
+| Reference-chain weights that track faster | not taken: with the new detector +1.8 / +4.4 dB against DUAL, repaired +2.3 / +4.6, the variant +4.4 / +7.7 `[MODEL]`, 240 scenes |
+| `b * 16` in place of a shift of negative values, corrected probe comment | taken; the shipped hook stays byte-identical |
+| Test situations: loud noise-only antenna, 8:1 levels, change of the strongest antenna, quarter turn | taken for the variant, `tests/test_quad_pi.py` |
+
+**Why it was needed.** The variant's weights are right only if all antennas are equally noisy. With one antenna 6 to 20 dB noisier it was no better than DUAL. Now each antenna gets a noise estimate from the probe pairs and the noisier ones are turned down, `min(1, 2 noise_min / noise + 1/128)`.
+
+`[MODEL]`, 720 new scenes, 144 a row, median against DUAL, mean / worst 1 % of lines, both with `exp_iq_dc`:
+
+| Antennas | Variant before | Variant now | Scenes worse than DUAL (mean), before -> now |
+|---|---|---|---|
+| Equal noise | +5.0 / +8.1 dB | +5.0 / +8.1 dB | 2 % -> 2 % |
+| Unequal gain | +4.2 / +7.2 dB | +4.9 / +7.8 dB | 6 % -> 3 % |
+| Unequal noise | +4.5 / +7.6 dB | +5.5 / +9.5 dB | 11 % -> 5 % |
+| One loud noisy antenna | +1.1 / +2.0 dB | +7.5 / +10.1 dB | 42 % -> 9 % |
+| Interference switching on one antenna | -0.7 / -1.7 dB | +2.8 / -0.5 dB | 55 % -> 29 % |
+
+- **A bug found in review, fixed before the goggles runs below.** A silent or stuck antenna has the lowest noise of all. The factor of the live ones was then rounded to 0 and the signal was lost completely. The factor now stops at 1/128: at most 0.15 dB mean loss in the same cases. §37.3 has seen such antennas on this unit.
+- **Known limits** `[MODEL]`: interference on one antenna is still worse than DUAL in the worst lines in half of the scenes. After a 1 ms burst 20 dB above the noise a good antenna stays turned down for 5 to 10 ms. Above about 35 dB CNR the ripple of a strong carrier counts as noise and up to 5 dB of combining gain is given away, where the picture is at 45 dB or better anyway.
+- **Size.** 24,573 of 24,576 B. Three compiler options on the variant's own functions make room; the rest of the hook compiles as before. The next change to this hook has to save bytes first.
+
+**On goggles without a transmitter** `[LIVE]`, same setup and boot as §41.6:
+
+| Run | I/Q thread, % of Core 0 | Lost data | Largest I/Q backlog |
+|---|---|---|---|
+| F1 `exp_iq_dc` + variant | 48.5 | 0 | 136 KiB of 1,024 |
+| F2 variant, no flag file | 35.2 | 0 | 120 KiB |
+| F3 `exp_iq_dc` + variant, packaged daemon | 48.2 | not counted | not counted |
+| F5 `exp_iq_dc` + variant, 10 minutes | 49.0 | **2 holes** | 160 KiB |
+| G1 the same again, 10 minutes | 48.0 | 0 | 112 KiB |
+| G2 shipped daemon and hook, 10 minutes | 43.9 | 0 | 160 KiB |
+
+- **How unequal the antennas are.** 60 readings of the noise estimate over the cold starts: median 46,800 / 47,200 / 64,100 / 50,700 for RX0 / RX1 / ANT2 / ANT3, so within 1.4x at rest, inside the dead zone. In 13 of them short bursts put one antenna more than 4x above the quietest, mostly RX1 and ANT3, up to 30x. Where they come from is not known. The powers read earlier (RX1 up to 9x RX0) contained the DC offset and said nothing about noise.
+- **Two holes, not explained.** F5 had two single ones, 207 s and 344 s after the start. No I/Q push was dropped, the radio's overrun counter was 0 and its lag normal. They did not come back in G1. In G1 the counter for 6 ms receiver pauses (`readmem 61180000`, word 5) was 0; F5 did not read it. Two in 20 minutes against none in 10 with the shipped files and none in the 10 minutes of §41.6 is too little to blame or clear the new code. Not checked: a strong burst that clips I at +127 and Q at -128 for 256 samples would look like a gap marker, and the variant's larger output scale would make that easier. Next step if it shows up with a transmitter: log the length of each hole.
+- **Starts:** all 10 of the second session reached QUAD4R (9 merged, 1 shipped). F5 and G1 had the `site=5` first request of §41.6 and recovered by themselves.
+- **CP** 26.3 cycles a sample, about 2,000 samples a job, as before.
+- **DUAL after a live switch** loses blocks on snow as in §41.6 (239 and 288 holes, about 5 a second).
+- **Restored:** all 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.

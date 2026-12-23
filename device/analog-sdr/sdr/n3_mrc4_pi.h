@@ -4,13 +4,20 @@
  * differences of nearby samples, and one common scale that fills the int8 I/Q the CP sends.
  *
  * Only in the opt-in AP hook variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi) and its host tests. The shipped hook
- * uses n3_mrc4_iq.h. The CP kernel (CP_OP_MRC4_IQ_15M) is the same for both. Not run on goggles.
+ * uses n3_mrc4_iq.h. The CP kernel (CP_OP_MRC4_IQ_15M) is the same for both.
  *
  *   d_k,c = z_c(probe 2k) - z_c(probe 2k + 1)     5 or 8 samples apart: the DC offset of the chain cancels
  *   y_k   = sum_c u_c d_k,c                       the combiner output for that difference
- *   s_c   = sum_k y_k conj(d_k,c) + nb / 256 / 2^N3_PI_PULL u_c
+ *   s_c   = f_c sum_k y_k conj(d_k,c) + nb / 256 / 2^N3_PI_PULL u_c
+ *   f_c   = min(1, 2 noise_min / noise_c + 1/128)
  *   u_c   = 256 s_c / sum_c |s_c|
- * s is (sample covariance) x u, so one step lands on the channel vector, which is the MRC weight, to within
+ * f_c: the best weight is channel / noise power, and the covariance alone rates a loud noisy chain as a good one. With
+ * one chain 6 to 20 dB louder in noise it left QUAD at the level of DUAL in the model, with f_c 6 dB above it. The
+ * 2x dead zone keeps chains that are alike exactly alike: the estimate comes from 12 pairs a job. f_c never gets to 0:
+ * a silent or stuck chain has the smallest noise of all, and with f_c = 0 for the live ones nothing but the pull was
+ * left, nb ran out and QUAD lost the signal (host tests). The idea to rate a chain by how steady its envelope is comes
+ * from the reference-chain weights of feat/quad4r-tracking-decode.
+ * With f_c = 1, s is (sample covariance) x u, so one step lands on the channel vector, which is the MRC weight, to within
  * noise / signal. There is no reference chain and s keeps the phase of the output, so nothing steps when the strongest
  * chain changes. nb is the usual size of s: the pull towards the weights in use is 1/16 of a normal job, and holds the
  * weights in a job whose carrier stands still (flat picture at the receive centre), where the differences are noise.
@@ -57,6 +64,14 @@ typedef struct {
 
 typedef int16_t __attribute__((may_alias)) n3_pi_i16;
 
+/* The hook has 24 KiB. These options save 60 bytes in these functions; the last one keeps GCC from calling memset(). */
+#if defined(__ARM_FEATURE_DSP)
+#define N3_PI_FN static __attribute__((noinline, noclone, \
+                                optimize("no-move-loop-invariants", "no-schedule-insns2", "no-tree-loop-distribute-patterns")))
+#else
+#define N3_PI_FN static __attribute__((noinline))
+#endif
+
 #if defined(__ARM_FEATURE_DSP)
 #define N3_PI_MAC(name, op) static inline int32_t name(int32_t s, uint32_t a, uint32_t b) \
 { int32_t r; __asm__(op " %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(s)); return r; }
@@ -79,22 +94,32 @@ static inline int32_t n3_pi_subx(int32_t s, uint32_t a, uint32_t b)
 
 static inline int32_t n3_pi_abs(int32_t v) { return v < 0 ? -v : v; }
 
+/* par[0..3] = v[] x g in Q8, as the CP wants it: {Re01, Im01, Re23, Im23} */
+N3_PI_FN void n3_pi_put(uint32_t *par, const uint32_t v[4], int32_t g)
+{
+    for (uint32_t c = 0u; c < 4u; c++) {
+        n3_pi_i16 *const w = (n3_pi_i16 *)par + c + (c & 2u);
+        w[0] = (int16_t)(((int16_t)v[c] * g) >> 8);
+        w[2] = (int16_t)((((int32_t)v[c] >> 16) * g) >> 8);
+    }
+}
+
 /* z[c][k]: the probes of chain c, int16 I | Q << 16 at 16x the ring's int8. Probes 2k and 2k + 1 are a pair.
+ * noise[c]: noise power of chain c, any common scale from 256 up to 2^30.
  * st->par[0..3] and st->dc[] hold the DC of this job. */
-static __attribute__((noinline)) void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROBES])
+N3_PI_FN void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROBES], const int32_t noise[4])
 {
     uint32_t *const u = st->u;
     uint32_t rounds = 1u;
+    int32_t lo = noise[0];
+    for (uint32_t c = 1u; c < 4u; c++) if (noise[c] < lo) lo = noise[c];
     if (st->nb == 0) {                                /* equal weights, then a few steps on the first job */
         for (uint32_t c = 0u; c < 4u; c++) u[c] = 64u;
         rounds = 4u;
     }
     do {
         int32_t s[8], norm = 0;
-        for (uint32_t c = 0u; c < 4u; c++) {
-            s[2u * c]      = ((st->nb >> 8) * (int16_t)u[c]) >> N3_PI_PULL;
-            s[2u * c + 1u] = ((st->nb >> 8) * ((int32_t)u[c] >> 16)) >> N3_PI_PULL;
-        }
+        for (uint32_t i = 0u; i < 8u; i++) s[i] = 0;
         for (uint32_t k = 0u; k < N3_PI_PROBES; k += 2u) {
             uint32_t d[4];
             int32_t yr = 0, yi = 0;
@@ -109,9 +134,15 @@ static __attribute__((noinline)) void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const 
                 s[2u * c + 1u] = n3_pi_subx(s[2u * c + 1u], d[c], y);
             }
         }
-        for (uint32_t c = 0u; c < 4u; c++) {
-            const int32_t ar = n3_pi_abs(s[2u * c]), ai = n3_pi_abs(s[2u * c + 1u]);
-            norm += (ar > ai) ? (ar + (ai >> 1)) : (ai + (ar >> 1));
+        for (uint32_t c = 4u; c--;) {
+            int32_t f = lo / (noise[c] >> 8) + 1, a[2];
+            if (f > 128) f = 128;
+            for (uint32_t i = 0u; i < 2u; i++) {
+                int32_t *const t = &s[2u * c + i];
+                *t = (*t >> 7) * f + (((st->nb >> 8) * ((n3_pi_i16 *)&u[c])[i]) >> N3_PI_PULL);
+                a[i] = n3_pi_abs(*t);
+            }
+            norm += (a[0] > a[1]) ? (a[0] + (a[1] >> 1)) : (a[1] + (a[0] >> 1));
         }
         st->nb += (norm - st->nb) >> 3;
         if (norm < 512) break;                        /* nothing received: keep the weights */
@@ -120,8 +151,8 @@ static __attribute__((noinline)) void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const 
         for (uint32_t i = 0u; i < 8u; i++) ((n3_pi_i16 *)u)[i] = (int16_t)(((s[i] >> q) * 256) / norm);
     } while (--rounds);
 
-    int32_t gain = st->gain, pk = gain ? st->peak - (st->peak >> 5) : 0;
-    for (uint32_t k = 0u; k < N3_PI_PROBES; k++) {
+    int32_t gain = st->gain, pk = st->peak - (st->peak >> 5);
+    for (uint32_t k = N3_PI_PROBES; k--;) {
         int32_t yr = 0, yi = 0;
         for (uint32_t c = 0u; c < 4u; c++) {
             const uint32_t d = dcf_sub(z[c][k], st->dc[c]);
@@ -139,11 +170,7 @@ static __attribute__((noinline)) void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const 
     else if (out < N3_PI_LOW) gain += (gain >> 3) + 1;
     if (gain > N3_PI_GMAX) gain = N3_PI_GMAX;
     st->gain = gain;
-    for (uint32_t c = 0u; c < 4u; c++) {
-        n3_pi_i16 *const w = (n3_pi_i16 *)&st->par[4] + c + (c & 2u);
-        w[0] = (int16_t)(((int16_t)u[c] * gain) >> 8);
-        w[2] = (int16_t)((((int32_t)u[c] >> 16) * gain) >> 8);
-    }
+    n3_pi_put(&st->par[4], u, gain);
 }
 
 #endif /* N3_MRC4_PI_H */
