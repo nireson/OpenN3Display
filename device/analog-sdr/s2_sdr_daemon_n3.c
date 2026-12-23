@@ -1346,7 +1346,12 @@ static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
  * splits in two, never three (§11.5, §40.1). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
+/* exp_iq_dc: FM detector with DC tracking (n3_iq_dc.h) for the coherent I/Q of 10 MHz QUAD instead of n3_iq_demod.h.
+ * Checked offline only. Needs half-precision vectors; never used for the 20 MHz pair stream. */
+#define PATH_EXP_IQ_DC         ODJI_DIR "/exp_iq_dc"
 static int g_strips8       = 0;
+static int g_iq_dc         = 0;       /* exp_iq_dc is there and the CPU has FP16 */
+static int g_iq_dc_perf    = 0;       /* exp_iq_dc is there: [perf] shows the stage */
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
@@ -3777,6 +3782,9 @@ static void bb_ring_put(const u8 *src, u32 n)
  * FM_FILL_WORD (gap filler, CP timeout) arrives as runs of (I, Q) = (+127, -128) and leaves as the same number of FM
  * marker bytes; the filter restarts after each run. */
 #define FM_FLG_IQ_OUT    (1u << 17)
+#define FM_FLG_A55_DC    (1u << 18)   /* n3_iq_dc.h runs here: the opt-in hook variant (s2_quad_pi.h) then leaves DC
+                                       * steps to it. The shipped hook does not read this bit. */
+#include "n3_iq_dc.h"        /* exp_iq_dc: detector with DC tracking, in place of n3_iq_demod_block */
 #define IQ_FILL_RUN      32u                       /* samples: shorter runs of (+127, -128) are signal */
 #define IQ_FM_TILE       16384u                    /* FM bytes per n3_iq_demod_block call (32 KiB of I/Q) */
 static n3_iq_demod_t g_iq_dem;
@@ -3786,9 +3794,36 @@ static u32 g_iq_fill_left;                         /* a marker run reached the e
 static u32 g_iq_hold;                              /* (+127, -128) samples at the end of the last push, < IQ_FILL_RUN:
                                                     * marker run or signal is decided by what follows */
 static u8  g_iq_odd, g_iq_odd_n;                   /* an I byte whose Q is in the next push */
-static u8  g_iq_fm[IQ_FM_TILE] __attribute__((aligned(64)));
+static u8  g_iq_fm[IQ_FM_TILE + N3_DC_HOLD_MAX] __attribute__((aligned(64)));
+static n3_iqdc_t g_iq_dcs;
+#define IQ_DC_ACTIVE()  (g_iq_dc && g_rf_bw == 4u)   /* for I/Q: 10 MHz I/Q is always QUAD */
+static int g_iq_dc_run;                            /* this epoch's I/Q goes through g_iq_dcs (bb_read_epoch) */
 
 static inline int iq_is_fill(const u8 *p) { return p[0] == 0x7fu && p[1] == 0x80u; }
+
+/* g_iq_dcs looks ahead and holds back up to N3_DC_HOLD_MAX samples (24 us). iq_tail_len() is their number, and
+ * iq_tail_out() puts their FM bytes into the ring: before marker bytes, and wherever the stream does not go on (then on
+ * the USB thread, right behind iq_demod_flush(), so the I/Q thread is idle). An epoch that continues the last one needs
+ * neither. A stream that stalls keeps them until the read fails or the decoder is paused; both call it. */
+static u32 iq_tail_len(void)
+{
+    return g_iq_dc_run ? n3_iqdc_pending(&g_iq_dcs) : 0u;
+}
+
+static void iq_tail_out(void)
+{
+    if (iq_tail_len()) bb_ring_put(g_iq_fm, n3_iqdc_flush(&g_iq_dcs, (int8_t *)g_iq_fm));
+}
+
+/* The detector starts over: after a marker run (gap), or with nothing kept (fresh). */
+static void iq_dem_reset(int fresh)
+{
+    n3_iq_demod_reset(&g_iq_dem);
+    if (!g_iq_dc_run) return;
+    iq_tail_out();
+    if (fresh) n3_iqdc_reset(&g_iq_dcs);
+    else       n3_iqdc_restart(&g_iq_dcs);
+}
 
 /* Samples from p[0] on that are markers (stops at n). */
 static u32 iq_fill_len(const u8 *p, u32 n)
@@ -3815,7 +3850,11 @@ static void iq_put_signal(const u8 *iq, u32 ns)
 {
     if (g_iq_fill_left) {   /* the marker run ended exactly at the end of the last push */
         g_iq_fill_left = 0u;
-        n3_iq_demod_reset(&g_iq_dem);
+        iq_dem_reset(0);
+    }
+    if (g_iq_dc_run) {
+        bb_ring_put(g_iq_fm, n3_iqdc_push(&g_iq_dcs, (const int8_t *)iq, ns, (int8_t *)g_iq_fm));
+        return;
     }
     n3_iq_demod_block(&g_iq_dem, (const int8_t *)iq, (int8_t *)g_iq_fm, ns);
     bb_ring_put(g_iq_fm, ns);
@@ -3823,9 +3862,10 @@ static void iq_put_signal(const u8 *iq, u32 ns)
 
 static void iq_put_run(u32 f, u32 at_end)
 {
+    iq_tail_out();
     iq_put_marks(f, !g_iq_fill_left);
     g_iq_fill_left = at_end;
-    if (!at_end) n3_iq_demod_reset(&g_iq_dem);
+    if (!at_end) iq_dem_reset(0);
 }
 
 /* ns whole (I, Q) samples -> ns FM bytes into the ring (a short trailing (+127, -128) run waits for the next push,
@@ -3838,7 +3878,7 @@ static void iq_demod_samples(const u8 *iq, u32 ns)
         0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80,
         0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80 };
     if (g_iq_restart) {
-        n3_iq_demod_reset(&g_iq_dem);
+        iq_dem_reset(1);
         g_iq_fill_left = 0u;
         g_iq_hold = 0u;
         g_iq_restart = 0;
@@ -4016,6 +4056,7 @@ static int iq_gap_at(u64 rd)
     if (!g_iq_restart) { ns = ((ns + g_iq_odd_n) >> 1) + g_iq_hold; g_iq_hold = 0u; g_iq_odd_n = 0u; }
     else               ns >>= 1;
     if (ns > 0xffffffffULL) ns = 0xffffffffULL;
+    iq_tail_out();
     iq_put_marks((u32)ns, 1);
     g_iq_restart = 1;   /* what follows does not continue what came before the drop */
     __atomic_store_n(&g_iq_gap_tail, t + 1u, __ATOMIC_RELEASE);
@@ -4090,14 +4131,19 @@ static void bb_stream_push(const u8 *src, u32 n)
 static int bb_read_epoch(int fd, u32 len, u32 flags, u32 timeout_ms, const struct odji_req *next)
 {
     const int iq = (flags & FM_FLG_IQ_OUT) ? 1 : 0;
-    if (iq != g_stream_iq) {
+    const int dc = iq && IQ_DC_ACTIVE();
+    if (iq != g_stream_iq || dc != g_iq_dc_run) {
         iq_demod_flush(0);   /* the last I/Q bytes reach the ring before the first FM byte */
+        iq_tail_out();
         g_iq_restart = 1;
-        out_str(iq ? "[sdr] stream: int8 I/Q, A55 IF filter + FM detector\n" : "[sdr] stream: int8 FM from the CP\n");
+        g_iq_dc_run = dc;
+        if (dc) out_str("[sdr] stream: int8 I/Q, FM detector with DC tracking\n");
+        else out_str(iq ? "[sdr] stream: int8 I/Q, A55 IF filter + FM detector\n" : "[sdr] stream: int8 FM from the CP\n");
     }
     g_stream_iq = iq;
     const int rc = bulk_read_stream_to_ring(fd, len, timeout_ms, next);
     if (rc != 0) iq_demod_flush(1);  /* the failed epoch's I/Q backlog is dropped, not demodulated */
+    if (rc != 0) iq_tail_out();
     if (rc != 0) g_iq_restart = 1;   /* the next epoch does not continue this one */
     return rc;
 }
@@ -4110,6 +4156,7 @@ static void bb_signal_epoch(int reset_demod)
         __atomic_store_n(&g_bb_reset_epoch, re, __ATOMIC_RELEASE);
     }
     iq_demod_flush(0);   /* the epoch starts behind every byte read so far */
+    iq_tail_out();
     g_iq_restart = 1;   /* new route, channel or restart: the I/Q filter and detector start over */
     u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
     dump_note(wr, 0xffffffffu); /* worker epoch reset marker */
@@ -4124,6 +4171,7 @@ static void bb_signal_epoch(int reset_demod)
 static void bb_pause_worker(void)
 {
     iq_demod_flush(0);   /* no I/Q thread write into the ring while the decoder is paused */
+    iq_tail_out();
     __atomic_store_n(&g_bb_pause_req, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bb_active, 0, __ATOMIC_RELEASE);
     u32 ws = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_RELAXED) + 1u;
@@ -4402,7 +4450,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
     __atomic_store_n(&g_bb_tx_diag,  (rsp->status >> 6)  & 0x3ffu,  __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_overruns, rsp->status & 0x3fu,           __ATOMIC_RELAXED);
     if (g_dump_buf) iq_demod_flush(0);   /* bbdump: the event's ring position includes every byte read */
-    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED), rsp->status);
+    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) + (g_dump_buf ? iq_tail_len() : 0u), rsp->status);
     if (bb_read_epoch(fd, rsp->len, a3, tmo, &req) != 0) return -1;
     return 0;
 }
@@ -4421,7 +4469,7 @@ static int spec_consume(int fd, u32 tmo)
     __atomic_store_n(&g_bb_tx_diag,  (rsp.status >> 6)  & 0x3ffu,  __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_overruns, rsp.status & 0x3fu,           __ATOMIC_RELAXED);
     if (g_dump_buf) iq_demod_flush(0);
-    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED), rsp.status);
+    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) + (g_dump_buf ? iq_tail_len() : 0u), rsp.status);
     return bb_read_epoch(fd, rsp.len, g_spec_req.a3, tmo, NULL);
 }
 
@@ -4923,7 +4971,7 @@ static void demod_worker_main(void)
             field_poor = 0;
 
             if (++p_fields >= 128u) {
-                char pb[768], *pp = pb;   /* ~560 B typical */
+                char pb[832], *pp = pb;   /* ~560 B typical, up to ~50 more with exp_iq_dc */
                 __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
@@ -4981,6 +5029,16 @@ static void demod_worker_main(void)
                 /* I/Q thread: pushes dropped on a full ring (since start), largest backlog since the last line */
                 pp = buf_str(pp, " iqdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_iq_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " iqpk_kb="); pp = buf_u64(pp, (u64)(__atomic_exchange_n(&g_iq_peak, 0u, __ATOMIC_RELAXED) >> 10));
+                /* exp_iq_dc only: stage in use, DC steps and step fits since the last line */
+                if (g_iq_dc_perf) {
+                    static u32 s_steps, s_fits;
+                    const u32 st = __atomic_load_n(&g_iq_dcs.steps, __ATOMIC_RELAXED);
+                    const u32 ft = __atomic_load_n(&g_iq_dcs.fits, __ATOMIC_RELAXED);
+                    pp = buf_str(pp, " iqdc="); pp = buf_u64(pp, (u64)g_iq_dc_run);
+                    pp = buf_str(pp, " iqdcst="); pp = buf_u64(pp, (u64)(st - s_steps));
+                    pp = buf_str(pp, " iqdcfit="); pp = buf_u64(pp, (u64)(ft - s_fits));
+                    s_steps = st; s_fits = ft;
+                }
                 *pp++ = '\n';
                 log_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
@@ -5393,7 +5451,12 @@ int c_main(int argc, char **argv)
     /* Bench opt-ins (before the decode threads start: they read g_dec_cpus once). */
     g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
+    n3_iqdc_init(&g_iq_dcs);
+    g_iq_dc_perf = path_exists(PATH_EXP_IQ_DC) ? 1 : 0;
+    g_iq_dc = g_iq_dc_perf && cpu_has_fp16();
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
+    if (g_iq_dc_perf) out_str(g_iq_dc ? "[sdr] " PATH_EXP_IQ_DC ": FM detector with DC tracking for 10 MHz QUAD\n"
+                                      : "[sdr] " PATH_EXP_IQ_DC ": ignored, no half-precision vectors\n");
     if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
@@ -6185,6 +6248,7 @@ int c_main(int argc, char **argv)
                 (sel_ant == ANT_QUAD || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&
                 (g_hook_caps & ODJI_CAP_IQ_MRC))
                 fm_flags |= FM_FLG_IQ_OUT;
+            if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;
             const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
