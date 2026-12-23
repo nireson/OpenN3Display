@@ -2489,7 +2489,7 @@ Until v0.6.1, QUAD4R combined the four chains differentially on the CP and sent 
 
 ### 39.2 FM demodulation moves to the A55 (`sdr/n3_iq_demod.h`, `iq_demod_main`)
 
-- **Thread split.** The USB3 reader (Core 0, `SCHED_FIFO 45`) now only copies I/Q bytes into `g_iq_ring`, a 1 MiB lock-free single-producer/single-consumer ring (34 ms of 30.72 MB/s). `iq_demod_main` runs on Cores 1–2 at `SCHED_FIFO 38`, under an `n3_rt_budget` of 75 % over a 120 ms bucket (`N3_RT_IQ_FULL_US`). Both sides wait on a futex; no FIFO thread spins. If the ring is full, the reader records the gap and the demod thread writes the same number of marker bytes, so the timeline stays intact and `bb_hole_scan` marks the hole.
+- **Thread split.** The USB3 reader (Core 0, `SCHED_FIFO 45`) now only copies I/Q bytes into `g_iq_ring`, a 1 MiB lock-free single-producer/single-consumer ring (34 ms of 30.72 MB/s). `iq_demod_main` runs on Core 0 since `08cd30d` (first version: Cores 1–2, §40.1) at `SCHED_FIFO 38`, under an `n3_rt_budget` of 75 % over a 120 ms bucket (`N3_RT_IQ_FULL_US`). Both sides wait on a futex; no FIFO thread spins. If the ring is full, the reader records the gap and the demod thread writes the same number of marker bytes, so the timeline stays intact and `bb_hole_scan` marks the hole.
 - **Why** [measured]: with the demodulator on the USB thread, Core 0 ran at **85.5 %** and lost about **35 holes/s**, because a 32 KiB tile could leave the endpoint unread across a 1 ms AP tick. With the split, Core 0 runs at **15–18 %** with **0 holes/s** and `rtdrop=0`.
 - **Kernel.** Work is done in 256-sample tiles that stay in L1D (~2.3 KiB of buffers). Each tile goes through a 9-tap symmetric 6.0 MHz complex IF low-pass filter (Q14 `[-40, 330, -1385, 2870, 12834, 2870, -1385, 330, -40]`: −0.28 dB at 3.58 MHz, −1.18 dB at 4.43 MHz, −13.2 dB at 7.68 MHz), then a NEON cross-product discriminator with CLZ normalisation into a 64 × 64 atan2 table, then a click blanker driven by a running IIR envelope (1/64 per tile). The output scale is the same as the CP's FM detector (127 = +π rad a sample). The scalar fallback computes the same integers; host tests run the NEON path through an intrinsic emulation header (`sdr/test_n3_iq_pipeline.c`).
 - **On A55 silicon** [measured]: **+4.35 dB** SNR from the IF filter, and **4 clicks against 147** without the blanker.
@@ -2570,3 +2570,60 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 - `build_userspace.ps1` (NDK r26): `s2_sdr_daemon` `6b017b15…`, `n3_analog_disp` `3ab56c5f…`. `n3_lk_load` and `mod_n3_menu.so` rebuilt byte-identical. `analog.stamp` and `device/prebuilt/analog/SHA256SUMS.txt` updated. M7 hooks untouched.
 - pytest: the targeted suites (`test_iq_mrc`, `test_iq_thread`, `test_atan2_lut`, `test_radio_halt`, `test_goal4_exp_flags`, `test_phase1b_wiring`, `test_wave2_hardening`, `test_exp_vsync_race`, `test_parfor_plan`) 159 passed; `test_analog_native` (every native C suite, golden CVBS hashes included), `test_licenses` and `test_manifest_integrity` 62 passed. Full suite (`pytest tests`): **1430 passed**.
+
+## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23, PC only)
+
+**Not proven yet:** nothing in this section has run on goggles, and there is no raw recording with four live antennas. The numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). Cycle counts come from `llvm-mca` and an instruction model. The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
+
+### 41.1 Causes
+
+| Cause | Evidence |
+|---|---|
+| QUAD takes one DC estimate per CP job (up to 2,048 samples), from its first 43 %. The radio's DC steps about twice per ms, together on all chains, so combining antennas does not average it out | `[OFFLINE]` recordings, `[CODE]` `quad_dc_probe()` |
+| The combined I/Q goes out as int8 at the level of one chain, and the A55 looks its angle up in a 64x64 table | `[CODE]`, `[OFFLINE]` |
+| The antenna weights follow with a time constant of about 17 ms, and depend on a reference chain | `[CODE]`, `[MODEL]` |
+| A cold start or gain change restarts the DC from zero: the 256-sample seed gives 8 probes and `dcf_fit()` needs more than 8 | `[CODE]` |
+| The tests compared kernels with their reference code. None asked whether the QUAD picture beats the DUAL picture | `[CODE]` |
+
+### 41.2 What was built
+
+| Part | Default | Switch |
+|---|---|---|
+| Decode rows handed out four at a time in coherent QUAD (`n3_parfor_plan.h`, `[perf]` `bal=`), and a faster marker scan. Same output bytes | on | none |
+| FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
+| AP hook variant: weights by one power-method step per job, DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 24,553 of 24,576 B |
+
+- **Look-ahead.** The detector holds back up to 360 samples (24 us) to see a DC step before it reaches the output. Every place where the stream stops flushes them, so the FM byte count and the marker positions are those of the old detector.
+- **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit. The CP hook is unchanged.
+- **Without the flag file** the I/Q stage gives the same bytes as before. The hook built without the switch is byte-identical to `device/prebuilt/analog/s2_ap_hook.bin`.
+- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 84` starts with `0x31495051` when the variant runs.
+
+### 41.3 Results
+
+Picture error against an ideal detector, in dB below 100 IRE (higher is better), mean / worst 1 % of TV lines.
+
+780 random `[MODEL]` scenes with new seeds, final code (level, noise, fading, dead and unequal chains, level steps, DC). "Worse" means more than 0.3 dB below DUAL:
+
+| Receiver | Median against DUAL | Scenes worse than DUAL | Largest loss (mean) |
+|---|---|---|---|
+| Shipped QUAD | -0.4 / -1.8 dB | 51 % / 63 % | -26.1 dB |
+| `no_iq_mrc` (CP FM per antenna) | +1.8 / +1.0 dB | 27 % / 37 % | -23.0 dB |
+| Shipped hook + `exp_iq_dc` | +1.8 / +4.4 dB | 34 % / 28 % | -25.6 dB |
+| Variant hook, no flag file | +2.4 / +2.0 dB | 16 % / 30 % | -11.4 dB |
+| **Variant hook + `exp_iq_dc`** | **+4.5 / +7.8 dB** | **2.3 % / 2.9 %** | **-4.5 dB** |
+
+- **14 bench recordings at three levels** `[OFFLINE]`, together with 211 fixed `[MODEL]` cases: both parts together are never below DUAL (295 scores, smallest gain +0.4 / +2.4 dB). The recordings `m1` and `m3` could not be scored. All recordings are still scenes with two live antennas, so they show the DC and angle gain and say nothing about four antennas or fading.
+- **Where it still loses:** strongest chain at a few codes (DUAL reads 12-bit samples, QUAD int8), and flat grey at low CNR with both RX antennas dead. With the strongest chain at 12 codes or more, 0.9 % of the scenes are worse than DUAL in the mean, by 0.9 dB at most.
+- **`exp_iq_dc` alone is not a reason to prefer QUAD.** It repairs still pictures, not slow weights.
+
+### 41.4 Cost and open risks
+
+- **A55** `[MODEL]`: ordinary block 31 to 32 cycles a sample against 33.5 for the old detector. A block with a full step search takes 65 to 71, above the 58.6 that the 75 % budget allows on average, but at two steps per ms such blocks are rare. The I/Q ring (34 ms) absorbs them. Watch `iqpk_kb`, `iqdrop` and `rtdrop`.
+- **AP** `[MODEL]`: +1.2 us a job at 2,048 samples, +5.8 us at 512.
+- **Job length** `[ASSUMPTION]`: all smoothing in the hook is per job, and the model gives jobs of 800 to 1,400 samples. Measure it first.
+- **Gain loop** `[CODE]`: after a gain step the shipped QUAD hook reports level 0, the variant the real level. The gain may settle differently.
+- **FP16 path:** the per-sample NEON code was checked against the plain C path through a C model of the intrinsics. No AArch64 CPU has run it.
+
+### 41.5 Tests
+
+`tests/test_iq_dc.py` (detector, split invariance, marker positions, flag off = same bytes), `tests/test_quad_pi.py` (weights, DC restart, scale, overflow bounds, size, default build identity, flag bit), `tests/test_parfor_plan.py`, `tests/test_iq_mrc.py`. Full suite: **1529 passed**.

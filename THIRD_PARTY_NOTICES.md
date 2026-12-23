@@ -37,7 +37,7 @@ corresponding source or a written offer for it (section 5).
 ### GPL-3.0-or-later: the receiver and radio hooks, descended from AnalG3N
 
 - `device/analog-sdr/s2_sdr_daemon_n3.c`
-- `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`,
+- `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`, `s2_quad_pi.h`,
   `test_ring_snap.c`, `atan2_6x6_itcm.h`
 - `device/analog-sdr/s2_cp_hook_n3.c`, `s2_cp_hook_n3.ld`
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
