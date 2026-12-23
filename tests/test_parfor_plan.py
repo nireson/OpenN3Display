@@ -115,7 +115,7 @@ def test_plan_constants() -> None:
 # --------------------------------------------------------------------------------- the pool, compiled verbatim
 
 POOL_GLOBALS = _between(DAEMON, "static u8                       g_par_stack[2]", "static void futex_wait(volatile u32")
-POOL = _between(DAEMON, "static void par_helper_loop(int id)", "/* Wait with < 133 us precision")
+POOL = _between(DAEMON, "static void par_run_rows(", "/* Wait with < 133 us precision")
 
 POOL_HARNESS = r'''
 #include <stdio.h>
@@ -142,9 +142,12 @@ static void rt_check(n3_rt_budget *b, int p) { (void)b; (void)p; }
 @POOL@
 static int cover[1200];
 static volatile u32 ids;
+static int expect_shared;
 static void work(int y0, int y1, int id, void *ctx)
 {
     (void)ctx;
+    if (id != t_helper + 1 || y1 < y0 || y0 < 0 || y1 > 1200) abort();
+    if (expect_shared && y1 - y0 > N3_PARFOR_BATCH) abort();
     for (int y = y0; y < y1; y++) __atomic_add_fetch(&cover[y], 1, __ATOMIC_RELAXED);
     if (y1 > y0) __atomic_or_fetch(&ids, 1u << id, __ATOMIC_RELAXED);
 }
@@ -171,6 +174,19 @@ int main(void)
     while (!g_aff[0] || !g_aff[1]) sched_yield();
     printf("%d %u %u %u %u", bad, g_par_calls, g_par_disp, g_par_disp3, g_aff[0] | (g_aff[1] << 8));
     for (unsigned i = 0; i < sizeof probe / sizeof probe[0]; i++) printf(" %u", used[i]);
+    /* Alternate actual routes. QUAD can finish before a helper wakes,
+       but must cover every row exactly once even with odd batch tails. */
+    for (int rows = 0; rows <= 1080; rows++) {
+        for (int iq = 1; iq >= 0; iq--) {
+            __atomic_store_n(&g_bb_quad_iq, iq, __ATOMIC_RELAXED);
+            expect_shared = iq && g_dec_cpus == 7u && rows >= 24;
+            u32 before = g_par_balanced;
+            for (int y = 0; y <= rows; y++) cover[y] = 0;
+            parfor_dispatch(rows, work, NULL);
+            if (g_par_balanced - before != (u32)expect_shared || cover[rows]) abort();
+            for (int y = 0; y < rows; y++) if (cover[y] != 1) abort();
+        }
+    }
     printf("\n");
     return 0;
 }
@@ -201,9 +217,12 @@ def test_pool_covers_every_row_once_on_the_planned_threads(tmp_path: Path, mask:
 def test_dispatch_and_helpers_use_the_plan() -> None:
     disp = _func(DAEMON, "static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)")
     assert "n3_parfor_helpers(total_rows, g_dec_cpus)" in disp and ">= 45" not in disp
-    assert "n3_parfor_slice(total_rows, nhelp, 0u, &c0, &c1);" in disp
+    assert "par_run_rows(total_rows, nhelp, 0u, fn, ctx);" in disp
     helper = _func(DAEMON, "static void par_helper_loop(int id)")
-    assert "n3_parfor_slice(total, nhelp, (u32)id + 1u, &y0, &y1);" in helper
+    assert "par_run_rows(total, nhelp, (u32)id + 1u, fn, ctx);" in helper
+    assert "n3_parfor_slice(total, nhelp, id, &y0, &y1);" in _func(DAEMON, "static void par_run_rows(")
+    assert "__atomic_store_n(&g_bb_quad_iq, sel_ant == ANT_QUAD && (fm_flags & FM_FLG_IQ_OUT)" in DAEMON
+    assert '" bal="' in DAEMON
     assert '#include "n3_parfor_plan.h"' in DAEMON
     assert '" par3="' in DAEMON
 

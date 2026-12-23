@@ -3,7 +3,7 @@
  * n3_mrc4_iq.h — Fixed-point coherent 4-antenna Maximal-Ratio Combining (MRC)
  * outputting combined 8-bit complex baseband I/Q (interleaved int8 I, int8 Q).
  *
- * Shared between the Sparrow2 CP Cortex-M7 hook (-nostdlib) and host unit tests.
+ * The Sparrow2 AP Cortex-M7 computes the weights, the CP applies them.
  *
  * Input: 8-byte IQ8X4 ring slots, one per sample with all 4 chains in the same path mode
  *   (w0 = [I0, Q0, I1, Q1], w1 = [I2, Q2, I3, Q3] as signed int8).
@@ -12,18 +12,13 @@
  *   dc_w[2] = -(dcI2, dcI3), dc_w[3] = -(dcQ2, dcQ3).
  *
  * Coherent combining math (Brennan 1959):
- *   1. Estimate smoothed per-chain power P[c] = E[|z_c|^2] on strided probes.
- *   2. Choose reference chain ref = argmax_c P[c]. Another chain becomes the reference
- *      only once its power is over 2x the current one (3 dB hysteresis): each
- *      switch re-seeds C[c] and steps the carrier phase of the output.
- *      P[c] uses a 1/16 IIR and C[c] a 1/32 IIR (~17 ms at one update per
- *      533 us), so one update moves a weight's phase by well under a degree
- *      instead of producing an FM spike on H-sync or the colour burst.
+ *   1. Score each carrier by power less envelope variation, smoothed at 1/16.
+ *   2. Choose the highest score, keeping the current reference until a
+ *      challenger beats it by 2x. Switching steps the combined carrier phase.
  *   3. Estimate smoothed cross-correlation C[c] = E[z_ref * conj(z_c)].
  *      Multiplying z_c by W[c] = C[c] / norm aligns z_c's carrier phase to z_ref
- *      and weights it proportionally to its SNR.
- *   4. Normalize sum_c |W[c]| = 256 (Q8) so combined output stays on the same
- *      int8 dynamic range as the input chains without clipping.
+ *      and favours coherent paths.
+ *   4. Normalize the approximate magnitudes to 256 (Q8) before packing.
  */
 #ifndef N3_MRC4_IQ_H
 #define N3_MRC4_IQ_H
@@ -31,7 +26,7 @@
 #include <stdint.h>
 
 typedef struct {
-    int32_t  pwr[4];     /* smoothed per-chain signal power */
+    int32_t  pwr[4];     /* smoothed, variation-adjusted carrier score */
     int32_t  cr[4];      /* smoothed Re(z_ref * conj(z_c)) */
     int32_t  ci[4];      /* smoothed Im(z_ref * conj(z_c)) */
     uint32_t wr[2];      /* packed int16x2 Q8 real weights: [Wr0, Wr1], [Wr2, Wr3] */
@@ -93,8 +88,9 @@ static __attribute__((noinline)) void n3_mrc4_probe(const uint32_t *s, const int
 
 /* Update coherent MRC weights from N3_MRC4_PROBES strided IQ8X4 probes across [0, n_slots).
  * A slot is 2 words (8 B). Sums are unshifted (weak chains keep their low bits; the weights are
- * ratios, so only the norm < 16 floor sees the scale). Worst case |v| <= 255: 24 * 2 * 255^2 = 3.1e6 per sum,
- * x3 in the smoothing, far inside int32. */
+ * ratios, so only the norm < 16 floor sees the scale). dcf_pack clamps to +/-4095 before rounding to
+ * int8 units, so |v| <= 384. The correlation magnitude is at most 24 * 2 * 384^2.
+ * Even the max + min/2 approximation (factor <= sqrt(1.25)) fits int32 after Q8 scaling. */
 static inline void n3_mrc4_update_weights(
     n3_mrc4_state_t *st, const uint32_t *src, uint32_t n_slots,
     const uint32_t dc_w[4], int cold_seed)
@@ -112,43 +108,48 @@ static inline void n3_mrc4_update_weights(
     /* Up to N3_MRC4_PROBES evenly-spaced probe slots across the chunk: the only reads of src */
     uint32_t step = n_slots / N3_MRC4_PROBES;
     if (step == 0u) step = 1u;
-    uint32_t n_probes = n_slots / step;
-    if (n_probes > N3_MRC4_PROBES) n_probes = N3_MRC4_PROBES;
+    const uint32_t n_probes = n_slots < N3_MRC4_PROBES ? n_slots : N3_MRC4_PROBES;
     uint32_t pw[2u * N3_MRC4_PROBES];
 
     /* No aggregate initializers here or below: in the -nostdlib M7 hooks GCC turns them into memset calls. */
-    int32_t p_acc[4], cr_acc[4], ci_acc[4];
+    int32_t prev[4], p_acc[4], cr_acc[4], ci_acc[4];
     for (uint32_t c = 0u; c < 4u; c++) {
-        p_acc[c] = 0;
-        cr_acc[c] = 0;
-        ci_acc[c] = 0;
+        prev[c] = p_acc[c] = 0;
+        cr_acc[c] = ci_acc[c] = 0;
     }
 
-    /* Pass 1: copy each probe slot out of src once, then per-chain power from the copy */
+    const int reset = cold_seed || !st->seeded;
+    /* A constant-envelope FM carrier keeps its power across probes. For independent
+     * complex Gaussian noise, power is exponential and E|p - p_prev| = E[p].
+     * Penalize that variation before smoothing. Starting prev at zero cancels
+     * the first sample. On a cold seed halve the penalty since there is only
+     * one block to judge and no history to recover from a low estimate. */
     for (uint32_t k = 0u; k < n_probes; k++) {
         const uint32_t *s = src + (k * step) * 2u;
         pw[2u * k]      = s[0];
         pw[2u * k + 1u] = s[1];
         n3_mrc4_probe(pw + 2u * k, nd, v);
         for (uint32_t c = 0u; c < 4u; c++) {
-            p_acc[c] += v[c] * v[c] + v[4u + c] * v[4u + c];
+            const int32_t p = v[c] * v[c] + v[4u + c] * v[4u + c];
+            p_acc[c] += p;
+            p_acc[c] -= n3_mrc4_abs32(p - prev[c]) >> reset;
+            prev[c] = p;
         }
     }
 
-    const int reset = cold_seed || !st->seeded;
     for (uint32_t c = 0u; c < 4u; c++) {
-        st->pwr[c] = reset ? p_acc[c] : (st->pwr[c] + ((p_acc[c] - st->pwr[c]) >> 4));
+        const int32_t score = reset ? p_acc[c] : st->pwr[c] + ((p_acc[c] - st->pwr[c]) >> 4);
+        st->pwr[c] = score > 0 ? score : 0;
     }
 
-    /* Select reference chain with 3 dB (2x power) hysteresis to avoid phase-jump chatter */
+    /* Apply the 2x hysteresis once against the incumbent. */
     uint32_t best = st->ref & 3u;
-    int32_t best_p = st->pwr[best];
-    int32_t thresh = best_p << 1;
+    const int32_t best_p = st->pwr[best];
+    int32_t thresh = reset ? best_p : best_p * 2;
     for (uint32_t c = 0u; c < 4u; c++) {
-        if (st->pwr[c] > (reset ? best_p : thresh)) {
+        if (st->pwr[c] > thresh) {
             best = c;
-            best_p = st->pwr[c];
-            thresh = best_p << 1;
+            thresh = st->pwr[c];
         }
     }
     const int ref_changed = reset || (best != st->ref);
@@ -164,40 +165,30 @@ static inline void n3_mrc4_update_weights(
         }
     }
 
-    int32_t norm = 0, max_other = 0;
+    /* Keep the peer correlation estimate on similar paths. A dominant
+     * reference must not be capped to the level of an arbitrarily weak copy.
+     * Track phase at 1/4 when the carrier score exceeds 3/8 of the current
+     * total reference power, otherwise smooth noisy probes at 1/16. */
+    int32_t norm = 0, ref_w = st->pwr[best];
+    const int shift = ref_w * 8 > cr_acc[best] * 3 ? 2 : 4;
     for (uint32_t c = 0u; c < 4u; c++) {
-        st->cr[c] = ref_changed ? cr_acc[c] : (st->cr[c] + ((cr_acc[c] - st->cr[c]) >> 5));
-        st->ci[c] = ref_changed ? ci_acc[c] : (st->ci[c] + ((ci_acc[c] - st->ci[c]) >> 5));
+        st->cr[c] = ref_changed ? cr_acc[c] : (st->cr[c] + ((cr_acc[c] - st->cr[c]) >> shift));
+        st->ci[c] = ref_changed ? ci_acc[c] : (st->ci[c] + ((ci_acc[c] - st->ci[c]) >> shift));
         if (c != best) {
             int32_t ar = n3_mrc4_abs32(st->cr[c]);
             int32_t ai = n3_mrc4_abs32(st->ci[c]);
             int32_t mag = (ar > ai) ? (ar + (ai >> 1)) : (ai + (ar >> 1));
             norm += mag;
-            if (mag > max_other) max_other = mag;
+            if (mag > ref_w) ref_w = mag;
         }
     }
-    /* Reference chain c==best has E|z_ref|^2 = |h_r|^2 + sigma^2 (noise-biased at low SNR).
-     * Use the strongest unbiased cross-correlation max_other as its weight when other chains
-     * carry signal, falling back to cr[best] only when all other chains are silent. */
-    const int32_t ref_w = (max_other > 0) ? max_other : st->cr[best];
-    norm += n3_mrc4_abs32(ref_w);
+    norm += ref_w;
 
-    int32_t wr[4], wi[4];
-    if (norm < 16) {
-        for (uint32_t c = 0u; c < 4u; c++) {
-            wr[c] = (c == best) ? 256 : 0;
-            wi[c] = 0;
-        }
-    } else {
-        /* Shift down to keep (cr * 256) inside int32 */
-        int32_t div = norm;
-        uint32_t sh = 0u;
-        while (div > 0x7fffff) { div >>= 1; sh++; }
-        for (uint32_t c = 0u; c < 4u; c++) {
-            const int32_t rc = (c == best) ? ref_w : st->cr[c];
-            wr[c] = ((rc >> sh) * 256) / div;
-            wi[c] = (c == best) ? 0 : (((st->ci[c] >> sh) * 256) / div);
-        }
+    int16_t wr[4], wi[4];
+    for (uint32_t c = 0u; c < 4u; c++) {
+        const int32_t rc = (c == best) ? ref_w : st->cr[c];
+        wr[c] = norm < 16 ? (c == best ? 256 : 0) : (rc * 256) / norm;
+        wi[c] = norm < 16 ? 0 : (st->ci[c] * 256) / norm;
     }
 
     st->wr[0]  = n3_mrc4_pack16(wr[0], wr[1]);

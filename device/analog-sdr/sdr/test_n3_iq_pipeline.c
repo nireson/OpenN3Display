@@ -76,12 +76,9 @@ static int diff_quad_demod(const uint32_t *ring, const int dc_i[4], const int dc
 int main(void)
 {
     int fail = 0;
-    const uint32_t N = 4096;
-    uint32_t *ring = (uint32_t *)calloc(N * 2u * 2u, sizeof(uint32_t));   /* 8 B a slot, 2 N slots for 30M */
-    int8_t   *iq   = (int8_t *)calloc(N * 2u, 1);
-    int8_t   *fm_a = (int8_t *)calloc(N, 1);
-    int8_t   *fm_b = (int8_t *)calloc(N, 1);
-    int8_t   *fm_d = (int8_t *)calloc(N, 1);
+    enum { N = 4096 };
+    static uint32_t ring[4 * N];   /* 8 B a slot, 2 N slots for 30M */
+    static int8_t iq[2 * N], fm_a[N], fm_b[N], fm_d[N];
 
     n3_mrc4_state_t mrc;
     n3_iq_demod_t dem, dem_s;
@@ -182,7 +179,7 @@ int main(void)
      *    file twice, plain (scalar path) and with -DN3_IQ_NEON -include test_neon_emul.h (NEON path), and
      *    requires the same digest: the two paths must compute the same bytes. */
     {
-        int8_t *raw = (int8_t *)calloc(N * 2u, 1);
+        static int8_t raw[2 * N];
         for (uint32_t k = 0; k < 2u * N; k++) raw[k] = (int8_t)(int32_t)((randu() * 256.0) - 128.0);
         raw[0] = 127; raw[1] = -128; raw[2] = -128; raw[3] = -128; /* extremes through the FIR */
         const int8_t *srcs[2] = { iq, raw };
@@ -203,7 +200,6 @@ int main(void)
             }
         }
         dem.use_lpf = 1; dem.use_click = 1;
-        free(raw);
         printf("digest=%08x\n", h);
     }
 
@@ -211,7 +207,7 @@ int main(void)
      *     tiles without a blanked sample (the dependency-free fast path, also forced onto the serial loop by
      *     passing the blank bit), tiles with blanks at the start, the end and in runs, every length 0 .. 256. */
     {
-        uint16_t ix[N3_IQ_TILE];
+        uint16_t ix[N3_IQ_TILE] = {0};
         int8_t got[N3_IQ_TILE], ref[N3_IQ_TILE], slow[N3_IQ_TILE];
         int bad = 0, fast_tiles = 0, slow_tiles = 0;
         for (uint32_t t = 0; t < 2000u; t++) {
@@ -262,7 +258,7 @@ int main(void)
                 const double wr = (int16_t)(mrc.wr[c >> 1] >> ((c & 1u) * 16u));
                 const double wi = (int16_t)(mrc.wi[c >> 1] >> ((c & 1u) * 16u));
                 const double a = atan2(wi, wr);
-                if (u >= 32) {   /* after the 1/32 IIR has settled from the cold seed */
+                if (u >= 32) {   /* after the initial settling period */
                     double d = fabs(a - prev[c]);
                     if (d > 3.141592653589793) d = 2.0 * 3.141592653589793 - d;
                     if (d > max_step) max_step = d;
@@ -291,7 +287,105 @@ int main(void)
         if (!(err < 10.0)) { fprintf(stderr, "FAIL: weight phase error %.2f deg after a turn\n", err); fail++; }
     }
 
-    free(ring); free(iq); free(fm_a); free(fm_b); free(fm_d);
+    /* A strong path and a weak copy, equal receiver noise floors. In the
+     * noise-free limit the amplitude ratio should survive normalization. */
+    {
+        const uint32_t zero[4] = {0};
+        n3_mrc4_reset(&mrc);
+        for (int k = 0; k < 24; k++) {
+            ring[2*k] = 80u | (10u << 16);
+            ring[2*k+1] = 0;
+        }
+        n3_mrc4_update_weights(&mrc, ring, 24, zero, 1);
+        int strong = (int16_t)mrc.wr[0], weak = (int16_t)(mrc.wr[0] >> 16);
+        printf("8:1 paths, Q8 weights %d and %d\n", strong, weak);
+        if (weak <= 0 || strong < 7 * weak || strong > 9 * weak) fail++;
+
+        /* Two challengers clear the original reference's 3 dB margin.
+         * The strongest one must win regardless of scan order. */
+        for (int k = 0; k < 24; k++) {
+            ring[2*k] = 10u;
+            ring[2*k+1] = 0;
+        }
+        n3_mrc4_update_weights(&mrc, ring, 24, zero, 1);
+        for (int k = 0; k < 24; k++) {
+            ring[2*k] = 10u | (64u << 16);
+            ring[2*k+1] = 72u;
+        }
+        n3_mrc4_update_weights(&mrc, ring, 24, zero, 0);
+        printf("Handoff to chain %u (expect 2)\n", mrc.ref);
+        if (mrc.ref != 2) fail++;
+
+        /* A loud, noise-only input vs three copies of the same FM signal.
+         * Each Gaussian component has SD 40, giving the bad input twice
+         * the total power of a 40-code carrier. */
+        const double good[4] = { 0, 40, 40, 40 };
+        const int no_dc[4] = {0};
+        int noisy_refs = 0;
+        for (int u = 0; u < 200; u++) {
+            gen_iq8x4(ring, 24, good, phases, no_dc, no_dc, 4.0, 0.05, 0.14);
+            for (int k = 0; k < 24; k++) {
+                const uint8_t ni = (uint8_t)clip8(40.0 * randn());
+                const uint8_t nq = (uint8_t)clip8(40.0 * randn());
+                ring[2*k] = (ring[2*k] & 0xffff0000u) | ni | ((uint32_t)nq << 8);
+            }
+            n3_mrc4_update_weights(&mrc, ring, 24, zero, u == 0);
+            if (u >= 50 && mrc.ref == 0) noisy_refs++;
+        }
+        printf("Noise-only reference after settling: %d/150\n", noisy_refs);
+        if (noisy_refs) fail++;
+
+        /* Rotate one coherent path by 90 degrees. Check the recovered
+         * weight after 12 updates (~6.4 ms with full 2048-sample jobs). */
+        for (int k = 0; k < 24; k++) {
+            ring[2*k] = 60u | (40u << 16);
+            ring[2*k+1] = 0;
+        }
+        n3_mrc4_update_weights(&mrc, ring, 24, zero, 1);
+        for (int k = 0; k < 24; k++) ring[2*k] = 60u | (40u << 24);
+        for (int u = 0; u < 12; u++) n3_mrc4_update_weights(&mrc, ring, 24, zero, 0);
+        double lag = atan2((int16_t)(mrc.wr[0] >> 16), -(int16_t)(mrc.wi[0] >> 16));
+        printf("Clean 90 deg turn, residual after 12 updates: %.2f deg\n", lag * 57.295779513);
+        if (mrc.ref != 0 || (int16_t)(mrc.wi[0] >> 16) >= 0 || fabs(lag) > 0.1) fail++;
+
+        /* Identical FM and receiver noise, first static and then with
+         * opposing phase ramps (~30 Hz at 533 us/update). Compare FM error
+         * after the real Q8 combiner, IF filter, discriminator and blanker. */
+        const double moving_amps[4] = { 45, 40, 40, 40 };
+        const uint32_t seed = g_rng;
+        double mse[2] = {0};
+        for (int moving = 0; moving <= 1; moving++) {
+            g_rng = seed;
+            n3_iq_demod_reset(&dem);
+            n3_mrc4_reset(&mrc);
+            for (int u = 0; u < 160; u++) {
+                const double drift = moving * u * 0.1;
+                const double ph[4] = {0, 1.27 + drift, -2.48 - drift, 2.81 + drift};
+                gen_iq8x4(ring, 2048, moving_amps, ph, no_dc, no_dc, 8, 0.05, 0.14);
+                n3_mrc4_update_weights(&mrc, ring, 2048, zero, u == 0);
+                n3_mrc4_combine_15m_ref(&mrc, ring, iq, 2048, zero);
+                n3_iq_demod_block(&dem, iq, fm_a, 2048);
+                if (u < 32) continue;
+                /* The synthetic oscillator starts over on each block. */
+                for (int k = 16; k < 2048; k++) {
+                    double truth = (0.05 + 0.14 * sin(6.283185307179586 * (k - 4) / 192)) * 256;
+                    double error = fm_a[k] - truth;
+                    mse[moving] += error * error;
+                }
+            }
+            mse[moving] /= (160 - 32) * (2048 - 16);
+        }
+        printf("Static / rotating FM mean squared error: %.2f / %.2f\n", mse[0], mse[1]);
+        if (mse[0] > 17.0 || mse[1] > 1.25 * mse[0]) fail++;
+
+        /* Extreme DC and samples bound the Q8 multiply. */
+        const uint32_t max_dc[4] = {0xff00ff00u, 0xff00ff00u, 0xff00ff00u, 0xff00ff00u};
+        for (int k = 0; k < 48; k++) ring[k] = 0x80808080u;
+        n3_mrc4_update_weights(&mrc, ring, 24, max_dc, 1);
+        for (int i = 0; i < 2; i++)
+            if (mrc.wr[i] != 0x00400040u || mrc.wi[i]) fail++;
+    }
+
     if (fail) { printf("FAILED (%d)\n", fail); return 1; }
     printf("ALL PASS\n");
     return 0;

@@ -218,6 +218,35 @@ int main(void)
         splits_ok &= (g_out_n == na);
         for (u32 k = 0; k < na; k++) splits_ok &= (a[k] == b[k]);
     }
+    /* Exercise every alignment relative to the window probe. Hold the
+       trailing part of a split run until it reaches the 32-sample cutoff. */
+    for (u32 start = 32; start < 64; start++) {
+        for (u32 len = 31; len <= 33; len++) {
+            for (u32 k = 0; k < 128; k++) {
+                const int marker = k >= start && k < start + len;
+                iq[2*k] = marker ? 0x7f : 60;
+                iq[2*k+1] = marker ? 0x80 : 0;
+            }
+            g_iq_restart = 1; g_out = a; g_out_n = 0;
+            bb_ring_push(iq, 256);
+            if (g_out_n != 128) abort();
+            if (len < 32) {
+                n3_iq_demod_reset(&g_iq_dem);
+                n3_iq_demod_block(&g_iq_dem, (const s8 *)iq, (s8 *)fresh, 128);
+                for (u32 k = 0; k < 128; k++) if (fresh[k] != a[k]) abort();
+            } else {
+                for (u32 k = 0; k < len; k++)
+                    if (a[start+k] != (k & 1u ? 0x80 : 0x7f)) abort();
+            }
+            for (u32 split = 2*start; split <= 2*(start+len); split++) {
+                g_iq_restart = 1; g_out = b; g_out_n = 0;
+                bb_ring_push(iq, split);
+                bb_ring_push(iq + split, 256 - split);
+                if (g_out_n != 128) abort();
+                for (u32 k = 0; k < 128; k++) if (a[k] != b[k]) abort();
+            }
+        }
+    }
     printf("%u %d %d %d %ld %d %u\n", na, marks_ok, sig_ok, restart_ok, s / 8000, splits_ok, click_diff / 20u);
     return 0;
 }
@@ -362,7 +391,9 @@ int main(void)
     for (int c = 0; c < 4; c++) {
         int32_t p = 0;
         for (int k = 0; k < 48; k += 2) p += 2 * (k + 10 * c) * (k + 10 * c);
-        bad += st.pwr[c] != p;
+        /* Cold penalty for a monotonically increasing power sequence
+           telescopes to half the final probe power. */
+        bad += st.pwr[c] != p - (46 + 10 * c) * (46 + 10 * c);
     }
     printf("%d\n", bad);
     return 0;

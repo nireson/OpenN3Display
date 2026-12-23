@@ -2151,9 +2151,8 @@ static struct {
 /* QUAD i8x4 ring (dma_cfg RXDFE_CFG_I8X4): 8 B per sample, int8 each, with all 4 chains in the same path mode:
  * word 0 = [I0 Q0 I1 Q1] (RX0, RX1), word 1 = [I2 Q2 I3 Q3] (ANT2, ANT3).
  * Runs the same chord/circle DC fit (dcf_fit) as DUAL across all 4 chains using one 64-bit ldrd per probe
- * (DCF_LEAN stride, <= 40 probes per 512-sample chunk = ~16 us, hidden under the CP's ~24 us Mode 7 job).
- * Each int8 is scaled << 4 into int16 so dcf_fit() and the AGC (*out_ma = max_c mean_abs) run on the exact
- * 16x i16x2 scale, tracking Sparrow2's 1 ms subframe DC jumps in 33 us while preventing int8 clipping. */
+ * (up to 24 probes at offsets 0, 5, 80, 85, ...). Scale each signed byte by 16 so dcf_fit() and
+ * the AGC (*out_ma = max_c mean_abs) run on the i16x2 scale. */
 static __attribute__((noinline)) void quad_dc_probe(const uint32_t *src, uint32_t n_samps,
                           int cold_seed, uint32_t out_dc[4], uint32_t *out_ma)
 {
@@ -2175,7 +2174,7 @@ static __attribute__((noinline)) void quad_dc_probe(const uint32_t *src, uint32_
 #endif
         const int8_t *b = (const int8_t *)ww;
         for (uint32_t c = 0u; c < 4u; c++) {
-            z[c][k] = ((uint32_t)(uint16_t)(b[2u * c] << 4)) | ((uint32_t)(uint16_t)(b[2u * c + 1u] << 4) << 16);
+            z[c][k] = ((uint32_t)(uint16_t)(b[2u * c] * 16)) | ((uint32_t)(uint16_t)(b[2u * c + 1u] * 16) << 16);
         }
         p += step;
         step = (80u * 2u) - step;
@@ -2197,8 +2196,8 @@ static __attribute__((noinline)) void quad_dc_probe(const uint32_t *src, uint32_
 }
 
 /* FM flag FM_FLG_IQ_OUT: coherent 4-antenna MRC weights (sdr/n3_mrc4_iq.h) on the same 8 B slots and the negated
- * DC of quad_dc_probe(). Smoothed across chunks and epochs; cold_seed (g_cp_need_reseed: cold arm, gain change)
- * restarts power, reference chain and correlation from this chunk alone. Updated on a cold seed, before the first
+ * DC of quad_dc_probe(). A cold DMA arm clears seeded. Gain changes preserve the weights.
+ * Updated on a cold seed, before the first
  * seed and on every 4th chunk otherwise (~1.9 kHz at 7.5 k chunks/s, far faster than antenna or head motion):
  * the 24 uncached SHARERAM probe reads are the cost, and mrc4_iq_load() reloads the held weights every chunk. */
 static n3_mrc4_state_t g_mrc4;

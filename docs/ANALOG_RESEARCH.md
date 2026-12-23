@@ -2479,6 +2479,8 @@ Hook sizes in v0.6.2: `s2_ap_hook.bin` **24,549 / 24,576 B** ITCM, `s2_cp_hook_n
 
 ### 39.1 Coherent 4-antenna MRC to int8 I/Q (`CP_OP_MRC4_IQ_15M = 8`)
 
+The following measurements describe the original estimator. See §41 for the revised reference selection, phase tracking and decoder scheduling.
+
 Until v0.6.1, QUAD4R combined the four chains differentially on the CP and sent FM samples (mode 7, §37.6). v0.6.2 combines them coherently and sends the combined complex baseband to the A55 instead, as interleaved int8 (I, Q) at 15.36 MSPS (2 B a sample).
 
 - **Contract.** CP op `CP_OP_MRC4_IQ_15M = 8` (`sdr/s2_cp_offload.h`). The CP hook reports it with `CP_CAPS3_WORD = CP_CAPS_IQ_MRC` (`'CIQ2'`, `0x32514943`), which also covers op 9 (§39.4). The AP hook then sets `ODJI_CAP_IQ_MRC` (`1u << 6`) and `ODJI_CAP_IQ_PAIR` (`1u << 7`), and the daemon asks for I/Q with FM flag `FM_FLG_IQ_OUT`. Configuration fallback: `/data/local/tmp/odji/no_iq_mrc` keeps QUAD on the CP's FM detector (10 MHz only), for A/B.
@@ -2554,6 +2556,8 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 ### 40.2 `parfor_dispatch` and the 45-row threshold (why L4 lost the bench)
 
+The fixed thirds below still apply to DUAL. See §41 for coherent QUAD on three cores.
+
 - **The bug.** `parfor_dispatch` woke two helpers only for `rows >= 45` and one for 24-44 rows. NTSC with 8 strips gives 240 / 8 = **30 rows** a strip, PAL 288 / 8 = 36, and 6 strips give 40 (NTSC). Each per-strip parfor stage of the W3/W4 runs therefore ran on two threads, not three. The bench measured `dec_us` ~13 ms against 8.4 ms with 4 strips (§36.3), a ratio of **1.55**. Two threads instead of three on the parallel stages predict up to 1.5. §36.4 put the loss down to per-strip overhead, but this threshold explains most of it.
 - **Fix.** The helper count and the slices now come from `sdr/n3_parfor_plan.h`: below `N3_PARFOR_MIN_ROWS = 24` the caller runs alone, and from 24 rows (8 a slice) every core of the decode mask gets a slice: three threads on `7u`, two on `6u`. The slice edges are v0.6.3's (caller `[0, n/3)`, helpers `[n/3, 2n/3)` and `[2n/3, n)`; two-way `[0, n/2)` and `[n/2, n)`). The decoder gives the same bytes for any split (`test_cvbs_quality.c`, `parfor_reversed` / `parfor_tiny`), so the default 4-strip output does not change: 60- and 72-row strips already had two helpers. `[perf]` has a new field `par3=`, the parfor calls that ran on three threads (cumulative, like `par=`).
 - **8 strips stay opt-in (`exp_strips8`).** 8 strips are not byte-identical to 4: the H grid is refitted after every strip, so line positions move by a fraction of a sample (`test_cvbs.c` `test_strips`: within Y mean 0.1, max 6). They also have not been benched since the fix. `c.n_strips = g_strips8 ? CVBS_STRIPS_MAX : CVBS_STRIPS`. The golden hashes (`test_cvbs_quality.c`, 4 strips) are unchanged.
@@ -2570,3 +2574,36 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 - `build_userspace.ps1` (NDK r26): `s2_sdr_daemon` `6b017b15…`, `n3_analog_disp` `3ab56c5f…`. `n3_lk_load` and `mod_n3_menu.so` rebuilt byte-identical. `analog.stamp` and `device/prebuilt/analog/SHA256SUMS.txt` updated. M7 hooks untouched.
 - pytest: the targeted suites (`test_iq_mrc`, `test_iq_thread`, `test_atan2_lut`, `test_radio_halt`, `test_goal4_exp_flags`, `test_phase1b_wiring`, `test_wave2_hardening`, `test_exp_vsync_race`, `test_parfor_plan`) 159 passed; `test_analog_native` (every native C suite, golden CVBS hashes included), `test_licenses` and `test_manifest_integrity` 62 passed. Full suite (`pytest tests`): **1430 passed**.
+
+## 41. QUAD4R carrier tracking and decode latency after `af97fa1`
+
+The F1 bench report on `af97fa1` had 60 fps, four successful cold starts on a `4,4,4,4` unit and no ring or I/Q drops. Decode averaged about 10.1 ms in QUAD and 7.1–7.4 ms in DUAL. Switching off coherent I/Q removed the gap but hurt picture quality in that comparison. The runs used different hand movements. They do not establish a general advantage for either mode.
+
+### 41.1 Reference selection and phase tracking
+
+The old reference search applied its 2× margin again after each candidate, so a qualifying early lane could hide a stronger one. It also treated all received power as useful and gave the reference the weight of the strongest peer even when the peer was nearly silent.
+
+The AP now subtracts absolute changes in probe power from the power sum, with half the penalty on the initial block. This discounts erratic envelopes. The smoothed score sets a floor on the reference weight. The 2× margin applies once against the incumbent. The correlation filter updates by 1/4 when the score exceeds 3/8 of current reference power and by 1/16 otherwise. These are empirical settings. The estimator still uses at most 24 ring probes every fourth chunk. The CP kernel and I/Q wire format are unchanged.
+
+[OFFLINE] `sdr/test_n3_iq_pipeline.c` with the old and new estimator on the same synthetic inputs gave the following results. FM errors are in squared discriminator codes, separate from picture SNR.
+
+| Test | `af97fa1` | Revised |
+|---|---:|---:|
+| Weights for an 8:1 amplitude ratio | 128, 128 | 227, 28 |
+| Noise-only lane selected after settling | 150/150 | 0/150 |
+| Residual after a 90° turn and 12 updates | 65.01° | 1.70° |
+| Static FM mean squared error | 16.14 | 16.16 |
+| Opposing phase ramps, FM mean squared error | 80.82 | 17.22 |
+| Largest weak stationary weight step | 1.37° | 2.21° |
+
+The last result shows the cost of faster tracking. Both runs had zero reference switches in the stationary test. The phase ramps are a controlled test of tracking. They do not reproduce an F1 flight, and strong interference or unequal receiver noise can still defeat the estimator.
+
+[OFFLINE] A replay of the two older `rx4_live/cap_mf_on*.iq` captures (104,448 samples each) through the DC probe, weight updates, scalar combiner and demodulator never selected RX0 or RX1 with either build. Those lanes were silent in the first capture and zero for 98.6% of the second. The number of FM samples with magnitude at least 100 stayed at 21 on the first and rose from 175 to 180 on the second. This counts extreme discriminator outputs, not visible picture defects. Neither capture has four live carriers.
+
+Arm GCC 14.2 reports 400 bytes of stack for the estimator, up from 392. The separate DC probe still uses 472 bytes. The probe count and update cadence are unchanged, but the new arithmetic still needs an AP timing check.
+
+### 41.2 Core 0 contention
+
+The USB and I/Q threads can preempt a decoder on Core 0. With fixed thirds that worker owns 20 rows of a 60-row job. Coherent QUAD with two helpers now lets any free worker claim the next four rows. The existing completion barrier and per-worker scratch buffers remain. `[perf] bal=` counts shared jobs cumulatively. DUAL, 20 MHz, `no_iq_mrc` and `exp_dec_cores12` keep fixed splits. In the I/Q stage, a non-marker at the end of a 32-sample window rules out any qualifying run starting in it. Possible runs still get the exact scan.
+
+[MODEL] On host pthreads with a synthetic cost of 10 µs per row, the median for 60 rows was 400 µs fixed and 240 µs shared when one worker took twice as long per row. Equal workers took about 200 µs either way. The model excludes Android scheduling, real filter cost and display latency. See AGENT_KT §7.2 for the live checks.

@@ -60,7 +60,7 @@ typedef struct {
 } cvbs_view_t;
 
 typedef void (*cvbs_slice_fn)(int i0, int i1, int slice, void *ctx);
-typedef void (*cvbs_parfor_fn)(int n, cvbs_slice_fn fn, void *ctx);   /* run fn over [0, n) in <= 4 slices */
+typedef void (*cvbs_parfor_fn)(int n, cvbs_slice_fn fn, void *ctx);   /* cover [0,n) once, <= 4 concurrent slice IDs */
 
 typedef struct {
     uint32_t fs;               /* sample rate, Hz */
