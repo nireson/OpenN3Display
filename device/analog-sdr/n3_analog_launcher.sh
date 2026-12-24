@@ -897,8 +897,16 @@ start_lock_acquire() {
 # $1 = stop: wait for either.
 start_lock_wait() {
     w=0
+    unmarked=0
     while ! start_lock_acquire; do
-        [ "$1" = stop ] || [ -e "$START_LOCK/stop" ] || return 1
+        # A lock without the mark is another start only if it stays so for three looks: a stop
+        # marks it just after taking it, and may release it between our attempt and this look.
+        if [ "$1" = stop ] || [ -e "$START_LOCK/stop" ] || [ ! -d "$START_LOCK" ]; then
+            unmarked=0
+        else
+            unmarked=$((unmarked + 1))
+            [ "$unmarked" -lt 3 ] || return 1
+        fi
         [ "$w" -lt 375 ] || return 1
         sleep 0.2
         w=$((w + 1))
