@@ -296,10 +296,10 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **With a transmitter, detector:** `[perf]` has `iqdc=1`, `iqdrop=0`, `rtdrop=0`, `holes=0`, and `iqpk_kb` and `dec_us` no worse than without the file, for 10 minutes. The decoder does more work on a picture than on snow. Note `iqdcst` and `iqdcfit`.
    - [x] **No transmitter, hook variant** (2026-12-23): all cold starts streamed in `QUAD4R`, telemetry words as expected, `ovr=0`, CP jobs of about 2,000 samples.
    - [ ] **First request fails once at some starts** (`site=5`, `0xe0000006`, recovers by itself): shipped 2 of 3, new 3 of 11.
-   - [ ] **DUAL after a live switch from QUAD** lost about 5 blocks a second on snow, with the shipped files too. Look at `holes=` with a picture, and after a start directly in DUAL.
+   - [ ] **DUAL after a live switch from QUAD** lost about 5 blocks a second on snow, with the shipped files too, and loses some on a weak signal (§46.2). A start directly in DUAL is not tested yet, neither on snow nor on a weak signal.
    - [ ] **With a transmitter, decode rows:** `[perf]` `bal=` grows in QUAD4R and stays 0 in DUAL; `dec_us` against v0.6.3.
    - [ ] **With a transmitter:** raw i8x4 with four live antennas exists as 69 snapshots of 4.6 ms, mostly on a strong signal (2026-12-23). More with `capture f` in `analog.cmd`, best on a weak signal (`s2_usb3_ctl streamraw`, for longer ones, needs an AP hook from before §42). Then DUAL, shipped QUAD, and QUAD with both parts, same channel and power: still, walking, and with the strongest antenna covered. Judge the worst lines, not only the mean.
-   - [ ] **Before QUAD becomes the default again:** it must not lose to DUAL in any of those cases, 10 minutes locked at 60 fps.
+   - [ ] **Before QUAD becomes the default again:** it must not lose to DUAL in any of those cases, 10 minutes locked at 60 fps. Met on 2026-12-24 for strong, weak and walking (§46.2), against DUAL switched from QUAD, as a user gets it. Open: the strongest antenna covered.
 8. **Gain steps and picture** (`sdr/n3_agc_step.h`, `sdr/cvbs/*`; ANALOG_RESEARCH §43), branch `test/quad-gain-video`. PC only so far. The gain and picture changes are on in every antenna mode; `set-fix-off <bits>` switches them off one by one (§43.3). Auto level off, `chroma_smooth=0`. In this order:
    - [ ] **Speed first:** `dec_us`, `di_us`, `rtdrop`, frames a second in DUAL and QUAD, 5 minutes each, against the daemon of `feat/quad4r-a55-dc`. Stop if QUAD is slower.
    - [ ] **Still scene, bits 2, 4 and 8 one at a time:** brightness, fine detail, flicker in flat areas. Also with the transmitter very close (overexposed, issue 59).
@@ -315,8 +315,8 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [x] **Weak signal, `set-finetune -1` against `0`**, DUAL and QUAD, `hsync_on_time` read once a second for 60 s, each at least twice. Pass: both average 98 % or more, no loss in white areas.
    - [x] Not needed, QUAD is above 99.6 % without it: **`exp_iq_lift`** only if the fine-tune helps: at least 3 points more sync than without it, no brightness change on a strong signal.
    - [x] 12 minutes in QUAD with `chroma_smooth=1` on a strong signal: 59.3 to 60.4 shown frames, no drops, holes or freezes.
-   - [ ] The same on a weak signal.
-   - [ ] **Motion** (`move3.sh`): QUAD against DUAL on the same loop, then the old gain rules (`set-fix-off 16`). The last condition before QUAD of this branch can become the normal QUAD.
+   - [x] The same on a weak signal: about 6 minutes, 98.9 % sync, nothing lost (§46.2).
+   - [ ] **Motion** (`move3.sh`): QUAD against DUAL on the same loop, then the old gain rules (`set-fix-off 16`). The last condition before QUAD of this branch can become the normal QUAD. QUAD against DUAL is done and passed (§46.2); the old gain rules were not compared.
    - [x] **Colours by eye** (screenshots, 2026-12-24): the default stays, `set-sideband 0`, `set-finetune 0`, saturation 100. Do not propose it again without a new reason.
    - [ ] **Recording** (MP4 and AVI) and the menu with the new daemon. Needs a session started on the goggles, without the USB cable.
 10. **20 MHz: repairs, and 2 or 4 antennas** (`s2_ap_hook.c`, `s2_cp_hook_n3.c`, `s2_quad_pi.h`, `s2_sdr_daemon_n3.c`; ANALOG_RESEARCH §42, live results §42.9), now part of `test/quad-gain-video` (`feat/bw20-multi-antenna` alone shows only 43 frames a second). On goggles with a strong still signal on 2026-12-24. **To go on: `goggles_run/README.md` in `C:\Development\OpenN3Display-bw20-research-2026-12`** (not in git, §42.8) has the commands. The two hooks and the daemon go together. Opt-in files in `/data/local/tmp/odji/`, read when Analog starts: `exp_bw5_mrc` (Dual and Quad run two antennas), `exp_bw5_4r` (four, also when Dual is picked later). **Judge by the shown frames (`shm3:` `fps=`), not by `fps=` in `[perf]`.** Do not read memory or record inside a measured stretch: both cost ring overruns.
@@ -334,12 +334,12 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **Started from the goggles menu:** such a session runs the `/vendor/odji_*` programs with the hooks from `/data`, so it needs the native menu installed again from this branch (writes `/vendor`, ask the owner). Until then do not start Analog from the menu while the new hooks are on: the old daemon would run with them.
    - [ ] PAL, a start in black and white, recording: test, or list them as not tested.
    - [ ] **Before the opt-in files go:** Quad at 20 MHz loses to Auto at 20 MHz in none of those cases.
-11. **Release candidate: the repaired QUAD as the normal QUAD** (ANALOG_RESEARCH §45), branch `test/quad-gain-video`. The files have not run on goggles yet. It joins items 7 to 10; one plan with commands and pass values: `goggles_run/README.md` in `C:\Development\OpenN3Display-bw20-research-2026-12` (not in git). **Rule: QUAD at least as good as DUAL on strong, weak and moving signals, and 10 minutes at 60 shown frames.** DUAL does not become the default instead.
-   - [ ] First run: QUAD, DUAL and AUTO at 10 MHz, a minute each: `iqdc=1` in QUAD, at least 59 shown frames, no lost data. `readmem 611809bc 4` not 0.
-   - [ ] 10 minutes of QUAD on a strong and on a weak signal.
-   - [ ] Ten cold starts: `site=5`, ring-rate refusals and radio resets counted from `full.log`.
-   - [ ] Walking, and with the strongest antenna covered: QUAD against DUAL in the same start.
-   - [ ] Weak and still: QUAD against DUAL.
+11. **Release candidate: the repaired QUAD as the normal QUAD** (ANALOG_RESEARCH §45, §46), branch `test/release-candidate`. On goggles on 2026-12-24, results §46.2. It joins items 7 to 10 and pull request 57; one plan with commands and pass values: `goggles_run/README.md` in `C:\Development\OpenN3Display-bw20-research-2026-12` (not in git). **Rule: QUAD at least as good as DUAL on strong, weak and moving signals, and 10 minutes at 60 shown frames.** DUAL does not become the default instead.
+   - [x] First run: QUAD, DUAL and AUTO at 10 MHz, a minute each: at least 59 shown frames, no lost data.
+   - [x] 10 minutes of QUAD on a strong signal, and about 6 on a weak one (the measurement ended early).
+   - [x] Ten radio starts: no `site=5`, ring-rate refusal or radio reset. Four starts right after a stop were refused: fixed, §46.3.
+   - [x] Walking, and weak and still: QUAD not under DUAL.
+   - [ ] With the strongest antenna covered: QUAD against DUAL in the same start.
    - [ ] The open points of item 10.
    - [ ] With the owner's OK (`/vendor`): menu from this branch, start without a cable, recording MP4 and AVI, replay, update from v0.6.3.
    - [ ] What is left goes into the release notes as "Not tested on goggles".

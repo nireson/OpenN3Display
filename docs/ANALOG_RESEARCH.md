@@ -3229,7 +3229,7 @@ Full suite: **1,590 passed**, none skipped. Five faults put back on purpose (old
 
 ## 46. Low Latency Mode (pull request 57) joined with the repaired QUAD (2026-12-24)
 
-PC only: nothing of this has run on goggles. Branch `test/release-candidate`. The mode itself: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+On goggles since 2026-12-24, §46.2. Branch `test/release-candidate`. The mode itself: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
 
 | Place | What was kept |
 |---|---|
@@ -3250,4 +3250,41 @@ Not changed, to know: the low-battery beep (from the lower of DJI's percentage a
 
 Windows, 2026-12-24: **1,611 passed, 4 skipped** (they need Linux). Checked with the fault put back on purpose: the interrupt on again with a failing link, the watcher at work with the mode Off, PAL rows waiting for Ultra. The simulated display of `test_n3_lcd.c` ran here without its two tests of thread priorities; two of the three skipped thread tests ran once through an adapter and passed, the third depends on short sleeps and fails about one time in four on Windows, with the code of pull request 57 alone as well.
 
-**Never run on goggles:** this combination. Files: `s2_ap_hook.bin` `32a1d897`, `s2_cp_hook_n3.bin` `540be1be`, `s2_sdr_daemon` `ed0984fe`, `n3_analog_disp` `fe72f1b9`.
+Files, on goggles in §46.2: `s2_ap_hook.bin` `32a1d897`, `s2_cp_hook_n3.bin` `540be1be`, `s2_sdr_daemon` `ed0984fe`, `n3_analog_disp` `fe72f1b9`.
+
+### 46.2 On goggles with a transmitter (2026-12-24)
+
+One N3, one transmitter on A1 (5865 MHz), NTSC, files of §46.1 in `/data/dji/analog` only. Raw logs and every run: `goggles_run/RESULTS.md` and `results/` in the 20 MHz research folder (§42.8). `[LIVE]` unless marked.
+SHOWN = `shm3:` `fps=`. Sync = `hsync_on_time`, read about once a second.
+
+| Test | Result |
+|---|---|
+| QUAD near, 10 minutes | SHOWN 59.9 (lowest 2 s line 58.9), sync 100 %, nothing lost |
+| QUAD, ten radio starts | SHOWN 59.9, sync 98.6 to 99.9 %, no `site=5`, reset or fallback |
+| Weak and still (-55 to -56 dB), one start, DUAL QUAD QUAD DUAL, 60 s each | sync 91.9, **96.3, 98.0**, 95.7 %; seconds under 95 %: DUAL 27, QUAD 14 of 120; holes: DUAL 3, QUAD 0 |
+| QUAD on that signal, one long run | sync 98.9 %, no second under 50 %, nothing lost. **About 6 minutes, not the 10 asked for:** the measuring shell ended early |
+| Walking, switched live, 20 s phases, three pairs | DUAL 98.9 / 70.0 / 40.6, QUAD 99.5 / 99.7 / 87.8 % |
+| Walking, one session each, 80 s (DUAL switched from QUAD at its beginning) | QUAD 78.9, DUAL 66.8 %. At equal level only 2 to 5 points apart (-50s: 92 against 87); DUAL's walk had more seconds without signal |
+| Low Latency Off | no LCD line at all, 59.9, 99.9 %, `lat_us` 4444 (median of the 2 s lines) |
+| Standard and Ultra, 180 s each | 59.9, 98.7 and 98.8 %, locked once, 60 Hz back at the end, `lat_us` 1064 and 1070 |
+| Off to Standard and back, six live changes | QUAD to DUAL and back, picture there within 5 s each time |
+| Standard at 20 MHz with four antennas | 59.9, 100 %, stays `QUAD4R` |
+| 20 MHz near: one antenna 2 minutes, four antennas 10 minutes | 59.9 both, 99.1 and 99.9 %, nothing lost |
+| 20 MHz, ten channels, antenna modes, colour, with two and with four antennas | all back after 1.2 to 3.3 s |
+| 20 MHz weak, four antennas against one, two starts | 98.9 99.4 against 86.8 87.3, and 97.1 94.9 against 93.3 92.7 % |
+| Transmitter battery empty, then replaced | no crash or radio reset without a signal; picture back in the same session, 99.7 % |
+
+**What it says.** QUAD was not under DUAL on a strong signal, a weak one, or walking, in any pair with the transmitter on. It lost no radio data in any measured stretch (single holes at some starts and while a raw
+recording was written). DUAL at 10 MHz did in all six weak or walking stretches under about -48 dB. Below about -60 dB both break up. At 20 MHz four antennas beat one on a weak signal; whether 20 MHz beats 10 MHz is open
+(different starts, and half of the 20 MHz recordings could not be scored).
+
+**What it does not say.** Every DUAL stretch at 10 MHz with the mode Off ran in a session that had started in QUAD and was switched by the script. **A start directly in DUAL on a weak signal was not tested**, so the switch is not ruled
+out as the cause of its lost data, nor as a handicap in the comparison. It is how a user gets DUAL, though: every start is in QUAD, and a choice by hand lasts one session (only Low Latency starts in DUAL). One unit, one home, one day; the weak comparison is one start at one place. One more walking pair (MV1b) is left out: its QUAD part had 0.5 % sync because the
+transmitter was off, as the owner said; its DUAL part had 50.2 % and SHOWN 52.9. `signal_db` of one antenna read about 10 dB lower than four in one start (W_a4) and the same in the other (W_b4); QUAD and DUAL read the same in W10.
+Not tested: PAL, recording with these files, a start from the goggles menu and a `/vendor` install, two antennas at 20 MHz on a weak signal, a covered antenna, delay from camera to screen, Low Latency on a weak signal.
+
+### 46.3 A start right after a stop was refused
+
+Four starts of §46.2 ended with `another Analog start is in progress`. `start_lock_wait start` failed to take the lock, spent about 100 ms on the stale check, and only then looked for the stop's mark. A stop that ended in between had taken
+lock and mark away, and no mark was read as another start. Older than this branch. Now a lock counts as another start only when it is there without a mark for three looks in a row. The lock functions alone on the goggles: 5 of 40
+starts refused before, 0 of 60 after; a real second start is still refused, after 0.8 s instead of 0.15 s. Known and rare: a menu start that meets the lock between its creation and its mark now waits for that stop instead of being refused, and without the separate helper (after a power-on) the stop may then miss the supervisor's help; and, older than this, `lockdir_stale` can judge a lock stale whose owner changed while it looked (0 of 560 starts and stops on a PC). Then eight real stops and starts of Analog in a row with 0 to 0.9 s between them: none refused. Test: `test_a_start_is_not_refused_when_a_stop_ends_while_it_looks`.
