@@ -25,17 +25,32 @@ typedef struct {
 typedef struct {
     avc_raw q[AVC_RAW_N];
     _Atomic unsigned head, tail;
-    _Atomic unsigned lost; /* pictures published but never queued */
+    _Atomic unsigned lost, lost_full; /* pictures published but never queued; those of them while the queue was full */
+    _Atomic unsigned halved, peak;    /* pictures taken with half their lines; most pictures waiting */
     unsigned seq, gen;
     int primed;            /* seq is valid; cleared when the daemon re-creates the shared memory */
+    int was_full, whole;   /* whole: never take half the lines */
+    uint64_t half_until;
 } avc_raws;
+
+/* A whole frame (640x480, Low Latency off) has twice the lines of a field to widen, and scaling is most of the
+ * recorder's work. When the encoder loop falls AVC_HALF_DEPTH pictures behind, whole frames are taken as their even
+ * lines for a while: a complete picture with half the vertical detail instead of a lost one. Always the same lines,
+ * so nothing jumps, and long enough that the sharpness does not flicker. Fields (Low Latency) stay as they are. */
+#define AVC_HALF_DEPTH 4u
+#define AVC_HALF_US 30000000u
 
 /* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
 static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
     const unsigned seq = __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE);
     const unsigned tail = atomic_load(&r->tail);
-    if (!seq || (r->primed && seq == r->seq) || tail - atomic_load(&r->head) >= AVC_RAW_N)
+    const unsigned waiting = tail - atomic_load(&r->head);
+    if (!seq || (r->primed && seq == r->seq))
         return 0;
+    if (waiting >= AVC_RAW_N) {
+        r->was_full = 1;
+        return 0;
+    }
     const unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
     const unsigned gen = __atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE);
     if (r->primed && gen == r->gen) { /* taken already, between the daemon's two stores */
@@ -49,14 +64,34 @@ static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
         return 0;
     q->freq_mhz = s->freq_mhz;
     q->signal_db = s->signal_db;
-    memcpy(q->pixels, s->pixels[slot], (size_t)q->sl.h * q->sl.stride * ((q->sl.fmt & SHM3_FMT_YUV) ? 2u : 4u));
+    const uint64_t ts = q->sl.ts_us;
+    if (waiting >= AVC_HALF_DEPTH && !r->whole)
+        r->half_until = ts + AVC_HALF_US;
+    const int half = ts < r->half_until && (q->sl.fmt & SHM3_FMT_YUV) && !(q->sl.fmt & SHM3_FMT_FIELD) && !(q->sl.h & 1u);
+    if (half) {
+        const size_t line = q->sl.stride * 2u;
+        q->sl.h /= 2u;
+        q->sl.fmt |= SHM3_FMT_FIELD; /* the even lines, for the scaler */
+        for (uint32_t y = 0; y < q->sl.h; y++)
+            memcpy((uint8_t *)q->pixels + y * line, (const uint8_t *)s->pixels[slot] + 2u * y * line, line);
+    } else {
+        memcpy(q->pixels, s->pixels[slot], (size_t)q->sl.h * q->sl.stride * ((q->sl.fmt & SHM3_FMT_YUV) ? 2u : 4u));
+    }
     if (osd)
         memcpy(q->ovl, s->ovl, sizeof q->ovl);
     atomic_thread_fence(memory_order_acquire);
     if (__atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE) != gen)
         return 0; /* overwritten while copying: a newer one is there */
-    if (r->primed && seq - r->seq < 1000u)
+    if (r->primed && seq - r->seq < 1000u) {
         atomic_fetch_add(&r->lost, seq - r->seq - 1u);
+        if (r->was_full)
+            atomic_fetch_add(&r->lost_full, seq - r->seq - 1u);
+    }
+    r->was_full = 0;
+    if (half)
+        atomic_fetch_add(&r->halved, 1u);
+    if (waiting + 1u > atomic_load(&r->peak))
+        atomic_store(&r->peak, waiting + 1u);
     r->seq = seq;
     r->gen = gen;
     r->primed = 1;

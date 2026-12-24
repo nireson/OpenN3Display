@@ -105,6 +105,55 @@ def test_format_label_names_one_format() -> None:
     assert '"MP4 CLEAN / AVI"' not in _source("n3_analog_disp.c")
 
 
+HALF = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "n3_scale_yuv.h"
+static uint8_t frame[480 * 1280], half[240 * 1280], a[1920 * 1620], b[1920 * 1620];
+int main(void)
+{
+    static cubic_geometry g[2];
+    static cubic_rows c[2];
+    for (int y = 0; y < 480; y++) for (int x = 0; x < 1280; x++) frame[y * 1280 + x] = (uint8_t)(20 + y * 210 / 480);
+    for (int y = 0; y < 240; y++) memcpy(half + y * 1280, frame + 2 * y * 1280, 1280);
+    for (int i = 0; i < 2; i++) { g[i].vlinear = 1; cubic_setup(&g[i], i ? 240 : 480, 1, i, 0); cubic_cache_reset(&c[i]); }
+    cubic_render_rows(&g[0], &c[0], frame, 1280, a, 1920, 0, 1080, NULL, NULL);
+    cubic_render_rows(&g[1], &c[1], half, 1280, b, 1920, 0, 1080, NULL, NULL);
+    for (int y = 4; y < 1076; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("luma row %d: %d %d\n", y, a[y * 1920 + 900], b[y * 1920 + 900]); return 1; }
+    for (int y = 1082; y < 1618; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("chroma row %d\n", y); return 1; }
+    return 0;
+}
+"""
+
+
+def test_half_the_lines_sit_where_the_whole_frame_has_them(tmp_path: Path) -> None:
+    """Behind, the recorder takes a frame's even lines as a field: the picture must not move up or down."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    (tmp_path / "half.c").write_text(HALF, encoding="utf-8")
+    subprocess.run([compiler, "-O2", "-I", str(SDR), str(tmp_path / "half.c"), "-o", str(tmp_path / "half.exe")],
+                   check=True, timeout=60)
+    run = subprocess.run([str(tmp_path / "half.exe")], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout
+
+
+def test_recorder_threads_share_the_rows_and_report() -> None:
+    """The owner's clip lost 16 % of its pictures, all while whole frames (Low Latency off) were recorded."""
+    avc = _source("n3_avc.h")
+    render, run = _function(avc, "avc_render"), _function(avc, "avc_run")
+    # no picture waits for the fixed share of the helper with the least CPU time (test_tail_workers.py: same bytes)
+    assert "render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);" in render
+    assert 'cap.raws.whole = access(DVR_DIR "no_avc_light", F_OK) == 0;' in run
+    assert run.index("avc_log(now, submitted);") < run.index("avc_raw_head(&cap.raws)")
+    line = _function(avc, "avc_log")
+    for field in ("taken=", "submitted=", "written=", "lost=", "full=", "late=", "half=", "queue=", "scale_us=", "cpu=",
+                  "enc_wait_ms=", "write_max_us="):
+        assert field in line, field
+    # still background work: no real-time class, never core 0
+    assert "SCHED_FIFO" not in avc and "setpriority(PRIO_PROCESS, 0, 8)" in run and "for (int i = 1; i <= 3; ++i)" in run
+
+
 def test_mp4_replay_keeps_real_time_speed() -> None:
     """Issue #46: 1080p60 MP4 clips replayed at ~20 fps (1/3 speed) on one A55 core."""
     play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")

@@ -60,11 +60,11 @@ static uint64_t now_us(void) {
 /* ---- 1. Picture queue ---- */
 static sdr_shm3_t shm;
 static avc_raws raws;
-static unsigned gen;
+static unsigned gen, pub_fmt = SHM3_FMT_FIELD; /* 0: a whole frame, Low Latency off */
 static void publish(uint64_t ts) { /* what the daemon's shm3_begin + shm3_commit do */
     unsigned s = (shm.active_slot + 1) % SHM3_NSLOTS;
     shm.slot[s] = (sdr_shm3_slot_t){.gen = ++gen, .w = 16, .h = 12, .stride = 16, .frame_h = 12,
-                                    .fmt = SHM3_FMT_YUV, .ts_us = ts};
+                                    .fmt = SHM3_FMT_YUV | pub_fmt, .ts_us = ts};
     for (unsigned i = 0; i < 16 * 12 / 2; i++) shm.pixels[s][i] = gen * 1000 + i;
     shm.active_slot = s;
     shm.commit_seq++;
@@ -99,6 +99,47 @@ static void raw_test(void) {
     assert(!avc_raw_take(&raws, &shm, 0));
     publish(1), shm.slot[shm.active_slot].gen = 0; /* being rewritten */
     assert(!avc_raw_take(&raws, &shm, 0));
+}
+/* Behind by AVC_HALF_DEPTH pictures, a whole frame is taken as its even lines (8 words each here). */
+static void half_test(void) {
+    uint64_t t = 1000000;
+    raw_reset();
+    pub_fmt = 0;
+    for (unsigned n = 1; n <= AVC_RAW_N; n++) {
+        publish(t += 16683);
+        assert(avc_raw_take(&raws, &shm, 0));
+    }
+    for (unsigned n = 1; n <= AVC_RAW_N; n++) {
+        const avc_raw *r = avc_raw_head(&raws);
+        const unsigned half = n > AVC_HALF_DEPTH;
+        assert(r->sl.h == (half ? 6u : 12u) && !(r->sl.fmt & SHM3_FMT_FIELD) == !half && r->sl.stride == 16);
+        for (unsigned i = 0; i < r->sl.h * 8u; i++) assert(r->pixels[i] == n * 1000 + (half ? i / 8 * 16 + i % 8 : i));
+        avc_raw_drop(&raws);
+    }
+    assert(raws.halved == AVC_RAW_N - AVC_HALF_DEPTH && raws.peak == AVC_RAW_N && !raws.lost);
+    /* it stays that way for a while, then whole frames come back */
+    publish(t + AVC_HALF_US - 1);
+    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 6);
+    avc_raw_drop(&raws);
+    publish(t + AVC_HALF_US);
+    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 12);
+    avc_raw_drop(&raws);
+    /* never a field, and never with the bench switch */
+    for (int field = 0; field < 2; field++) {
+        raw_reset();
+        raws.whole = !field;
+        pub_fmt = field ? SHM3_FMT_FIELD : 0;
+        for (unsigned n = 0; n < 12; n++) publish(t += 16683), avc_raw_take(&raws, &shm, 0);
+        assert(!raws.halved);
+        /* why pictures were lost: four while the queue was full, two because nobody looked in time */
+        avc_raw_drop(&raws);
+        publish(t += 16683);
+        assert(avc_raw_take(&raws, &shm, 0));
+        assert(raws.lost == 4 && raws.lost_full == 4);
+        avc_raw_drop(&raws);
+        for (int i = 0; i < 3; i++) publish(t += 16683);
+        assert(avc_raw_take(&raws, &shm, 0) && raws.lost == 6 && raws.lost_full == 4);
+    }
 }
 /* 60 s at 59.94 pictures/s. The cost per picture is fitted so that the old loop loses what it lost on the
  * goggles (2026-12-14: 8-10 %, mostly single pictures, gaps of up to 117 ms): 12 ms, 40 ms every 12th and
@@ -358,6 +399,8 @@ static void extra_agree_test(void) {
 }
 int main(void) {
     raw_test();
+    half_test();
+    pub_fmt = SHM3_FMT_FIELD;
     jitter_test();
     ring_test();
     extra_agree_test();

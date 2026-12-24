@@ -7,6 +7,7 @@
 #define SHM3_FMT_FIELD 1u
 #endif
 #include <OMX_Component.h>
+#include "n3_lat_stats.h"
 #if !defined(N3_AVC_TEST) || defined(N3_AVC_WRITER_TEST)
 #include "n3_avc_queue.h"
 #endif
@@ -163,6 +164,7 @@ static struct {
     _Atomic int closing;              /* set once nothing more is queued */
     _Atomic int failed, full, want_idr;
     _Atomic uint64_t beat;            /* the encoder loop is alive */
+    _Atomic unsigned written, write_max; /* pictures in the files; longest write of the log window (us) */
     const char *why;                  /* read after failed */
     FILE *file;
     struct stat original;
@@ -242,6 +244,10 @@ static void *avc_writer_main(void *arg) {
             }
             if (!wr.failed && !wr.full) {
                 int rc = avc_write(&b);
+                const uint64_t took = now_us() - now;
+                if (took > wr.write_max)
+                    wr.write_max = (unsigned)took;
+                wr.written += !rc;
                 if (rc < 0) {
                     avc_writer_fail("error:write");
                 } else if (rc == MP4_SKIP && !enc.movie.count) {
@@ -260,8 +266,12 @@ static void *avc_writer_main(void *arg) {
             avc_ring_pop(&wr.ring);
         /* First sample at once, then every 3 s: what a power cut can lose. */
         if (!wr.failed && enc.movie.count > enc.movie.saved && (enc.movie.saved == 0 || now >= next_ckpt)) {
+            const uint64_t from = now_us();
             if (mp4_checkpoint(&enc.movie))
                 avc_writer_fail("error:write");
+            const uint64_t took = now_us() - from;
+            if (took > wr.write_max)
+                wr.write_max = (unsigned)took;
             next_ckpt = now + AVC_CHECKPOINT_US;
         }
         /* The renderer's watchdog ends a worker whose status is stale: let it go stale when
@@ -388,6 +398,14 @@ static void avc_status(int active, const char *state) {
         rename(AVC_STATUS ".tmp", AVC_STATUS);
 }
 
+/* ---- Picture thread ---- */
+static struct {
+    avc_raws raws;
+    pthread_t thread;
+    shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
+    int osd;
+    _Atomic int stop;
+} cap;
 static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int osd, uint64_t *ts_us) {
     static uint32_t canvas[CANVAS_W * CANVAS_H];
     static ui_list ui;
@@ -412,7 +430,9 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
             memcpy(canvas, r->ovl, sizeof r->ovl);
             ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
-        render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, 0);
+        /* The helpers have nice 8 on the cores of the decoder's FIFO threads. With a fixed share each picture waited
+         * for the one that got the least time; now every thread takes the next free rows. */
+        render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);
         return;
     }
     if (wide) {
@@ -425,14 +445,6 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, &ui, b->pBuffer);
     }
 }
-/* ---- Picture thread ---- */
-static struct {
-    avc_raws raws;
-    pthread_t thread;
-    shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
-    int osd;
-    _Atomic int stop;
-} cap;
 static void *avc_capture_main(void *arg) {
     (void)arg;
     /* ~0.3 ms per picture. Above the scaling (nice 8), so a picture is copied before it is replaced. */
@@ -487,6 +499,48 @@ static void avc_request_idr(void *h) {
                                           .IntraRefreshVOP = OMX_TRUE};
     if (OMX_SetConfig(h, OMX_IndexConfigVideoIntraVOPRefresh, &idr))
         fprintf(stderr, "AVC IDR request not supported; rolling over at the next IDR\n");
+}
+/* A line every 2 s while recording. lost: never taken, because all 8 places were in use (full) or the copy came too
+ * late (late). scale_us is wall time, cpu the whole worker in % of one core: a long scale_us with a low cpu means the
+ * other threads left it no time. */
+#define AVC_LOG_US 2000000u
+static struct {
+    uint64_t at, cpu_us;
+    unsigned taken, submitted, written, lost, full, halved;
+    uint64_t submit_us, wait_us;
+    n3_lat_stats scale;
+} avc_seen;
+static uint64_t avc_cpu_us(void) {
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u))
+        return 0;
+    return (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000u + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+}
+static void avc_log(uint64_t now, unsigned submitted) {
+    if (now - avc_seen.at < AVC_LOG_US)
+        return;
+    const unsigned taken = cap.raws.tail, written = wr.written, lost = cap.raws.lost, full = cap.raws.lost_full,
+                   halved = cap.raws.halved, sent = submitted - avc_seen.submitted;
+    const uint64_t cpu = avc_cpu_us();
+    uint32_t p50, p95;
+    n3_lat_report(&avc_seen.scale, &p50, &p95);
+    fprintf(stderr,
+            "AVC: taken=%u submitted=%u written=%u lost=%u full=%u late=%u half=%u queue=%u queue_max=%u scale_us=%u/%u "
+            "submit_us=%u cpu=%u%% enc_wait_ms=%u write_max_us=%u ring_kb=%u\n",
+            taken - avc_seen.taken, sent, written - avc_seen.written, lost - avc_seen.lost, full - avc_seen.full,
+            lost - avc_seen.lost - (full - avc_seen.full), halved - avc_seen.halved, taken - cap.raws.head,
+            atomic_exchange(&cap.raws.peak, 0u), p50, p95, sent ? (unsigned)(avc_seen.submit_us / sent) : 0u,
+            (unsigned)((cpu - avc_seen.cpu_us) * 100u / (now - avc_seen.at)), (unsigned)(avc_seen.wait_us / 1000u),
+            atomic_exchange(&wr.write_max, 0u), (unsigned)(wr.ring.used / 1024u));
+    avc_seen.at = now;
+    avc_seen.cpu_us = cpu;
+    avc_seen.taken = taken;
+    avc_seen.submitted = submitted;
+    avc_seen.written = written;
+    avc_seen.lost = lost;
+    avc_seen.full = full;
+    avc_seen.halved = halved;
+    avc_seen.submit_us = avc_seen.wait_us = 0;
 }
 static int avc_run(int synth, int wide, int osd) {
     prctl(PR_SET_NAME, "n3_avc", 0, 0, 0);
@@ -590,6 +644,9 @@ static int avc_run(int synth, int wide, int osd) {
     wr.quiet = synth;
     wr.beat = now_us();
     cap.osd = osd;
+    cap.raws.whole = access(DVR_DIR "no_avc_light", F_OK) == 0; /* for the bench: scale as before */
+    avc_seen.at = wr.beat;
+    avc_seen.cpu_us = avc_cpu_us();
     if (pthread_create(&wr.thread, NULL, avc_writer_main, NULL)) {
         avc_close(f, &wr.original);
         avc_status(0, "error:thread");
@@ -604,6 +661,8 @@ static int avc_run(int synth, int wide, int osd) {
     while (!failed && !enc.error) {
         uint64_t now = now_us();
         wr.beat = now;
+        if (!synth)
+            avc_log(now, submitted);
         if (wr.failed)
             break;
         if (!drain && (wr.full || g_stop || (!synth && getppid() == 1) ||
@@ -654,11 +713,15 @@ static int avc_run(int synth, int wide, int osd) {
             i++;
         if (i == 4 || (synth ? now - start < submitted * 16667ULL : !raw)) {
             usleep(1000);
+            if (raw)
+                avc_seen.wait_us += now_us() - now; /* pictures wait, but the encoder has no free buffer */
             continue;
         }
         buffer *b = enc.in[i];
         uint64_t ts = 0;
+        const uint64_t scale = now_us();
         avc_render(b, raw, ++seq, wide, osd, &ts);
+        n3_lat_add(&avc_seen.scale, scale, now_us());
         if (raw)
             avc_raw_drop(&cap.raws);
         if (!first_us)
@@ -669,10 +732,12 @@ static int avc_run(int synth, int wide, int osd) {
         b->nOffset = 0;
         b->nFlags = OMX_BUFFERFLAG_ENDOFFRAME;
         b->nTimeStamp = (OMX_TICKS)(last_us - first_us);
+        const uint64_t submit = now_us();
         if (OMX_EmptyThisBuffer(h, b)) {
             failed = 1, why = "error:encoder";
             break;
         }
+        avc_seen.submit_us += now_us() - submit;
         if (submitted == outputs)
             last_out = now; /* the stall clock starts with the first frame in flight */
         submitted++;
@@ -688,17 +753,13 @@ static int avc_run(int synth, int wide, int osd) {
         failed = 1, why = wr.why;
     if (wr.full && !failed)
         why = "error:storage full";
-    struct rusage cpu;
-    if (!getrusage(RUSAGE_SELF, &cpu))
-        fprintf(stderr, "AVC wall_us=%llu cpu_us=%llu\n", (unsigned long long)(now_us() - start),
-                (unsigned long long)((cpu.ru_utime.tv_sec + cpu.ru_stime.tv_sec) * 1000000ULL +
-                                     cpu.ru_utime.tv_usec + cpu.ru_stime.tv_usec));
+    fprintf(stderr, "AVC wall_us=%llu cpu_us=%llu\n", (unsigned long long)(now_us() - start), (unsigned long long)avc_cpu_us());
     const int kept = wr.kept;
     const char *state = !strncmp(why, "error", 5) ? why : kept ? "saved" : "stopped";
     if (!synth)
         avc_status(0, state);
-    fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
-            "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, bitrate, wr.ring.peak,
+    fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u full=%u half=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
+            "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, cap.raws.lost_full, cap.raws.halved, bitrate, wr.ring.peak,
             avc_segment + 1, kept, state, enc.error);
     if (!OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL) && !avc_wait(OMX_StateIdle) &&
         !OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateLoaded, NULL)) {
