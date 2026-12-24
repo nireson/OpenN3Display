@@ -171,13 +171,17 @@ int main(void)
 def test_a_refused_ring_goes_back_to_the_old_path_without_a_reset(tmp_path: Path) -> None:
     """Two retunes in place, as for QUAD, then the setting runs as before the change, on the same radio. It stays there
     until another antenna or channel is picked."""
-    for ant, back in (("dual", "4:4:0"), ("ant3", "4:1:0"), ("auto", "4:0:0")):
+    for ant, back, name in (("dual", "4:4:0", "DUAL2+3"), ("ant3", "4:1:0", "ANT3"), ("auto", "4:0:0", "AUTO")):
         out = _run(tmp_path, _sessions() + rf'''
 int main(void)
 {{
     begin(ANT_QUAD); command("set-antenna {ant}"); run_s(5);
+    said[0] = 0;
     refuse_ten = 2; run_s(5); now("two"); printf("%d ", refusals);
     refuse_ten = -1; run_s(20); now("all"); printf("%d ", refusals);
+    /* the log names the setting that was refused, not QUAD */
+    printf("log=%d%d%d ", !!strstr(said, "10 MHz ({name}): cold start ring rate is not 15.36 MSPS"),
+           !!strstr(said, "10 MHz ({name}): rate still wrong after 2 retunes"), !!strstr(said, "QUAD"));
     refuse_ten = 0; run_s(20); now("later");
     command("set-antenna {ant}"); run_s(2); now("again");
     command("set-antenna rx1"); run_s(2); now("rx1");
@@ -185,7 +189,7 @@ int main(void)
     return 0;
 }}''')
         drop = {"dual": "3", "ant3": "7", "auto": "b"}[ant]
-        assert out == (f"two 4:f:{drop} 2 all {back} 5 later {back} again {back} rx1 4:f:d "
+        assert out == (f"two 4:f:{drop} 2 all {back} 5 log=110 later {back} again {back} rx1 4:f:d "
                        "resets=1 ends=0 fallback=0 live_bw=0 under_ui=0 torn=0 added=0 mask0c=0"), ant
 
 

@@ -6938,6 +6938,7 @@ int c_main(int argc, char **argv)
                     const u32 ring_ant = drop ? ANT_QUAD : sel_ant;
                     const int quad_rate = quad_rate_action(g_stream_err_site, g_stream_err_rc, ring_ant, g_rf_bw,
                                                            quad_rate_tries);
+                    const char *const set_name = sel_ant ? ant_chain_name(chain_id) : "AUTO";
                     const int bw5 = bw5_ladder(g_rf_bw, g_stream_err_site, g_stream_err_rc, ring_ant, g_bw5_tries,
                                                !start_wait, g_rf_bw == 5u && ui_bound(), g_start_tries, START_TRIES_MAX);
                     if (bw5 != BW5_NONE) {
@@ -6980,15 +6981,17 @@ int c_main(int argc, char **argv)
                             last_recov_us = 0ULL;
                         }
                     } else if (quad_rate == 1) {
-                        /* 10 MHz QUAD cold start at the wrong ring rate (the hook stopped its DMA): retune in
+                        /* 10 MHz 4-chain cold start at the wrong ring rate (the hook stopped its DMA): retune in
                          * place, the next epoch arms cold again. Same steps as the site=5 re-arm below. */
                         quad_rate_tries++;
                         {
                             struct odji_rsp drsp;
                             u32 meas = 0u;
                             (void)s2_cmd(fd, CMD_R32, 0x6118001cu, 1u, 0, 0, &drsp, &meas, 4u, 500);
-                            char rb_msg[128], *rp = rb_msg;
-                            rp = buf_str(rp, "[sdr] QUAD 10 MHz: cold start ring rate is not 15.36 MSPS (meas=");
+                            char rb_msg[160], *rp = rb_msg;
+                            rp = buf_str(rp, "[sdr] 4-chain ring at 10 MHz (");
+                            rp = buf_str(rp, set_name);
+                            rp = buf_str(rp, "): cold start ring rate is not 15.36 MSPS (meas=");
                             rp = buf_u64(rp, meas);
                             rp = buf_str(rp, ") -> retune in place (");
                             rp = buf_u64(rp, quad_rate_tries);
@@ -7017,7 +7020,9 @@ int c_main(int argc, char **argv)
                         bb_pause_worker();
                         bb_signal_epoch(0);
                         if (drop) {
-                            out_str("[sdr] 4-chain ring at 10 MHz: rate still wrong after 2 retunes -> this antenna setting on the CP detector\n");
+                            out_str("[sdr] 4-chain ring at 10 MHz (");
+                            out_str(set_name);
+                            out_str("): rate still wrong after 2 retunes -> this antenna setting on the CP detector\n");
                             g_ant_iq_off = 1;
                             pipe_pending_reset = 1;
                         } else if (start_wait && g_start_tries < START_TRIES_MAX) {

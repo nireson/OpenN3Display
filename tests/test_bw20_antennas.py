@@ -400,7 +400,8 @@ def _receiver() -> str:
             + _between(DAEMON, "static const u32 k_phy_arg1_ms[]", "/* Release/re-apply the N3", keep_end=False)
             + _func("static void n3_set_slot_hold(int fd, int hold)") + _func("static int n3_tune_and_clock(int fd, u32 nf)"))
     ants = (_between(DAEMON, "static int bw5_multi_on(void)\n{", "static void bw5_log(u32 sel_ant", keep_end=False)
-            + _func("static void bw5_log(u32 sel_ant") + _func("static u32 pa_prearm_on(u32 ant)"))
+            + _func("static void bw5_log(u32 sel_ant") + _func("static u32 pa_prearm_on(u32 ant)")
+            + _func("static const char *ant_chain_name(u32 idx)"))
     run = _between(DAEMON, "#define PATH_GUARD_RESET ", "static int probe_hook_live(", keep_end=False)
     started = "    g_guard_reset_us = 0ULL;\n    const char *script = PATH_RF_SWITCH;\n"
     assert run.count(started) == 1
@@ -595,7 +596,7 @@ static u32 g_last_pk_iq, g_bw5_v2, g_bigreq, g_fm_on_a55;
 static int g_locked_ntsc, g_gapfill;
 static u32 ran;                /* index for ant_chain_name(), as analog.status gets it (ant_active=) */
 static int dcfit_on(void) { return 0; }
-''' + _func("static const char *ant_chain_name(u32 idx)") + _func("static int bw5_v2_on(void)") + r'''
+''' + _func("static int bw5_v2_on(void)") + r'''
 static void request(void)
 {
     int is_probe = 0;
