@@ -79,7 +79,9 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define ODJI_CAP_QUAD (1u << 5)
 #define ODJI_CAP_IQ_MRC (1u << 6)   /* bw5_multi_on: several antennas at 20 MHz only as coherent I/Q */
 #define ODJI_CAP_MRC4_30M (1u << 8)
-static u32 g_bw5_multi, g_tune_quad4r;  /* 0: no exp_bw5_mrc / exp_bw5_4r file, one antenna at 20 MHz */
+#define ODJI_CAP_CHAIN_DROP (1u << 9)   /* not reported here: DUAL and one antenna on their own paths */
+static int g_no_ant_iq, g_iq_dc = 1;
+static u32 g_bw5_multi, g_tune_quad4r;  /* 0: one antenna at 20 MHz (no_bw5_multi) */
 static int g_radio_new, g_bw5_say;
 static int g_dual_fallback, g_dual_crashed, g_spec_pending, g_rf_gain_idx = 12, g_video_mode = 0;
 static int g_quad_pa_fallback, g_quad_pa_checked;   /* QUAD path-mode check: aligned here */
@@ -95,13 +97,16 @@ static int n3_tune_and_clock(int fd, u32 nf) { (void)fd; (void)nf; tunes++; dup 
 '''
 
 
+ANT_IQ = _between(DAEMON, "static int g_ant_iq_off;", "&& ant_iq_ok(); }\n") + "\n"
+
+
 def _daemon_model() -> str:
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
     use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n")
     start = re.search(r"^    u32 cur_ant  = .*;$", DAEMON, re.M)[0]
     heal = _between(DAEMON, "u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag", "dup_streak = 0u;\n                    }\n")
     lost = _between(DAEMON, "if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u", "\n                    }\n")
-    return STATE + defines + "\n" + use + f'''
+    return STATE + defines + "\n" + use + ANT_IQ + f'''
 {start}
 static u32 dup_streak, dup_fix_tries, last_tuned_nf = 0x0a00u;
 static u64 last_dup_fix_us;
@@ -243,42 +248,11 @@ int main(void)
     assert out == "9 00 0 4"
 
 
-def test_low_latency_runs_quad_as_dual_without_a_retune(tmp_path: Path) -> None:
-    """Only the stream request changes. The radio's 4 chains, the setting and every other antenna stay as they are."""
-    defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
-    pick = _between(DAEMON, "const u32 run_ant = ant_in_use(cur_ant);", "ANT_DUAL : run_ant;")
-    several = _between(DAEMON, "static int bw5_multi_on(void)\n{", "\n}\n") + "\n" + _between(DAEMON, "static u32 bw5_ant(void)\n{", "\n}\n") + "\n"
-    out = _run(tmp_path, STATE + defines + "\nstatic u32 g_ant_set;\nstatic int g_low_latency;\n" + several
-               + _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n") + "\n"
-               + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
-static u32 stream(u32 cur_ant) { ''' + pick + r''' return sel_ant; }
-int main(void)
-{
-    for (int first = 0; first <= 1; first++) {          /* the mode off, then on, at the first tune */
-        g_low_latency = first; g_ant_set = ANT_QUAD; g_tune_quad4r = 0u;
-        g_tune_quad4r = quad4r_wanted();
-        int retunes = 0;
-        for (int low = 0; low <= 2; low++) {
-            g_low_latency = low & 1;
-            retunes += quad4r_wanted() != g_tune_quad4r;
-            printf("%u ", stream(ANT_QUAD));
-        }
-        printf("4r=%u retunes=%d\n", g_tune_quad4r, retunes);
-    }
-    for (u32 a = 0; a <= ANT_DUAL; a++) { g_low_latency = 0; u32 off = stream(a); g_low_latency = 1; if (stream(a) != off) printf("ant %u changed\n", a); }
-    g_rf_bw = 5u; printf("20 MHz %u", stream(ANT_QUAD));
-    /* with the opt-in file four antennas run there, and the mode leaves them: DUAL would be the same request */
-    g_bw5_multi = 2u; g_hook_caps = ~0u; g_tune_quad4r = 1u; printf(" %u\n", stream(ANT_QUAD));
-    return 0;
-}''')
-    assert out.splitlines() == ["6 5 6 4r=1 retunes=0"] * 2 + ["20 MHz 0 6"]
-
-
 def test_auto_is_probed_whenever_one_antenna_is_used() -> None:
     """A start or a channel change that cannot use DUAL has to look for the better antenna, as AUTO does."""
     assert DAEMON.count("g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;") == 3  # start, failed start, search
     assert "(cur_ant == 0u) ? 1u : 0u" not in DAEMON
-    assert "const u32 run_ant = ant_in_use(cur_ant);" in DAEMON
+    assert "const u32 sel_ant = ant_in_use(cur_ant);" in DAEMON
     # The fallback to one antenna survives a new channel only if DUAL took the radio down.
     # (the fifth: 20 MHz given up, the radio starts over at 10 MHz)
     assert DAEMON.count("g_dual_fallback = g_dual_crashed;") == 5
@@ -309,7 +283,7 @@ int main(void)
 def test_4r_is_requested_only_for_quad_as_it_runs(tmp_path: Path) -> None:
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
     code = (STATE + defines + "\nstatic u32 g_ant_set, g_tune_quad4r;\n" + _between(DAEMON, "static int bw5_multi_on(void)\n{", "return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n")
-            + "\n" + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
+            + "\n" + ANT_IQ + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
 int main(void)
 {
     int on = 0, total = 0;
@@ -319,7 +293,7 @@ int main(void)
     for (u32 ant = 0; ant <= ANT_QUAD; ant++) {
         g_hook_caps = caps ? ODJI_CAP_QUAD : 0u; g_rf_bw = bw; g_dual_fallback = fb; g_ant_set = ant; g_tune_quad4r = 0u;
         total++;
-        g_radio_new = 1;                /* the first tune after a radio setup, no exp_bw5_4r file */
+        g_radio_new = 1;                /* the first tune after a radio setup, an older hook */
         if (quad4r_wanted()) { on++; printf("caps=%u bw=%u fb=%d ant=%u\n", caps, bw, fb, ant); }
     }
     printf("%d of %d\n", on, total);
@@ -359,7 +333,7 @@ def test_switching_into_or_out_of_quad_retunes_at_once(tmp_path: Path) -> None:
             "static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }\n"
             "static int parse_dec(const char *s) { return atoi(s); }\n"
             "static void close_sparrow2_bulk10(int f) { (void)f; }\n"
-            + _between(DAEMON, "static int bw5_multi_on(void)\n{", "return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n") + "\n"
+            + _between(DAEMON, "static int bw5_multi_on(void)\n{", "return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n") + "\n" + ANT_IQ
             + _between(DAEMON, "static u32 quad4r_wanted(void)\n{", "\n}\n") + r'''
 static int n3_tune_and_clock(int f, u32 nf) { (void)f; tunes++; retuned_to = (int)nf; g_tune_quad4r = quad4r_wanted(); return 0; }
 static void cmd(const char *line)

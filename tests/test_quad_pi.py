@@ -731,12 +731,119 @@ int main(void) { sigma = 0.5; make(2048 * 8);
     assert _run(tmp_path, body) == [{"fast": f, "at": 80} for f in (1, 1, 0, 1, 1)]
 
 
+@pytest.mark.parametrize("keep", [0x4, 0x8, 0x1, 0x2, 0xC])
+@pytest.mark.parametrize("x2", [0, 1])
+def test_a_chain_left_out_counts_for_nothing(tmp_path: Path, keep: int, x2: int) -> None:
+    """The ring always has all four chains. With any content in the ones left out (loud signal, noise, a DC step or
+    nothing) every word for the CP and the level for the gain loop must be the same, from the seed on, and the weight
+    and DC of a chain left out are exactly 0."""
+    body = r"""
+static uint32_t wide[2048 * 2 * 2 * 12];
+int main(void) {
+    static uint32_t w[4][12][9];
+    int zero = 1, same = 1, used = 1;
+    for (int kind = 0; kind < 4; kind++) {
+        rs = 1u; sigma = 2.0; make(2048L * 12);
+        int8_t *b = (int8_t *)ring;
+        for (long k = 0; k < 2048L * 12; k++) for (int c = 0; c < 4; c++) if (!(@KEEP@ >> c & 1)) for (int i = 0; i < 2; i++)
+            b[8 * k + 2 * c + i] = kind == 0 ? 0 : kind == 1 ? (int8_t)(rnd() * 250 - 125) : kind == 2 ? (k > 9000 ? 90 : -90) : b[8 * k + 2 * c + i];
+        const uint32_t *src = ring;
+        if (@X2@) { for (long k = 0; k < 2048L * 24; k++) { wide[2 * k] = ring[2 * (k >> 1)]; wide[2 * k + 1] = ring[2 * (k >> 1) + 1]; } src = wide; }
+        const uint32_t m = (16u * (15u & ~@KEEP@u)) | (@X2@ ? QUAD_PI_X2 : 0u);
+        memset(&g_pi, 0, sizeof g_pi); memset(&g_qdc, 0, sizeof g_qdc);
+        uint32_t seed = quad_pi_probe(src, 256u, QUAD_PI_COLD | m);
+        for (int j = 0; j < 12; j++) {
+            w[kind][j][8] = quad_pi_probe(src + 2 * 2048 * j * (1 + @X2@), 2048u, QUAD_PI_IQ | QUAD_PI_SLOW | (j ? 0u : QUAD_PI_COLD) | m) + (seed << 16);
+            memcpy(w[kind][j], g_pi.w.par, 32);
+            for (int c = 0; c < 4; c++) {
+                const int any = half(g_pi.w.par + 4, c, 0) || half(g_pi.w.par + 4, c, 1);
+                if (@KEEP@ >> c & 1) used &= any;
+                else zero &= !any && !half(g_pi.w.par, c, 0) && !half(g_pi.w.par, c, 1);
+            }
+        }
+        same &= !memcmp(w[kind], w[0], sizeof w[0]);
+    }
+    printf("{\"same\":%d,\"zero\":%d,\"used\":%d,\"ma\":%u}\n", same, zero, used, w[0][11][8] & 0xffffu); return 0; }"""
+    out = _run(tmp_path, body.replace("@KEEP@", str(keep)).replace("@X2@", str(x2)))[0]
+    assert out["same"] == out["zero"] == out["used"] == 1 and out["ma"] > 200
+
+
+def test_another_antenna_setting_starts_clean_in_the_running_stream(tmp_path: Path) -> None:
+    """QUAD -> DUAL -> one antenna -> QUAD with no new DMA start: the first job after each change has the full weights of
+    its own chains, 0 on the others, and QUAD comes back as good as at a cold start."""
+    body = r"""
+int main(void) { sigma = 2.0; amp[1] = 20; dci[1] = 30; make(2048L * 40);
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
+    const uint32_t m[4] = { 0u, 0x30u, 0xb0u, 0u };
+    for (int j = 0; j < 40; j++) job(2048L * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD) | m[j / 10]);
+    return 0; }"""
+    out = _run(tmp_path, body)
+    assert all(j["eff"] > 0.97 for j in out[:10] + out[30:])
+    for j in out[10:20]:
+        assert j["share"][:2] == [0, 0] and 0.4 < j["share"][2] < 0.6
+    for j in out[20:30]:
+        assert j["share"] == [0, 0, 1, 0]
+    assert all(j["peak"] >= 60 and j["clip"] < 0.01 for j in out)      # the scale is found again in the same job
+
+
+@pytest.mark.parametrize("change", ["dci[2] = 30; dcq[2] = -30;", "nz[2] = 1;"])
+def test_a_chain_that_comes_back_does_not_use_what_was_known_before(tmp_path: Path, change: str) -> None:
+    """ANT2 is left out while its DC (weak carrier, DC far outside the circle) or its noise changes. The first job with it
+    again must have its DC right and its full weight."""
+    body = r"""
+int main(void) { for (int c = 0; c < 4; c++) amp[c] = 8; sigma = 0.7; nz[2] = @NOISE@; make(2048L * 220);
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
+    for (int j = 0; j < 220; j++) (void)quad_pi_probe(ring + 4096L * j, 2048u,
+        QUAD_PI_IQ | QUAD_PI_SLOW | (j ? 0u : QUAD_PI_COLD) | (j < 20 ? 0u : 0x40u));
+    @CHANGE@ make(2048L * 6);
+    for (int j = 0; j < 6; j++) job(2048L * j, 2048u, QUAD_PI_IQ);
+    return 0; }"""
+    dc = 30 if "dci" in change else 0
+    out = _run(tmp_path, body.replace("@NOISE@", "1" if dc else "8").replace("@CHANGE@", change))
+    for j in out:
+        assert abs(j["dc"][2] - dc) <= 1 and abs(j["dc"][6] + dc) <= 1, j
+        assert j["eff"] > 0.95, j
+
+
+def test_nothing_received_gives_no_weight_to_a_chain_left_out(tmp_path: Path) -> None:
+    """Without a difference between the probes the weights stay as they start: equal on the chains in use only."""
+    body = r"""
+int main(void) { memset(ring, 0, sizeof ring);
+    for (long k = 0; k < 2048L * 3; k++) ((int8_t *)ring)[8 * k] = (int8_t)(k * 37);
+    for (int j = 0; j < 3; j++) job(2048L * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD) | 0x30u);
+    return 0; }"""
+    for j in _run(tmp_path, body):
+        assert j["w"][0] == j["w"][1] == j["w"][4] == j["w"][5] == 0 and j["w"][2] == j["w"][3] != 0
+
+
+def test_the_hook_says_that_it_can_leave_chains_out() -> None:
+    """Daemon and hook mean the same bits, the ring chains are named in the same order, and the comparison build, which
+    has no room for it, does not report the capability."""
+    daemon = (SRC / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
+    offload = (SRC / "sdr" / "s2_cp_offload.h").read_text(encoding="utf-8")
+    cap = [re.search(r"#define ODJI_CAP_CHAIN_DROP\s+\(1u << (\d+)\)", t) for t in (daemon, offload)]
+    assert cap[0] and cap[1] and cap[0][1] == cap[1][1] == "9"
+    shift = re.search(r"#define FM_FLG_DROP_SHIFT (\d+)u", daemon)
+    drop = re.search(r"#define QUAD_PI_DROP 0x(\w+)u", PROBE_H)
+    assert shift and drop and (0xF << int(shift[1])) >> 16 == int(drop[1], 16)
+    caps = HOOK[HOOK.index("static uint32_t hook_caps(void)"):]
+    caps = caps[:caps.index("\n}\n")]
+    new, old = caps[caps.index("#ifndef ODJI_QUAD_OLD_WEIGHTS"):].split("#else")[:2]
+    assert "ODJI_CAP_CHAIN_DROP" in new and "ODJI_CAP_CHAIN_DROP" not in old
+    # ANT2, ANT3, RX0, RX1, DUAL as chains of the ring (RX0, RX1, ANT2, ANT3)
+    assert "run[5] = { 0x4u, 0x8u, 0x1u, 0x2u, 0xcu }" in daemon
+    # another set of chains is no other ring: the DMA stays warm
+    key = HOOK[HOOK.index("const uint32_t warm_key "):]
+    assert "flags" not in key[:key.index(";")]
+
+
 def test_daemon_and_hook_mean_the_same_flag_bit() -> None:
     daemon = (SRC / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
     bit = re.search(r"#define FM_FLG_A55_DC\s+\(1u << (\d+)\)", daemon)
     slow = re.search(r"#define QUAD_PI_SLOW (\d+)u", PROBE_H)
     assert bit and slow and (1 << int(bit[1])) >> 16 == int(slow[1])
-    assert "(iq_out ? QUAD_PI_IQ | ((flags >> 16) & QUAD_PI_SLOW) : 0u)" in HOOK
+    assert "(iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP)) : 0u)" in HOOK
+    assert "(iq_out ? (flags >> 16) & QUAD_PI_DROP : 0u)" in HOOK       # the seed: level of the chains in use
     # request and detector follow the same condition, and only for I/Q
     assert "if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;" in daemon
     assert "const int dc = iq && IQ_DC_ACTIVE();" in daemon
@@ -745,7 +852,7 @@ def test_daemon_and_hook_mean_the_same_flag_bit() -> None:
     used = set(re.findall(r"flags & (\w+)", body[:body.index("\n}\n")]))
     assert used == {"1u", "2u", "8u", "16u", "64u", "4096u", "8192u", "16384u", "BW5V2_FM_FLAG", "FM_FLG_IQ_OUT",
                     "N3_FAST_REQUEST"} & used and "FM_FLG_IQ_OUT" in used
-    assert body[:body.index("\n}\n")].count("flags >>") == 1
+    assert body[:body.index("\n}\n")].count("flags >>") == 2
 
 
 def test_build_script_cannot_install_the_old_weights() -> None:

@@ -1574,7 +1574,8 @@ static void test_carrier_row(void)
 
 /* --- cfg.rows_done: the last strip's rows, given out while three threads draw it, are the finished ones, and the field's
  * bytes do not change */
-static struct { const cvbs_t *d; int n_strips, on, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW]; } g_rd;
+static struct { const cvbs_t *d; int n_strips, on, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW];
+                int full, drawn, frames; uint32_t pic[2][2 * CVBS_H_MAX][CVBS_W]; } g_rd;   /* full: frames of the ADAPTIVE deinterlacer */
 typedef struct { cvbs_slice_fn fn; void *ctx; int i0, i1, sl; } rd_part_t;
 static void *rd_thread(void *p) { rd_part_t *t = p; t->fn(t->i0, t->i1, t->sl, t->ctx); return NULL; }
 static void rd_parfor(int n, cvbs_slice_fn fn, void *ctx)
@@ -1593,6 +1594,11 @@ static void rd_rows(int rows)
     for (int y = g_rd.rows; g_rd.d && y < rows; y++)
         memcpy(g_rd.row[y], (const uint8_t *)g_rd.d->fb + y * CVBS_YUV_ROW, CVBS_YUV_ROW);
     g_rd.rows = rows;
+    if (g_rd.full && g_rd.d) {                         /* as video_tail_rows() of the receiver draws them */
+        const int ready = cvbs_native_rows_ready(g_rd.d, rows), from = g_rd.drawn ? g_rd.drawn : 2 * (g_rd.d->rows - 24);
+        if (ready > from) cvbs_render_native_rows(g_rd.d, g_rd.pic[0][0], CVBS_W, from, ready);
+        if (ready > from) g_rd.drawn = ready;
+    }
 }
 static void rd_cfg(cvbs_cfg_t *c)
 {
@@ -1608,21 +1614,30 @@ static void rd_field(const cvbs_t *d, int idx, void *ctx)
     for (int y = from; g_rd.d && y < g_rd.rows; y++)
         g_rd.bad += d->row_ok[y] != 1 || memcmp(g_rd.row[y], (const uint8_t *)d->fb + y * CVBS_YUV_ROW, CVBS_YUV_ROW) != 0;
     g_rd.fields += g_rd.rows == d->rows;
+    if (g_rd.full && g_rd.drawn == 2 * d->rows) {
+        const int top = 2 * (d->rows - 24);
+        cvbs_render_native_rows(d, g_rd.pic[1][0], CVBS_W, top, 2 * d->rows);
+        g_rd.bad += memcmp(g_rd.pic[0][top], g_rd.pic[1][top], sizeof g_rd.pic[0][0] * 48) != 0;
+        g_rd.frames++;
+    }
+    g_rd.drawn = 0;
     g_rd.d = d;
     g_rd.rows = 0;
 }
 static void test_rows_done(void)
 {
-    static const struct { int pal, strips; double cnr, holes; } C[] = {
-        { 0, 6, 18, 0 }, { 0, 6, 20, 21 }, { 0, 4, 20, 0 }, { 1, 4, 20, 0 } };
+    static const struct { int pal, strips; double cnr, holes; int deint; } C[] = {
+        { 0, 6, 18, 0, CVBS_DEINT_BOB }, { 0, 6, 20, 21, CVBS_DEINT_BOB }, { 0, 4, 20, 0, CVBS_DEINT_BOB },
+        { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE } };
     bars = BARS;
     g_cfg_fix = rd_cfg;
     for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
         gen_t g = { std_of(C[i].pal), 15.36e6, C[i].cnr, 0.6, C[i].holes, 0 };
         fhash_t h[2] = { { 0, 0 }, { 0, 0 } };
         for (int on = 0; on < 2; on++) {
-            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_BOB, CVBS_MODE_COLOR);
+            tune_base(CVBS_PRESET_HYBRID, C[i].deint, CVBS_MODE_COLOR);
             memset(&g_rd, 0, sizeof g_rd);
+            g_rd.full = C[i].deint == CVBS_DEINT_ADAPTIVE;
             g_rd.n_strips = C[i].strips;
             g_rd.on = on;
             run(&g, (long)(0.25 * g.fs), rd_field, &h[on]);
@@ -1631,6 +1646,7 @@ static void test_rows_done(void)
                C[i].cnr, g_rd.calls, g_rd.fields, h[1].fields);
         CHECK(h[0].fields > 7 && h[0].fields == h[1].fields && h[0].h == h[1].h, "rows_done changes the picture (case %u)", i);
         CHECK(!g_rd.bad && !g_rd.back, "rows_done case %u: %d rows changed after they were given, %d calls without a new row", i, g_rd.bad, g_rd.back);
+        CHECK(!g_rd.full || g_rd.frames > 7, "rows_done case %u: %d frames compared", i, g_rd.frames);
         CHECK(C[i].holes > 0 ? g_rd.fields > 0 && g_rd.fields < h[1].fields : g_rd.fields >= h[1].fields - 1, "rows_done case %u: %d of %d fields whole",
               i, g_rd.fields, h[1].fields);
     }

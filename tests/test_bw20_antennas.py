@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """20 MHz with one, two or four antennas in the receiver (s2_sdr_daemon_n3.c), and what the menu says about it.
 
-One antenna is the default there. DUAL and QUAD combine only with radio hooks that report ODJI_CAP_MRC4_30M and with
-one of the opt-in files exp_bw5_mrc / exp_bw5_4r. The hook refuses a ring rate that it cannot decode (0xe0000006);
+Radio hooks that report ODJI_CAP_MRC4_30M combine antennas there, on 4 chains whatever antenna is set; with older hooks
+and with the opt-out file no_bw5_multi one antenna runs. DUAL is two antennas with ODJI_CAP_CHAIN_DROP. The hook refuses a ring rate that it cannot decode (0xe0000006);
 bw5_ladder() answers that, and the bandwidth goes back to 10 MHz only through a radio reset that has run.
 
 The receiver's own start, tune, stream-error and recovery code runs here against a model of the radio, the launcher
@@ -141,8 +141,8 @@ static void launcher(int picture)
 static void sleep_ms(u32 ms) { while (ms) { const u32 k = ms < 50u ? ms : 50u; t_ms += k; ms -= k; launcher(0); } }
 
 /* ---- files ---- */
-static int file_mrc, file_4r, conf_bw = 5, bw5_active_file; static char status_file[200];
-static int path_exists(const char *p) { return strstr(p, "exp_bw5_mrc") ? file_mrc : strstr(p, "exp_bw5_4r") ? file_4r : 0; }
+static int file_off, conf_bw = 5, bw5_active_file; static char status_file[200];
+static int path_exists(const char *p) { return strstr(p, "no_bw5_multi") ? file_off : 0; }
 static u32 menu_conf_rf_bw(void) { return (u32)conf_bw; }
 static s64 sys_open(const char *p, int f, int m)
 {
@@ -305,6 +305,7 @@ static int g_rf_gain_idx = 12, g_dvr_want, g_cv_inited;
 static volatile u32 g_pa_prearm;
 static u32 g_rf_bw = 4u;
 static int g_low_latency;
+static int g_no_ant_iq, g_iq_dc = 1;  /* no file no_ant_iq; the CPU has FP16 */
 @CODE@
 
 static int probe_hook_live(int *fdp)
@@ -355,6 +356,7 @@ static void step(void)
         int is_probe = 0;
         @ROUTE@
         }
+        @CHAIN@
         const u64 t0 = t_ms;
         if (!radio_streams(asel)) {
             t_ms = t0 + 70u;
@@ -398,7 +400,8 @@ def _receiver() -> str:
             + _between(DAEMON, "static const u32 k_phy_arg1_ms[]", "/* Release/re-apply the N3", keep_end=False)
             + _func("static void n3_set_slot_hold(int fd, int hold)") + _func("static int n3_tune_and_clock(int fd, u32 nf)"))
     ants = (_between(DAEMON, "static int bw5_multi_on(void)\n{", "static void bw5_log(u32 sel_ant", keep_end=False)
-            + _func("static void bw5_log(u32 sel_ant") + _func("static u32 pa_prearm_on(u32 ant)"))
+            + _func("static void bw5_log(u32 sel_ant") + _func("static u32 pa_prearm_on(u32 ant)")
+            + _func("static const char *ant_chain_name(u32 idx)"))
     run = _between(DAEMON, "#define PATH_GUARD_RESET ", "static int probe_hook_live(", keep_end=False)
     started = "    g_guard_reset_us = 0ULL;\n    const char *script = PATH_RF_SWITCH;\n"
     assert run.count(started) == 1
@@ -412,6 +415,7 @@ def _receiver() -> str:
                         '} else if (starts_with(line, "set-mode digital"))', keep_end=False)
     route = _between(DAEMON, "            bw5_path_check(fd, cur_ant);", "            } else if (sel_ant == 0u && g_ant_probe_rem > 0u &&",
                      keep_end=False) + "            } else { asel = g_auto_ant_idx & 3u;"
+    chain = _between(DAEMON, "            const u32 chain_id = ", "if (drop) asel = 0x0fu;\n")
     good = _between(DAEMON, "                    dead_streak = 0u;\n                    site5_reclock = 0;\n                    quad_rate_tries = 0u;",
                     "u64 usb_dt_ms", keep_end=False)
     shown = _between(DAEMON, "frames  = g_pipe_frames;", "hsync   = g_pipe_hsync;", keep_end=False).replace("cur_dbm = g_pipe_dbm;", "")
@@ -422,7 +426,7 @@ def _receiver() -> str:
     assert code.count("static int g_iq_dc_ok;") == 1
     code = code.replace("static int g_iq_dc_ok;", "static int g_iq_dc_ok = 1;")      # c_main: cpu_has_fp16()
     code = MODEL.replace("@CODE@", code).replace("@DEFINES@", defines)
-    for key, text in (("@STATE@", state), ("@SET_MODE@", set_mode), ("@ROUTE@", route), ("@GOOD@", good),
+    for key, text in (("@STATE@", state), ("@SET_MODE@", set_mode), ("@ROUTE@", route), ("@CHAIN@", chain), ("@GOOD@", good),
                       ("@SHOWN@", shown), ("@ERROR@", error), ("@RECOVER@", recover)):
         code = code.replace(key, text)
     return code
@@ -441,11 +445,11 @@ static void policy(int pol)
 int main(int argc, char **argv)
 {
     if (argc < 7) return 2;
-    const int newhook = atoi(argv[1]), files = atoi(argv[2]), guard = atoi(argv[4]), when = atoi(argv[5]), pol = atoi(argv[6]);
+    const int hook = atoi(argv[1]), off = atoi(argv[2]), guard = atoi(argv[4]), when = atoi(argv[5]), pol = atoi(argv[6]);
     verbose = argc > 7;
     cur_ant = (u32)atoi(argv[3]); g_ant_set = cur_ant;
-    new_caps = 0xffu | (newhook ? ODJI_CAP_MRC4_30M : 0u);
-    file_mrc = files == 1; file_4r = files == 2;
+    new_caps = hook == 2 ? 0x3ffu : hook ? 0x1ffu : 0xffu;
+    file_off = off;
     wants_ui = guard > 0; ui_ms = guard == 1 ? 16500u : 0u;        /* the slowest handoff the launcher can take */
     for (u32 i = 0u; i < 4u; i++) boot_mode[i] = 2u + (i & 1u);    /* mixed, as in 23 of 23 logged radio boots */
     if (pol == 7) boot_mode[3] = 0x103u;                           /* ... and ANT3 cannot be moved */
@@ -496,21 +500,21 @@ def session(tmp_path_factory: pytest.TempPathFactory):
 
 
 def test_every_session_ends_with_a_picture_and_never_harms_the_radio(session) -> None:
-    """All settings, files, hooks, guard states and refusals, at the start and on a later channel."""
+    """All settings, hooks, guard states and refusals, at the start and on a later channel."""
     from concurrent.futures import ThreadPoolExecutor
     from itertools import product
-    cases = list(product((0, 1), (0, 1, 2), ANT.values(), GUARD.values(), (0, 1), POLICIES.values()))
+    cases = list(product((0, 1, 2), (0, 1), ANT.values(), GUARD.values(), (0, 1), POLICIES.values()))
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(lambda c: session(*c), cases))
     slowest_start = slowest_gap = slowest_guarded = slowest_end = 0.0
-    for (newhook, files, ant, guard, when, pol), r in zip(cases, results):
-        where = (newhook, files, ant, guard, when, pol, r)
+    for (hook, off, ant, guard, when, pol), r in zip(cases, results):
+        where = (hook, off, ant, guard, when, pol, r)
         # never: another bandwidth on a running radio, a reset under the UI, 4 chains back to 2, 2 up to 4 at 20 MHz,
         # or the two-antenna mask that the hook has no 20 MHz ring for
         assert [r[k] for k in ("live_bw", "under_ui", "torn", "added", "mask0c")] == ["0"] * 5, where
         assert int(r["refusals"]) <= 6, where
-        several = newhook and files and ant >= 5
-        four = several and files == 2 and ant == 6
+        four = hook and not off                         # 4 chains, whatever antenna is set
+        several = four and (ant >= 5 or hook == 2)      # mask 0x0f: ... and with ODJI_CAP_CHAIN_DROP for every setting
         gives_up = pol in (4, 6)
         if guard == 2 and when == 1 and gives_up:
             # The UI never lets go: no reset, still 20 MHz, and the session ends (stock O4 comes back).
@@ -526,13 +530,13 @@ def test_every_session_ends_with_a_picture_and_never_harms_the_radio(session) ->
                 slowest_gap = max(slowest_gap, float(r["gap"]))
         if gives_up:
             assert (r["bw"], r["resets"], r["refused"], r["active"], r["note"]) == ("4", "2", "1", "0", "refused"), where
-            want10 = {5: "4", 6: "f"}.get(ant)
+            want10 = "f" if hook == 2 else {5: "4", 6: "f"}.get(ant)
             assert want10 is None or r["ant"] == want10, where          # the setting runs again at 10 MHz
             continue
         assert (r["bw"], r["resets"], r["refused"], r["active"]) == ("5", "1", "0", "1"), where
         assert r["chains"] == ("4" if four else "2"), where
         if several and pol not in (3, 7):
-            assert r["ant"] == "f" and r["note"] == ("ok" if (ant == 6) == bool(four) else "two_antennas"), where
+            assert r["ant"] == "f" and r["note"] == ("four_antennas" if ant == 5 and hook == 1 else "ok"), where
         elif ant >= 5:
             assert r["ant"] in "01" and r["note"] == ("ant_refused" if several else "one_antenna"), where
         else:
@@ -548,12 +552,12 @@ def test_every_session_ends_with_a_picture_and_never_harms_the_radio(session) ->
 def test_only_the_chains_that_run_are_aligned(tmp_path: Path) -> None:
     """The table holds path modes of RX0 and RX1 with two chains too, so they must not decide (or be written) there."""
     out = _run(tmp_path, _receiver() + r'''
-static void one(u32 files, u32 ant, u32 bw, u32 m0, u32 m1, u32 m2, u32 m3)
+static void one(u32 chains4, u32 ant, u32 bw, u32 m0, u32 m1, u32 m2, u32 m3)
 {
     const u32 m[4] = { m0, m1, m2, m3 };
     hook_alive = 1; caps = g_hook_caps = 0x1ffu; g_rf_hooked = 1; run_bw = chains = 0u; bw_word = 4u; cur_nf = 0u; req4r = 0u;
     for (u32 i = 0u; i < 4u; i++) set_chain(i, m[i]);
-    g_rf_bw = bw; g_bw5_multi = files; g_ant_set = cur_ant = ant; g_radio_new = 1; g_tune_quad4r = 0u; g_dual_fallback = 0;
+    g_rf_bw = bw; g_bw5_multi = chains4 < 2u; g_ant_set = cur_ant = ant; g_radio_new = chains4 != 0u; g_tune_quad4r = 0u; g_dual_fallback = 0;
     n3_tune_and_clock(3, 0x0a3cu);
     bw5_path_check(3, cur_ant);
     if (bw == 4u && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(3);
@@ -561,19 +565,19 @@ static void one(u32 files, u32 ant, u32 bw, u32 m0, u32 m1, u32 m2, u32 m3)
 }
 int main(void)
 {
-    one(1, ANT_QUAD, 5, 2, 3, 2, 3); one(1, ANT_DUAL, 5, 2, 3, 3, 3); one(1, ANT_QUAD, 5, 0x103, 2, 2, 3);
-    one(1, ANT_DUAL, 5, 2, 2, 2, 0x103); one(1, ANT_DUAL, 5, 4, 4, 2, 3); puts("");
-    one(2, ANT_QUAD, 5, 2, 3, 2, 3); one(2, ANT_QUAD, 5, 0x103, 2, 2, 2); one(2, ANT_DUAL, 5, 0x103, 2, 2, 3); puts("");
-    one(0, ANT_QUAD, 5, 2, 3, 2, 3); one(0, ANT_QUAD, 4, 2, 3, 2, 3); one(2, ANT_QUAD, 4, 0x103, 2, 2, 2); puts("");
+    one(0, ANT_QUAD, 5, 2, 3, 2, 3); one(0, ANT_DUAL, 5, 2, 3, 3, 3); one(0, ANT_QUAD, 5, 0x103, 2, 2, 3);
+    one(0, ANT_DUAL, 5, 2, 2, 2, 0x103); one(0, ANT_DUAL, 5, 4, 4, 2, 3); puts("");
+    one(1, ANT_QUAD, 5, 2, 3, 2, 3); one(1, ANT_QUAD, 5, 0x103, 2, 2, 2); one(1, ANT_DUAL, 5, 2, 3, 2, 3); puts("");
+    one(2, ANT_QUAD, 5, 2, 3, 2, 3); one(2, ANT_QUAD, 4, 2, 3, 2, 3); one(1, ANT_QUAD, 4, 0x103, 2, 2, 2); puts("");
     return 0;
 }''').replace("\r", "")
     assert out == (
-        # exp_bw5_mrc, two chains: ANT3 is moved, RX0/RX1 are left alone, also where RX0 could not be moved;
+        # a radio that runs two chains: ANT3 is moved, RX0/RX1 are left alone, also where RX0 could not be moved;
         # only ANT3 that cannot be moved sends it to one antenna
         "2322>5 2333>5 3222>5 2223>0 4422>5 \n"
-        # exp_bw5_4r: QUAD needs all four, DUAL its two
-        + "2222>6 3222>0 3222>5 \n"
-        # no file: no path mode is written at 20 MHz. 10 MHz as before: QUAD aligns all four, or runs as DUAL
+        # a new radio runs four and needs them all; DUAL is four antennas with a hook that leaves none out
+        + "2222>6 3222>0 2222>6 \n"
+        # no_bw5_multi: no path mode is written at 20 MHz. 10 MHz as before: QUAD aligns all four, or runs as DUAL
         + "2323>0 2222>6 3222>5 \n")
 
 
@@ -589,20 +593,19 @@ def _request_program(main: str) -> str:
     defs = re.findall(r"^#define (?:FM_\w+|IQ_DC_ACTIVE\(\))(?!\w).*$", DAEMON, re.M)
     return (_receiver() + "\n".join(re.sub(r"/\*.*", "", d) for d in defs) + r'''
 static u32 g_last_pk_iq, g_bw5_v2, g_bigreq, g_fm_on_a55;
-static int g_locked_ntsc, g_gapfill, g_iq_dc;
+static int g_locked_ntsc, g_gapfill;
 static u32 ran;                /* index for ant_chain_name(), as analog.status gets it (ant_active=) */
 static int dcfit_on(void) { return 0; }
-''' + _func("static const char *ant_chain_name(u32 idx)") + _func("static int bw5_v2_on(void)") + r'''
+''' + _func("static int bw5_v2_on(void)") + r'''
 static void request(void)
 {
     int is_probe = 0;
     u32 asel;
 ''' + _request() + r'''
-    @CHAIN@
     ran = chain_id;
     printf("%u:%x:%x:%u%s ", sel_ant, asel, fm_flags & (FM_FLG_IQ_OUT | FM_FLG_A55_DC | 2u), req_bytes, cur_vmode ? "f" : "");
 }
-'''.replace("@CHAIN@", _between(DAEMON, "const u32 chain_id = ", "\n")) + main)
+''' + main)
 
 
 def test_stream_requests(tmp_path: Path) -> None:
@@ -613,8 +616,8 @@ int main(void)
     static const u32 set[] = { 0u, 2u, ANT_DUAL, ANT_QUAD };
     fd = 3; hook_alive = 1; caps = 0x1ffu; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
     for (int low = 0; low < 2; low++)
-    for (u32 bw = 4u; bw < 6u; bw++) for (u32 files = 0u; files < 3u; files++) for (int fast = 0; fast < 2; fast++) {
-        g_low_latency = low; g_rf_bw = bw; g_bw5_multi = files; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
+    for (u32 bw = 4u; bw < 6u; bw++) for (u32 multi = 0u; multi < 2u; multi++) for (int fast = 0; fast < 2; fast++) {
+        g_low_latency = low; g_rf_bw = bw; g_bw5_multi = multi; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
         for (int i = 0; i < 4; i++) {
             g_ant_set = cur_ant = set[i]; g_radio_new = 1; g_tune_quad4r = 0u;
             g_tune_quad4r = quad4r_wanted(); g_radio_new = 0; g_quad_pa_checked = 1;
@@ -627,16 +630,13 @@ int main(void)
     ten = "0:0:0:1261568 2:1:0:1261568 5:4:0:1261568 6:f:60000:2523136 "
     ten_fast = "0:0:2:622592f 2:1:2:622592f 5:4:2:622592f 5:4:2:622592f "
     one = "0:0:20000:2523136 2:1:20000:2523136 0:0:20000:2523136 0:0:20000:2523136 "
-    # with an opt-in file the DC tracker of 10 MHz QUAD runs at 20 MHz too, on one antenna as on several
-    two = "0:0:60000:2523136 2:1:60000:2523136 5:f:60000:2523136 5:f:60000:2523136 "
-    four = two[:two.rindex("5:f")] + "6:f:60000:2523136 "
-    assert out[:6] == [ten, ten_fast] * 3                 # 10 MHz: the files change nothing, fast mode is 2:1
+    # the DC tracker of 10 MHz QUAD runs at 20 MHz too, on one antenna as on several
+    four = "0:0:60000:2523136 2:1:60000:2523136 6:f:60000:2523136 6:f:60000:2523136 "
+    assert out[:4] == [ten, ten_fast] * 2                 # 10 MHz: the file changes nothing, fast mode is 2:1
     # 20 MHz: never the 2:1 decimator, which the hook refuses there, and never mask 0x0c
-    assert out[6:12] == [one, one, two, two, four, four]
-    # Low Latency Mode: Quad is Dual at 10 MHz, down to the last bit of the request; at 20 MHz nothing changes
-    dual = "5:4:0:1261568 "
-    assert out[12:18] == [ten[:ten.rindex("6:f")] + dual, ten_fast] * 3
-    assert out[18:] == out[6:12]
+    assert out[4:8] == [one, one, four, four]
+    # Low Latency Mode changes no request: Quad stays Quad, at 10 MHz too
+    assert out[8:] == out[:8]
 
 
 def test_black_and_white_at_20_mhz_is_the_full_picture_without_colour(tmp_path: Path) -> None:
@@ -692,7 +692,7 @@ def test_a_failed_first_setup_still_brings_20_mhz(tmp_path: Path) -> None:
     out = _run(tmp_path, _receiver() + r'''
 int main(void)
 {
-    new_caps = 0x1ffu; file_mrc = 1; cur_ant = ANT_QUAD; g_ant_set = cur_ant; setup_rc = 1;
+    new_caps = 0x1ffu; cur_ant = ANT_QUAD; g_ant_set = cur_ant; setup_rc = 1;
     for (u32 i = 0u; i < 4u; i++) boot_mode[i] = 2u;
     set_mode_analog();
     printf("bw=%u due=%d note=%s setups=%d | ", g_rf_bw, g_bw_pick_due, bw_note(), setups);
@@ -727,14 +727,14 @@ int main(void)
 {
     static const char *const to[] = { "set-antenna dual", "set-antenna quad", "set-antenna ant3", "set-antenna auto" };
     fd = 3; hook_alive = 1; caps = g_hook_caps = 0x1ffu; cur_mode = 1; last_tuned_nf = 0x0a3cu;
-    for (u32 files = 0u; files < 2u; files++) {
-        g_rf_bw = 5u; g_bw5_multi = files; cur_ant = g_ant_set = 1u; g_radio_new = 0; g_tune_quad4r = 0u;
+    for (u32 multi = 0u; multi < 2u; multi++) {
+        g_rf_bw = 5u; g_bw5_multi = multi; cur_ant = g_ant_set = 1u; g_radio_new = 0; g_tune_quad4r = multi;
         for (int i = 0; i < 4; i++) { g_ant_probe_rem = 0u; command(to[i]); printf("%u:%u ", ant_in_use(cur_ant), g_ant_probe_rem); }
     }
     printf("tunes=%d added=%d torn=%d\n", run_bw != 0u, added_live, torn_down);
     return 0;
 }''').replace("\r", "")
-    assert out == "0:1 0:1 2:0 0:1 5:0 5:0 2:0 0:1 tunes=0 added=0 torn=0\n"
+    assert out == "0:1 0:1 2:0 0:1 6:0 6:0 2:0 0:1 tunes=0 added=0 torn=0\n"
 
 
 def test_an_old_reset_request_does_not_end_a_later_session(tmp_path: Path) -> None:
@@ -841,9 +841,9 @@ daemon_running() {{ [ {int(lingers)} = 1 ]; }}
 # ---- rare orders of events ----
 
 NEW_RADIO = '''
-static void new_radio(u32 ant, int four)
+static void new_radio(u32 ant, int multi)
 {
-    new_caps = 0x1ffu; file_mrc = !four; file_4r = four; cur_ant = g_ant_set = ant;
+    new_caps = 0x1ffu; file_off = !multi; cur_ant = g_ant_set = ant;
     for (u32 i = 0u; i < 4u; i++) boot_mode[i] = 2u;
 }
 '''
@@ -862,14 +862,14 @@ def _set_antenna() -> str:
 
 
 def test_dual_picked_in_the_menu_keeps_the_chains_of_the_start(tmp_path: Path) -> None:
-    """The menu cannot set DUAL before the start: every start begins with ANT_DEFAULT. With exp_bw5_4r DUAL therefore runs
-    on four antennas and says so; exp_bw5_mrc is the file for two."""
+    """Every start begins with ANT_DEFAULT on 4 chains, and they stay. DUAL is then two antennas with a hook that can leave
+    chains out, four with an older one, and it says so."""
     assert "u32 cur_ant  = ANT_DEFAULT;" in DAEMON and re.search(r"^#define ANT_DEFAULT\s+ANT_QUAD\b", DAEMON, re.M)
-    for four, want in ((1, "4 f four_antennas"), (0, "2 f ok")):
+    for caps, multi, want in (("0x3ffu", 1, "4 f ok"), ("0x1ffu", 1, "4 f four_antennas"), ("0x3ffu", 0, "2 0 one_antenna")):
         out = _run(tmp_path, _receiver() + NEW_RADIO + _set_antenna() + rf'''
 int main(void)
 {{
-    new_radio(ANT_DEFAULT, {four});
+    new_radio(ANT_DEFAULT, {multi}); new_caps = {caps};
     set_mode_analog(); run_s(20);
     command("set-antenna dual"); run_s(5); other_channel(0x0a14u); run_s(5);
     printf("%u %x %s", chains, shown_ant, bw_note());
@@ -896,18 +896,19 @@ int main(void)
     printf("%d ", ensure_analog_rf(&fd));
     n3_tune_and_clock(fd, 0x0a14u); run_s(5);
     printf("bw=%d resets=%d kept=%d", shown_bw, resets, no_reset); bad_things();
-    /* two chains, then QUAD with exp_bw5_4r is picked and a ping gets lost */
-    hook_alive = 0; g_bw5_refused = 0; g_bw_next = {bw}u; cur_mode = 0; new_radio(ANT_DUAL, 1); fd = -1;
-    set_mode_analog(); run_s(20);
+    /* two chains, then four are wanted and a ping gets lost */
+    hook_alive = 0; g_bw5_refused = 0; g_bw_next = {bw}u; cur_mode = 0; new_radio(ANT_DUAL, 0); fd = -1;
+    set_mode_analog(); run_s(20); file_off = 0; g_bw5_multi = 1u;
+    if ({bw} == 5) printf(" | %u", chains); else printf(" |");
     cur_ant = g_ant_set = ANT_QUAD; fd = -1; lost_pings = 1;
-    printf(" | %d ", ensure_analog_rf(&fd));
+    printf(" %d ", ensure_analog_rf(&fd));
     n3_tune_and_clock(fd, 0x0a14u); run_s(5);
     printf("bw=%d chains=%u kept=%d", shown_bw, chains, no_reset); bad_things();
     return 0;
 }}''')
     fine = " live_bw=0 under_ui=0 torn=0 added=0 mask0c=0"
     if bw == 5:
-        assert out == "0 bw=4 resets=2 kept=0" + fine + " | 0 bw=5 chains=4 kept=0" + fine
+        assert out == "0 bw=4 resets=2 kept=0" + fine + " | 2 0 bw=5 chains=4 kept=0" + fine
     else:
         assert out == "0 bw=4 resets=1 kept=1" + fine + " | 0 bw=4 chains=4 kept=2" + fine
 
@@ -961,7 +962,7 @@ def test_the_bandwidth_waits_for_a_reset_that_worked(tmp_path: Path) -> None:
     out = _run(tmp_path, _receiver() + NEW_RADIO + _set_antenna() + r'''
 int main(void)
 {
-    new_radio(ANT_QUAD, 0);
+    new_radio(ANT_QUAD, 1);
     set_mode_analog(); run_s(20);
     refuse_multi = refuse_one = -1; setup_rc = 1;
     while (setups < 2) step();
@@ -978,7 +979,7 @@ int main(void)
     printf("live=%d\n", live_bw);
     return 0;
 }''').replace("\r", "")
-    assert out == "bw=5 drop=1 refused=0 | bw=4 drop=0 refused=1 live=0 | bw=4 refused bw=5 two_antennas live=0\n"
+    assert out == "bw=5 drop=1 refused=0 | bw=4 drop=0 refused=1 live=0 | bw=4 refused bw=5 ok live=0\n"
 
 
 def test_a_radio_left_with_four_chains_is_recognised(tmp_path: Path) -> None:
@@ -1006,7 +1007,7 @@ def test_a_good_epoch_withdraws_the_end_of_20_mhz(tmp_path: Path) -> None:
     out = _run(tmp_path, _receiver() + NEW_RADIO + r'''
 int main(void)
 {
-    new_radio(ANT_QUAD, 0);
+    new_radio(ANT_QUAD, 1);
     set_mode_analog(); run_s(20);
     g_bw5_drop = 1; run_s(5);
     printf("drop=%d ", g_bw5_drop);
@@ -1022,7 +1023,7 @@ def test_refusals_between_good_pictures_do_not_retune_for_ever(tmp_path: Path) -
     out = _run(tmp_path, _receiver() + NEW_RADIO + r'''
 int main(void)
 {
-    new_radio(ANT_QUAD, 0);
+    new_radio(ANT_QUAD, 1);
     set_mode_analog(); run_s(20);
     for (int i = 0; i < 6; i++) { refuse_multi = 1; run_s(15); }
     printf("%d of 6, one antenna: %d | ", refusals, g_dual_fallback);
@@ -1037,12 +1038,12 @@ int main(void)
 def test_one_antenna_gets_its_own_retunes_and_a_new_setting_ends_it(tmp_path: Path) -> None:
     """Three refusals on several antennas, then one or two on one antenna: two more retunes are due, so it stays at
     20 MHz without a reset. Once nothing is refused any more, another antenna setting brings several antennas back."""
-    for four, note in ((0, "ok"), (1, "four_antennas")):
+    for caps, note in (("0x3ffu", "ok"), ("0x1ffu", "four_antennas")):
         for refused in (1, 2):
             out = _run(tmp_path, _receiver() + NEW_RADIO + _set_antenna() + rf'''
 int main(void)
 {{
-    new_radio(ANT_QUAD, {four});
+    new_radio(ANT_QUAD, 1); new_caps = {caps};
     set_mode_analog(); run_s(20);
     refuse_multi = 3; refuse_one = {refused}; run_s(30);
     printf("bw=%d resets=%d ant=%x %s | ", shown_bw, resets, shown_ant, bw_note());
@@ -1051,7 +1052,7 @@ int main(void)
     return 0;
 }}''')
             assert out == (f"bw=5 resets=1 ant=0 ant_refused | bw=5 resets=1 ant=f {note}"
-                           " live_bw=0 under_ui=0 torn=0 added=0 mask0c=0"), (four, refused)
+                           " live_bw=0 under_ui=0 torn=0 added=0 mask0c=0"), (caps, refused)
 
 
 def test_the_status_names_the_antennas_that_run(tmp_path: Path) -> None:
@@ -1061,8 +1062,8 @@ int main(void)
     static const u32 set[] = { 0u, 2u, ANT_DUAL, ANT_QUAD };
     fd = 3; hook_alive = 1; caps = 0x1ffu; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
     puts("");
-    for (u32 bw = 4u; bw < 6u; bw++) for (u32 files = 0u; files < 3u; files++) for (int i = 0; i < 4; i++) {
-        g_rf_bw = bw; g_bw5_multi = files; g_hook_caps = 0x1ffu; g_ant_set = cur_ant = set[i]; g_radio_new = 1; g_tune_quad4r = 0u;
+    for (u32 bw = 4u; bw < 6u; bw++) for (u32 multi = 0u; multi < 3u; multi++) for (int i = 0; i < 4; i++) {
+        g_rf_bw = bw; g_bw5_multi = multi != 0u; g_hook_caps = multi == 2u ? 0x3ffu : 0x1ffu; g_ant_set = cur_ant = set[i]; g_radio_new = 1; g_tune_quad4r = 0u;
         g_tune_quad4r = quad4r_wanted(); g_radio_new = 0; g_quad_pa_checked = 1;
         request();
         printf("\n=%s\n", ant_chain_name(ran));
@@ -1073,4 +1074,4 @@ int main(void)
     one, other, dual, quad = names[:4]
     assert len({one, other, dual, quad}) == 4 and "DUAL" in dual and "QUAD" in quad
     assert names[:12] == [one, other, dual, quad] * 3
-    assert names[12:] == [one, other, one, one, one, other, dual, dual, one, other, dual, quad]
+    assert names[12:] == [one, other, one, one, one, other, quad, quad, one, other, dual, quad]

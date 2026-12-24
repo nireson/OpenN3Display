@@ -64,10 +64,10 @@ def test_cap_bit_is_the_next_free_one_and_daemon_and_hook_agree() -> None:
 
 def test_hook_reports_the_cap_only_where_it_arms() -> None:
     caps = _function(HOOK, "hook_caps")
-    n3 = caps[caps.index("#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"):caps.index("#endif")]
+    n3 = caps[caps.index("#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"):caps.rindex("#endif")]
     returns = re.findall(r"return ([^;]+);", n3)
     assert len(returns) == 2 and all("ODJI_CAP_PA_PREARM" in r for r in returns)
-    assert "ODJI_CAP_PA_PREARM" not in caps[caps.index("#endif"):]
+    assert "ODJI_CAP_PA_PREARM" not in caps[caps.rindex("#endif"):]
     tune = _between(HOOK, "case CMD_TUNE_5G: {", "break;\n        }")
     gate = "#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"
     # armed straight before the tune that applies it; nothing else in the case changes
@@ -191,8 +191,9 @@ def test_daemon_rule_is_dual_at_10mhz_with_the_cap_and_the_flag(tmp_path: Path) 
     code = (
         "#include <stdio.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n" + defines + "\n"
         "static int g_dual_fallback, g_video_mode = 0, g_quad_pa_fallback;\nstatic u32 g_rf_bw, g_hook_caps, g_cp_ready = 1u, g_bw5_multi, g_tune_quad4r;\nstatic volatile u32 g_pa_prearm;\n"
-        + _function(DAEMON, "bw5_multi_on") + "\n" + _function(DAEMON, "bw5_ant") + "\n"
-        + _function(DAEMON, "ant_in_use") + "\n" + _function(DAEMON, "pa_prearm_on") + r'''
+        "static int g_no_ant_iq, g_iq_dc = 1, g_ant_iq_off;\n"
+        + _function(DAEMON, "bw5_multi_on") + "\nstatic int ant_iq_on(void) { return 0; }\n" + _function(DAEMON, "bw5_ant") + "\n"
+        + _function(DAEMON, "ant_in_use") + "\n" + _function(DAEMON, "ant_iq_ok") + "\n" + _function(DAEMON, "pa_prearm_on") + r'''
 int main(void)
 {
     int on = 0, total = 0;
@@ -209,9 +210,12 @@ int main(void)
         if (r) { on++; printf("flag=%u caps=%u quad=%u bw=%u fb=%d ant=%u\n", flag, caps, quad, bw, fb, ant); }
     }
     printf("%d of %d\n", on, total);
+    /* DUAL on four chains: quad_path_align() has done it before the tune */
+    g_pa_prearm = 1u; g_rf_bw = 4u; g_dual_fallback = 0; g_hook_caps = 0x3ffu;
+    printf("%u", pa_prearm_on(ANT_DUAL)); g_no_ant_iq = 1; printf("%u\n", pa_prearm_on(ANT_DUAL));
     return 0;
 }''')
     out = _run(tmp_path, code)
     # DUAL by hand with either hook, and QUAD (the default) only where a hook without 4 antennas runs it as DUAL
     assert out.splitlines() == ["flag=1 caps=1 quad=0 bw=4 fb=0 ant=5", "flag=1 caps=1 quad=0 bw=4 fb=0 ant=6",
-                                "flag=1 caps=1 quad=1 bw=4 fb=0 ant=5", "3 of 224"]
+                                "flag=1 caps=1 quad=1 bw=4 fb=0 ant=5", "3 of 224", "01"]

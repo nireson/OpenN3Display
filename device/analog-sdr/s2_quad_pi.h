@@ -47,6 +47,11 @@
  * do better without the rule (host test). A last bit that toggles reads 8. Not higher than 12: at 24, live chains of up to 2.3 codes beside a loud chain of nothing
  * but noise counted as empty, and the noise took all the weight (host test).
  *
+ * Chains left out (FM flag bits 20 to 23, QUAD_PI_DROP; ODJI_CAP_CHAIN_DROP): DUAL is ANT2 + ANT3 and one antenna is
+ * that chain alone, while the radio goes on filling the ring with all four. A chain left out counts for nothing: probes,
+ * DC and level 0, weight exactly 0. When the bits change, the job starts like a new stream (cold seed, equal weights and
+ * noise for the chains that are in), so nothing of the last set stays. All bits 0 = QUAD, as before.
+ *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
  *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
  *                          last word is fast_dc (1 = fast DC in the last job). With -OldQuad the weights there are
@@ -62,6 +67,11 @@
 #define QUAD_PI_IQ   2u       /* coherent I/Q; clear: mode 7 */
 #define QUAD_PI_SLOW 4u       /* with QUAD_PI_IQ: the A55 follows the DC (FM_FLG_A55_DC >> 16) */
 #define QUAD_PI_X2   8u       /* 30.72 MSPS slots, two per output: strides doubled, the pairs span the same time */
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+#define QUAD_PI_DROP 0xf0u    /* chains left out: 16 << chain (RX0, RX1, ANT2, ANT3), FM flag bits 20 to 23 >> 16 */
+#else
+#define QUAD_PI_DROP 0u       /* the comparison build has no room for it, and does not report the capability */
+#endif
 #define QUAD_PI_BAND 20480    /* 1.25 codes, Q14 */
 #define QUAD_PI_FAR  6144     /* 6 x mean_abs = 3.8 carrier radii, Q10: a DC further off is found from the mean */
 #define QUAD_PI_TRIES 4u      /* jobs in a row without a fit after a cold seed before dcf_fit() takes the mean */
@@ -73,6 +83,9 @@ static struct quad_pi {
     uint32_t cold;            /* a cold seed waits for a job long enough */
     int32_t  slow[8];         /* smoothed DC, codes in Q14, I and Q of each chain */
     int32_t  noise[4];        /* smoothed noise power of each chain */
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+    uint32_t drop;            /* QUAD_PI_DROP bits of the last job */
+#endif
 } g_pi;
 
 /* Fills g_pi.w.par, the CP's parameter words, for the job about to be submitted. Returns the largest mean_abs of the
@@ -85,6 +98,15 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
     __asm__("" : "+r"(pi));                           /* one base register: short load and store forms */
 #endif
     uint32_t n, pitch = 80u, spans = 10u;             /* mode 7: pairs 5 samples apart, one every 80 */
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+    const uint32_t drop = mode & QUAD_PI_DROP;
+    if (drop != pi->drop) {                           /* other antennas: as after a cold start of the stream */
+        pi->drop = drop;
+        pi->w.nb = 0;
+        for (uint32_t c = 0u; c < 4u; c++) pi->noise[c] = 0;
+        mode |= QUAD_PI_COLD;
+    }
+#endif
     mode |= pi->cold;
     const uint32_t fast = !(mode & QUAD_PI_SLOW);
     pi->fast_dc = fast;
@@ -118,6 +140,14 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
     uint32_t max_ma = 0u;
     for (uint32_t c = 0u; c < 4u; c++) {
         int32_t *const q = &g_qdc.dc_q10[2u * c];
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+        if (drop & (16u << c)) {
+            for (uint32_t k = n; k--;) z[c][k] = 0u;
+            g_qdc.ma[c] = 0u;
+            pi->w.dc[c] = 0u;
+            continue;
+        }
+#endif
         if (cold) {
             int32_t si = 0, sq = 0;
             for (uint32_t k = n; k--;) { si += (int16_t)z[c][k]; sq += (int32_t)z[c][k] >> 16; }
@@ -161,6 +191,9 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         for (uint32_t c = 0u; c < 4u; c++) {
             const uint32_t ma = g_qdc.ma[c];
             nz[c] = ((mode & QUAD_PI_X2) && ma < QUAD_PI_EMPTY && ma * 4u < max_ma) ? 1 << 30 : pi->noise[c];
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+            if (drop & (16u << c)) nz[c] = N3_PI_OUT;
+#endif
         }
         n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, nz);
     }

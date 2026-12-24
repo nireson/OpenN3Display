@@ -2427,8 +2427,9 @@ int main(int argc, char **argv)
             continue;
         }
 
+        /* one NTSC field, or a full frame a field with the receiver's exp_ll_adaptive */
         const int lcd_field = live_low_latency && video_locked(shm) &&
-                              (sfmt & SHM3_FMT_FIELD) && sh == 240u;
+                              sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);
         if (beam_on) beam_field(&beam, sgen, live_low_latency && (sfmt & SHM3_FMT_FIELD) && sh == 240u, video_locked(shm), sts, last_frame_us);
         const ui_view view = ui_now(&ic, shm, 0, now_us());
         /* The receiver's strip holds its own recording time; the HUD shows that already. */

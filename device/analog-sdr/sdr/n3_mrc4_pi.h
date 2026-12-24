@@ -50,6 +50,12 @@
 #define N3_PI_LOW    84
 #define N3_PI_GMAX   (4 * 256)    /* Q8 */
 #define N3_PI_PULL   4
+#define N3_PI_OUT    0x7fffffff   /* noise[] of a chain that is left out: its probes are 0, and so is its weight */
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+#define N3_PI_IS_OUT(nz) ((nz) == N3_PI_OUT)
+#else
+#define N3_PI_IS_OUT(nz) 0        /* the comparison build leaves no chain out: 7 bytes free */
+#endif
 
 typedef struct {
     uint32_t id;       /* N3_PI_ID, set by the first QUAD job */
@@ -121,7 +127,7 @@ static inline void n3_mrc4_dc30(volatile uint32_t *k, const uint32_t p[8])
 }
 
 /* z[c][k]: the probes of chain c, int16 I | Q << 16 at 16x the ring's int8. Probes 2k and 2k + 1 are a pair.
- * noise[c]: noise power of chain c, any common scale from 256 up to 2^30.
+ * noise[c]: noise power of chain c, any common scale from 256 up to 2^30, or N3_PI_OUT.
  * st->par[0..3] and st->dc[] hold the DC of this job. */
 N3_PI_FN void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROBES], const int32_t noise[4])
 {
@@ -130,7 +136,7 @@ N3_PI_FN void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROB
     int32_t lo = noise[0];
     for (uint32_t c = 1u; c < 4u; c++) if (noise[c] < lo) lo = noise[c];
     if (st->nb == 0) {                                /* equal weights, then a few steps on the first job */
-        for (uint32_t c = 0u; c < 4u; c++) u[c] = 64u;
+        for (uint32_t c = 0u; c < 4u; c++) u[c] = N3_PI_IS_OUT(noise[c]) ? 0u : 64u;
         rounds = 4u;
     }
     do {

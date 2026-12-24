@@ -2833,7 +2833,7 @@ And 20 MHz always ran on one antenna. The model puts that behind 10 MHz with fou
 - **Ring for four chains at 20 MHz:** `0x732f4000`, `0xb4000` B (3.0 ms), above the calculated end of L1C's buffers. A level (`iq_ring_lvl()`) that only a real switch clears chooses the ring. The CP's cached window covers it.
 - **Weights at 20 MHz: always those of `s2_quad_pi.h`** (one power-method step a job, §41). 10 MHz kept `sdr/n3_mrc4_iq.h` until §45. One probe function serves both. New rule: a chain without a carrier (under 1.5 codes and under a quarter of the loudest) does not set the noise floor. §45.2 corrects it: 20 MHz only, under 0.75 codes.
 - **A55.** Sessions that may combine antennas at 20 MHz always use the detector with DC tracking (`sdr/n3_iq_dc.h`), and need a CPU with FP16. The hook then leaves the DC steps to it.
-- **Daemon.** `/data/local/tmp/odji/exp_bw5_mrc`: two antennas for **Dual** and **Quad**. `exp_bw5_4r`: four, also when **Dual** is picked later, because the first tune after a radio setup fixes the number of chains and every start begins with **Quad**. Read when Analog starts. Path modes are judged and aligned only over the chains that run (`pa_chains()`): with two chains RX0 and RX1 hold modes too, and all 23 logged starts were mixed over the four.
+- **Daemon.** `/data/local/tmp/odji/exp_bw5_mrc`: two antennas for **Dual** and **Quad**. `exp_bw5_4r`: four, also when **Dual** is picked later, because the first tune after a radio setup fixes the number of chains and every start begins with **Quad**. Read when Analog starts. **Both files are gone since 2026-12-24 (§45.1).** Path modes are judged and aligned only over the chains that run (`pa_chains()`): with two chains RX0 and RX1 hold modes too, and all 23 logged starts were mixed over the four.
 - **Room.** Out of the N3 build: `CMD_IQ_STREAM_RAW` with its 64 KiB buffer, `CMD_BENCH_TX`, `CMD_IQ_ARM_ONLY`, `CMD_W32_BATCH`. The daemon and the scripts never sent them, but the bench tool does: **`s2_usb3_ctl streamraw`, `bench` and `iqarm` now answer `0xdead0001`** and need an older AP hook. `-DODJI_BENCH_CMDS` brings the last three back, but does not fit together with `-DODJI_QUAD_OLD_WEIGHTS` (221 B too large). The raw stream does not fit at all.
 
 | Image | Before | Now | Limit |
@@ -2854,7 +2854,7 @@ DC steps replayed from real four-chain captures, NTSC and PAL. 384 runs with 12 
 | 30 dB | 2.2 | 1.6 | 1.6 |
 
 - One antenna is as shipped; two and four use the new weights and the DC detector. **Four** were better than one in 382 of 384 runs with real strengths, by 2.0 to 2.5 dB on average, and in all with equal ones. **Two**: 342 of 384 and all, 1.0 to 2.4 dB on average, but up to 1.5 dB worse at 6 to 8 dB CNR when the second antenna is 10 dB or more weaker.
-- **RX0 and RX1.** Two antennas are ANT2 and ANT3, and **Auto** on the N3 picks between the same pair (its probe measures no other). Only **Quad** with `exp_bw5_4r` uses RX0 and RX1. In 19 of the 69 recordings below one of those two was more than 3 dB stronger than both others, up to 8.4 dB.
+- **RX0 and RX1.** Two antennas are ANT2 and ANT3, and **Auto** on the N3 picks between the same pair (its probe measures no other). Only **Quad** uses RX0 and RX1. In 19 of the 69 recordings below one of those two was more than 3 dB stronger than both others, up to 8.4 dB.
 - **A noisier second antenna is the weak spot of two.** With 6 to 12 dB more noise on it, steady or in bursts, two antennas are 1 to 7 dB worse than one at 8 dB CNR, up to 4 dB at 10 dB and about 1 dB at 14 dB. Four lose only when the one quiet antenna is also much the strongest. The same limit as in §41.7.
 - **On the real recordings** `[OFFLINE]`: 69 four-antenna snapshots of 2026-12-23 (10 MHz, 4.6 ms each, a transmitter in the room; §41.10) through the 20 MHz weights. CNR of the sum, median and worst: two antennas against the better of ANT2 and ANT3 +0.7 and -0.5 dB (3 of 69 lose more than 0.3 dB), four against the same +3.1 and -0.8 dB (4 of 69), four against the best of all four +2.4 and -0.8 dB. Only 3 of the 69 are below 20 dB CNR, so this says little about a weak signal, and nothing about the bandwidth.
 - **Both parts are needed.** With the 10 MHz weights and the shipped detector, two antennas are worse than one at every CNR of the table and four from 18 dB up. Each half alone still loses somewhere (8 / 14 / 24 dB, one antenna 14.1 / 6.7 / 2.8 IRE):
@@ -2881,7 +2881,7 @@ The checklist with pass values is [AGENT_KT.md](AGENT_KT.md) §7.2 item 10. The 
 
 - **Weak signal: the deciding test.** Everything in §42.9 is at -20 dB, where the camera and the transmitter set the picture quality. §42.4 expects the gain of several antennas from about 14 dB CNR down, and the loss with two antennas of unequal noise there too.
 - **ANT2 and ANT3 differ.** In the live run with two antennas the noise word of ANT2 was 4 to 10 times that of ANT3, so the weights turned ANT2 down to 0.2 to 0.5, although AUTO picked ANT2 as the better one. It may be signal level and not noise. On a weak signal this is where two antennas can lose to one.
-- **One antenna without an opt-in file** still uses the older detector, with the 1 ms DC steps (§42.9). The detector of `sdr/n3_iq_dc.h` would probably remove them there too. Not built, because it changes the shipped 20 MHz path.
+- **One antenna without an opt-in file** still uses the older detector, with the 1 ms DC steps (§42.9). The detector of `sdr/n3_iq_dc.h` would probably remove them there too. Built on 2026-12-24 (§45.1), not yet on goggles.
 - **A long run and the channel changes with the combined build.** The 10 minutes and the 16 switches of §42.9 were done with the slower decoder.
 - **Never happened, so not shown:** a rate refusal at 20 MHz. The retune, the fallback and the two orders of events of §42.5 are checked on the PC only.
 - **Not tried:** noise without a transmitter, walking, a covered antenna, PAL, a start in black and white, other channels, recording, a session started from the goggles menu.
@@ -3183,8 +3183,8 @@ Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 
 |---|---|---|---|
 | 10 MHz QUAD, antenna weights | `sdr/n3_mrc4_iq.h`, ~17 ms | `s2_quad_pi.h`, one step a job | bench only: `build_hooks.ps1 -OldQuad` |
 | 10 MHz QUAD, FM detector | `sdr/n3_iq_demod.h` | `sdr/n3_iq_dc.h` | file `no_iq_dc` in `/data/local/tmp/odji/`, read when Analog starts. Also on a CPU without FP16 |
-| 20 MHz | one antenna | one antenna, same detector as before | - |
-| 20 MHz, two or four antennas | - | opt-in `exp_bw5_mrc`, `exp_bw5_4r` (§42.3) | no file |
+| 10 MHz DUAL, AUTO, ANT2, ANT3 | FM on the CP, one DC value for 512 samples | QUAD's ring, weights and detector; the hook leaves the other chains out (request bits 20 to 23, `ODJI_CAP_CHAIN_DROP`). **Not yet on goggles** | file `no_ant_iq`; also with `no_iq_dc`, mixed path modes or a refused ring |
+| 20 MHz | one antenna | the selected antennas out of four chains, detector as at 10 MHz. Four are live with the old option file (§46.2); DUAL and one antenna on this path **not yet** | file `no_bw5_multi`: one antenna, older detector |
 
 Why now: the merged package shipped the old weights and the old detector together with the new gain rules, a mix that nobody had measured and the one QUAD that is known to lose to DUAL (§41.3). A tester has to run the files that will be released.
 
@@ -3236,7 +3236,7 @@ On goggles since 2026-12-24, §46.2. Branch `test/release-candidate`. The mode i
 | Decoder (`cvbs_render.inc`, `cvbs_line.c`) | Our `hx` lines. They do what the `half_px` of the pull request does, for the current line as well |
 | NTSC strips 64/64/64/48, six in Low Latency | From the pull request. With `old_way` all 11 hash cases equal its table, and all 3,273 lines of `tools/audit/golden/expected_sdr.txt` too; PAL equals §44 |
 | `iq_cut_at_need` with the look-ahead of `n3_iq_dc.h` | Unchanged. The loop cuts again when the detector held the awaited sample back. No wait ran out and no byte changed, NTSC and PAL, detector on and off (`test_iq_need_cut.py`, now on Windows too) |
-| Quad runs as Dual in Low Latency | Only at 10 MHz. At 20 MHz Dual is the same request as Quad, so there the change would only have given it a wrong name |
+| Quad runs as Dual in Low Latency | Taken out again on 2026-12-24: Quad stays on ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md)). In the runs of §46.2 it was so, only at 10 MHz. At 20 MHz Dual is the same request as Quad, so there the change would only have given it a wrong name |
 | `exp_di_par` with `cfg.rows_done` | The last rows are copied by the thread that finished them: a second parallel job inside the first would have locked up |
 | Row cap of the decoder's own thread (§41) | Not used in the last strip of Low Latency: its threads take single rows until none are left, so a late helper costs less time. Matters only at 20 MHz with several antennas |
 | LCD watcher | Changed: with the mode Off it writes nothing, and the link's interrupt stays off while the link fails |
@@ -3279,7 +3279,7 @@ recording was written). DUAL at 10 MHz did in all six weak or walking stretches 
 (different starts, and half of the 20 MHz recordings could not be scored).
 
 **What it does not say.** Every DUAL stretch at 10 MHz with the mode Off ran in a session that had started in QUAD and was switched by the script. **A start directly in DUAL on a weak signal was not tested**, so the switch is not ruled
-out as the cause of its lost data, nor as a handicap in the comparison. It is how a user gets DUAL, though: every start is in QUAD, and a choice by hand lasts one session (only Low Latency starts in DUAL). One unit, one home, one day; the weak comparison is one start at one place. One more walking pair (MV1b) is left out: its QUAD part had 0.5 % sync because the
+out as the cause of its lost data, nor as a handicap in the comparison. It is how a user gets DUAL, though: every start is in QUAD, and a choice by hand lasts one session (at that time only Low Latency started in DUAL). One unit, one home, one day; the weak comparison is one start at one place. One more walking pair (MV1b) is left out: its QUAD part had 0.5 % sync because the
 transmitter was off, as the owner said; its DUAL part had 50.2 % and SHOWN 52.9. `signal_db` of one antenna read about 10 dB lower than four in one start (W_a4) and the same in the other (W_b4); QUAD and DUAL read the same in W10.
 Not tested: PAL, recording with these files, a start from the goggles menu and a `/vendor` install, two antennas at 20 MHz on a weak signal, a covered antenna, delay from camera to screen, Low Latency on a weak signal.
 

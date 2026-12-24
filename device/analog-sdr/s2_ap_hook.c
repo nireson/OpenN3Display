@@ -420,7 +420,12 @@ static uint32_t hook_caps(void)
     const cp_ctrl_t *cp = (const cp_ctrl_t *)(uintptr_t)CP_CTRL_ADDR;
     uint32_t quad = (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS2_WORD] == CP_CAPS_QUAD)
                   ? ODJI_CAP_QUAD : 0u;
-    if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC) quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR;   /* ops 8 and 9 */
+    if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC)
+#ifndef ODJI_QUAD_OLD_WEIGHTS
+        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP;   /* ops 8 and 9 */
+#else
+        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR;
+#endif
     if (cp->cp_ready == CP_READY_MAGIC && cp->bench[CP_CAPS_WORD] == CP_CAPS_30M)
         return ODJI_CAP_DCFIT | ODJI_CAP_GAIN_V2 | ODJI_CAP_BW5 | ODJI_CAP_BW5_V2 | ODJI_CAP_PA_PREARM |
                ODJI_CAP_MRC4_30M | quad;
@@ -2323,6 +2328,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #endif
     const uint32_t osh            = (uint32_t)iq_out;
     const uint32_t expected_ctl   = 1u | (1u << 8) | (ant_mask << 16);
+    /* Not in the key: the chains that quad_pi_probe() leaves out (flag bits 20 to 23). The ring is the same for every
+     * set, so another antenna setting goes on in the running stream. */
     const uint32_t warm_key       = expected_ctl | ((uint32_t)decim2_bw << 31) |
                                     ((uint32_t)decim32_clr << 30) | ((uint32_t)use_cp << 29) |
                                     ((uint32_t)bw5 << 28) | ((uint32_t)iq_req << 27);
@@ -2548,7 +2555,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
                     /* 0x00103100 + 0x0f packs 4 x int8 I/Q into 8 B a slot, the stride of AUTO */
                     if (QUAD_USES_PI(x2)) {
-                        init_mean_abs = quad_pi_probe(psrc, 256u, x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD);
+                        init_mean_abs = quad_pi_probe(psrc, 256u, (x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD) |
+                                                              (iq_out ? (flags >> 16) & QUAD_PI_DROP : 0u));
                     }
 #ifdef ODJI_QUAD_OLD_WEIGHTS
                     else init_mean_abs = quad_dc_probe(psrc, 256u, 1u);
@@ -2898,7 +2906,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     uint32_t *const qdc = g_pi.w.par;   /* the DC words and, for I/Q, the weights */
                     if (QUAD_USES_PI(x2)) {
                         qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed | (x2 ? QUAD_PI_X2 : 0u) |
-                                            (iq_out ? QUAD_PI_IQ | ((flags >> 16) & QUAD_PI_SLOW) : 0u));
+                                            (iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP)) : 0u));
                     }
 #ifdef ODJI_QUAD_OLD_WEIGHTS
                     else {

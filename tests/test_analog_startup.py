@@ -134,6 +134,7 @@ static void bb_pause_worker(void) {}
 static void bb_signal_epoch(int r) { (void)r; }
 static void reapply_rf_gain(int fd) { (void)fd; }
 static u32 ant_in_use(u32 a) { return a; }
+static int g_ant_iq_off;
 #define PUBLISH_TUNED_CH() ((void)0)
 static u32 g_rf_bw = 9u, g_dcfit = 9u, g_nf_override, g_ant_probe_idx, g_ant_probe_rem, g_psd_peak[4];
 static u32 g_pipe_frames, g_bb_active, g_stream_err_site;

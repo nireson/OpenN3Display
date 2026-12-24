@@ -20,9 +20,8 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
- * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support. At 20 MHz one antenna
- * runs unless the hooks can combine and exp_bw5_mrc or exp_bw5_4r is there; the setting itself is kept, so 10 MHz
- * brings QUAD back (s2_sdr_daemon_n3.c ant_in_use). */
+ * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and one antenna at
+ * 20 MHz with hooks that combine none there; the setting itself is kept (s2_sdr_daemon_n3.c ant_in_use). */
 enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
 /* Low Latency Mode. Ultra also sends the upper rows of a field before the lower ones are decoded (n3_beam.h). */
 enum { LOW_LATENCY_OFF, LOW_LATENCY_STANDARD, LOW_LATENCY_ULTRA, LOW_LATENCY_MODES };
@@ -280,14 +279,6 @@ static int menu_low_latency_locked(const n3_menu *m, int kind)
 {
     return m->low_latency && (kind == SET_STATUS_LINE || kind == SET_DECODER ||
                               kind == SET_CHROMA_SMOOTH || kind == SET_DESPIKE);
-}
-
-/* Low Latency Mode runs Quad as Dual (s2_sdr_daemon_n3.c). The setting stays, so Quad is back when the mode ends, and OK
- * still steps to the antennas the mode can use: only Quad itself is shown as locked. Not at 20 MHz (wide), where the mode
- * leaves the antennas alone. */
-static int menu_quad_locked(const n3_menu *m, int kind, const char *value, int wide)
-{
-    return m->low_latency && !wide && kind == SET_ANTENNA && value && !strcmp(value, "Quad");
 }
 
 static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)

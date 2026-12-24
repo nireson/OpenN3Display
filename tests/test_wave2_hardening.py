@@ -113,8 +113,7 @@ typedef int64_t s64; typedef int32_t s32; typedef uint32_t u32;
 #define ODJI_CAP_BW5 (1u << 0)
 #define ODJI_CAP_IQ_MRC (1u << 6)
 #define ODJI_CAP_MRC4_30M (1u << 8)
-#define PATH_EXP_BW5_MRC "exp_bw5_mrc"
-#define PATH_EXP_BW5_4R "exp_bw5_4r"
+#define PATH_NO_BW5_MULTI "no_bw5_multi"
 #define PATH_BW5_EXPERIMENTAL "bw5_experimental"
 #define PATH_BW5_ACTIVE "bw5_active"
 #define PATH_GUARD_ACK "analog-ack"
@@ -179,12 +178,14 @@ int main(void)
     printf("[%s] ", said);
     g_hook_caps |= ODJI_CAP_IQ_MRC;
     run("new hook");
-    /* several antennas: with a file, and only where the detector with DC tracking can run (FP16) */
-    put(PATH_EXP_BW5_4R, "");
-    run("4r file, no FP16"); printf("multi=%u ", g_bw5_multi);
+    /* several antennas: only where the detector with DC tracking can run (FP16), and not with the opt-out file */
+    printf("multi=%u ", g_bw5_multi);
     g_iq_dc_ok = 1;
-    run("4r file"); printf("multi=%u", g_bw5_multi);
-    put(PATH_EXP_BW5_4R, NULL);
+    run("FP16"); printf("multi=%u [%s] ", g_bw5_multi, said);
+    put(PATH_NO_BW5_MULTI, "");
+    run("file"); printf("multi=%u ", g_bw5_multi);
+    put(PATH_NO_BW5_MULTI, NULL); g_hook_caps &= ~ODJI_CAP_MRC4_30M;
+    run("old hook"); printf("multi=%u", g_bw5_multi);
     put(PATH_MENU_CONF, NULL); put(PATH_GUARD_ACK, NULL); put(PATH_BW5_ACTIVE, NULL);
     return 0;
 }
@@ -217,7 +218,8 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
                    "nocap=4 [[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n] "
                    "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]\n"
                    "new hook, no_iq_mrc=4 [[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q "
-                   "only)\n] new hook=5a 4r file, no FP16=5a multi=0 4r file=5a multi=2")
+                   "only)\n] new hook=5a multi=0 FP16=5a multi=1 [[sdr] 20 MHz on up to four antennas\n] file=5a multi=0 "
+                   "old hook=5a multi=0")
 
 
 def test_hook_rehold_only_after_confirmed_switch_and_settle() -> None:

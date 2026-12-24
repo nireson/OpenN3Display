@@ -28,15 +28,15 @@ Settings > **Low Latency Mode**, saved as `low_latency=0/1/2` in `analog.conf`. 
 | LCD, stable NTSC | stock 60 Hz | 59.94006 Hz, phase follows the submission | 59.94006 Hz, phase follows the end of the field |
 | Submission to `VIDEO0` | complete field | complete field | upper 560 rows, the others drawn ahead of the LCD scan |
 | NTSC strips, lines | 64/64/64/48 | 64/64/32/32/24/24 | as Standard |
-| Quad antennas | Quad | run as Dual | run as Dual |
+| Antennas | as selected | as selected | as selected |
 | Locked in the menu | – | Status, Decoder, Streak filter, Chroma smooth | as Standard |
 
 - The user's own settings are kept and return with Off. The mode changes between two fields, so the decoder keeps its
   lock, colour and levels `[LIVE, R1, -47 dB]`: 16 new locks in a test of 21 changes before, 0 now. One of five changes from Ultra to Off
   still skipped two fields (55 ms), the return of the LCD to 60 Hz.
-- **Quad** takes about 3 ms more to decode `[LIVE]`. Only the stream request changes, the radio stays tuned for four chains, so
-  neither way needs a retune. Two such changes left out 0.13 to 0.19 s of pictures. A third, at the end of a battery,
-  did not lock again in 20 s with the carrier present; the cause is open.
+- **Quad** stays on since 2026-12-24. Before, it ran as Dual at 10 MHz, because it took about 3 ms more to decode `[LIVE]`, measured with
+  the decoder of that time. At 20 MHz Quad in Standard had 0.13 ms more `lat_us` (median) than Dual at 10 MHz `[LIVE]`. **Quad at 10 MHz in Low Latency has
+  not run on goggles:** it passes with at most 0.3 ms more `lat_us` than Dual and no more late fields. `lat_us` leaves out the time of the I/Q detector.
 - **Filters** `[LIVE]`, in the closing decode / USB to `VIDEO0`, median, strong signal: Streak filter +532 / +938 µs, Mono comb
   in monochrome +346 / +316 µs, Weak-signal adapt +8 / +8 µs, Chroma smooth within the variation. Chroma smooth
   finishes strip borders after the render, so the mode skips it. Fades were not compared.
