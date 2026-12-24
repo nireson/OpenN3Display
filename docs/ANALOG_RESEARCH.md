@@ -2573,7 +2573,7 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 ## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23)
 
-**Not proven yet:** that QUAD is the better mode at the edge of range. With a transmitter (§41.10) the new QUAD beat DUAL on strong signals and always beat the shipped QUAD, but on weak signals it still lost sync a little more often than DUAL. Motion was compared in one run per version, on one unit, one transmitter and one channel, indoors. The numbers in §41.3 are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. The default antenna mode stays as it is until that is decided separately.
+**Not proven yet:** that QUAD is the better mode at the edge of range. With a transmitter (§41.10) the new QUAD beat DUAL on strong signals and always beat the shipped QUAD, but on weak signals it still lost sync a little more often than DUAL. Motion was compared in one run per version, on one unit, one transmitter and one channel, indoors. The numbers in §41.3 are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). **Since 2026-12-24 both parts are the normal QUAD on `test/quad-gain-video` (§45).** Sections 41.2 to 41.10 describe the state before: "variant" is the AP hook that is now the normal one, `exp_iq_dc` the flag file that the new detector needed then.
 
 **Live results with a transmitter:** §41.10. **Rejected designs:** §41.8. **Where the full research is:** §41.9.
 
@@ -2592,8 +2592,8 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 | Part | Default | Switch |
 |---|---|---|
 | Decode rows handed out four at a time in coherent QUAD (`n3_parfor_plan.h`, `[perf]` `bal=`), and a faster marker scan. Same output bytes | on | none |
-| FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
-| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 23,553 of 24,576 B since §42 (24,573 before) |
+| FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off (on since §45) | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
+| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package (the normal hook since §45) | `build_hooks.ps1 -QuadPi` (gone since §45) wrote `build/hooks/s2_ap_hook_quadpi.bin`, 23,553 of 24,576 B since §42 (24,573 before) |
 
 - **Look-ahead.** The detector holds back up to 360 samples (24 us) to see a DC step before it reaches the output. Every place where the stream stops flushes them, so the FM byte count and the marker positions are those of the old detector.
 - **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit at 10 MHz; since §42 it does at 20 MHz. The CP hook is unchanged.
@@ -2831,10 +2831,10 @@ And 20 MHz always ran on one antenna. The model puts that behind 10 MHz with fou
 - **CP op 10, `CP_OP_MRC4_IQ_30M`** (`cp_mrc4_iq30_asm`): takes two 30.72 MSPS slots of four int8 chains, adds them, weights (Q8) and sums the chains, shifts by 9, saturates. The DC goes in as two constants a job (`n3_mrc4_dc30()`). Op 5 (lag-2 FM) is gone, so 20 MHz exists as I/Q only and `no_iq_mrc` keeps 10 MHz. The capability word is `'C30Q'`: an AP and a CP hook of different age agree on 10 MHz only.
 - **AP.** Mask `0x0f` with the I/Q flag runs at `bw=5`. Two antennas are the same request: L1C then runs ANT2 and ANT3 and writes zeros for RX0 and RX1. `quad_ring_dup()` refuses a 15.36 MSPS ring whose beats come twice, which has the same byte rate. `ODJI_TUNE_QUAD4R` works at `bw=5`. Capability: `ODJI_CAP_MRC4_30M` (bit 8).
 - **Ring for four chains at 20 MHz:** `0x732f4000`, `0xb4000` B (3.0 ms), above the calculated end of L1C's buffers. A level (`iq_ring_lvl()`) that only a real switch clears chooses the ring. The CP's cached window covers it.
-- **Weights at 20 MHz: always those of `s2_quad_pi.h`** (one power-method step a job, §41). 10 MHz keeps `sdr/n3_mrc4_iq.h`. One probe function serves both. New rule: a chain without a carrier (under 1.5 codes and under a quarter of the loudest) does not set the noise floor.
+- **Weights at 20 MHz: always those of `s2_quad_pi.h`** (one power-method step a job, §41). 10 MHz kept `sdr/n3_mrc4_iq.h` until §45. One probe function serves both. New rule: a chain without a carrier (under 1.5 codes and under a quarter of the loudest) does not set the noise floor. §45.2 corrects it: 20 MHz only, under 0.75 codes.
 - **A55.** Sessions that may combine antennas at 20 MHz always use the detector with DC tracking (`sdr/n3_iq_dc.h`), and need a CPU with FP16. The hook then leaves the DC steps to it.
 - **Daemon.** `/data/local/tmp/odji/exp_bw5_mrc`: two antennas for **Dual** and **Quad**. `exp_bw5_4r`: four, also when **Dual** is picked later, because the first tune after a radio setup fixes the number of chains and every start begins with **Quad**. Read when Analog starts. Path modes are judged and aligned only over the chains that run (`pa_chains()`): with two chains RX0 and RX1 hold modes too, and all 23 logged starts were mixed over the four.
-- **Room.** Out of the N3 build: `CMD_IQ_STREAM_RAW` with its 64 KiB buffer, `CMD_BENCH_TX`, `CMD_IQ_ARM_ONLY`, `CMD_W32_BATCH`. The daemon and the scripts never sent them, but the bench tool does: **`s2_usb3_ctl streamraw`, `bench` and `iqarm` now answer `0xdead0001`** and need an older AP hook. `-DODJI_BENCH_CMDS` brings the last three back, but fits only together with `-DODJI_QUAD_PI` (without it 221 B too large). The raw stream does not fit at all.
+- **Room.** Out of the N3 build: `CMD_IQ_STREAM_RAW` with its 64 KiB buffer, `CMD_BENCH_TX`, `CMD_IQ_ARM_ONLY`, `CMD_W32_BATCH`. The daemon and the scripts never sent them, but the bench tool does: **`s2_usb3_ctl streamraw`, `bench` and `iqarm` now answer `0xdead0001`** and need an older AP hook. `-DODJI_BENCH_CMDS` brings the last three back, but does not fit together with `-DODJI_QUAD_OLD_WEIGHTS` (221 B too large). The raw stream does not fit at all.
 
 | Image | Before | Now | Limit |
 |---|---:|---:|---:|
@@ -2950,13 +2950,13 @@ If the folder is not there, section 42 is what is left of it.
 | CPU: decode thread, helpers, I/Q thread | not logged | 63, 47 + 23, 47 % |
 
   The scaling helpers of the renderer run at normal priority behind the decode threads (§44.2). With two or four antennas the I/Q work and the detector come on top, and scaling then takes most of a frame time. The combined build frees that time. Which of its three changes does it (limit, row cap, cheaper decoder) was not separated at 20 MHz; `exp_old_rt` would show the first two.
-- **10 MHz is no worse than v0.6.3** with the 20 MHz work alone: decoded 57.8 against 56.6 fps in QUAD, 56.4 against 57.4 in DUAL, 59.1 against 59.3 in DUAL with cs0; CP cycles the same. `rtdrop` in QUAD grew faster (13 against 2 in 45 s, no data lost); it is 0 in the combined build.
+- **10 MHz is no worse than `dev` 9f0dbc8** (the files that were on the goggles; the tag v0.6.3 has other binaries) with the 20 MHz work alone: decoded 57.8 against 56.6 fps in QUAD, 56.4 against 57.4 in DUAL, 59.1 against 59.3 in DUAL with cs0; CP cycles the same. `rtdrop` in QUAD grew faster (13 against 2 in 45 s, no data lost); it is 0 in the combined build.
 
 **Radio at 20 MHz:**
 
-- **Ring rate** 409,200 to 412,978 with `dup=0` for one, two and four chains: 30.72 MSPS in 8 B slots. This proves the point of §42.2: four antennas need no more ring bandwidth than one.
-- **CP cycles a sample:** op 10 26.2 to 28.0, one antenna 21, limit 40.6. The model said 27.5 to 33.5. Single jobs, not maxima.
-- **No hole, lost I/Q or ring overrun** in any quiet stretch, 10 minutes with four antennas included. The few overruns (2 or 3 a phase in 10 MHz DUAL, and with one antenna at 20 MHz) follow the script's own `readmem`, with the v0.6.3 files too. `bbdump` at 20 MHz costs 46 to 99. **So do not record or read memory inside a measured stretch.**
+- **Ring rate** 407,523 to 412,978 with `dup=0` for one, two and four chains: 30.72 MSPS in 8 B slots. This proves the point of §42.2: four antennas need no more ring bandwidth than one.
+- **CP cycles a sample:** op 10 26.2 to 28.0, one antenna 21, limit 40.6. The model said 27.5 to 33.5. Single jobs, not maxima. Two reads with one antenna were higher, 46.1 (B20) and 36.8: a very short job or a read in the middle of a job, the saved data cannot tell which. The script now takes only complete reads.
+- **No hole, lost I/Q or ring overrun** in any quiet stretch, 10 minutes with four antennas included. The few overruns (2 or 3 a phase in 10 MHz DUAL, and with one antenna at 20 MHz) follow the script's own `readmem`, with the 9f0dbc8 files too. `bbdump` at 20 MHz costs 46 to 99. **So do not record or read memory inside a measured stretch.**
 - **10 minutes, four antennas, DJI's menu up:** no slip, freeze, reset or growth in memory use, 42 C.
 - **Switching**, bandwidth from the menu setting (`rf_bw=5`): 10 channel changes there and back, QUAD - AUTO - QUAD, black and white and back. 20 MHz stayed, the picture was back 2.0 to 3.1 s after a channel change.
 - **No refusal and no `site=5`** in any start.
@@ -3004,7 +3004,7 @@ For whoever goes on, or doubts a number. File names are in the research folder (
 
 - The session script judged decoded frames. It now prints `SHOWN` first and marks a run under 58.
 - One antenna was scored with another detector than two and four, so the first picture table compared two things at once. `weak.sh` uses the new detector in every phase.
-- The first version of the weak-signal plan would have run 10 MHz QUAD with the packaged hook, whose QUAD weights are the old ones. Its rival has to be the best 10 MHz QUAD (`build_hooks.ps1 -QuadPi` with `exp_iq_dc`, §44.6), so `weak.sh` uses that hook for 10 MHz.
+- The first version of the weak-signal plan would have run 10 MHz QUAD with the packaged hook, whose QUAD weights are the old ones. Its rival has to be the best 10 MHz QUAD (§44.6). Since §45 that is the packaged one.
 - `pytest | tail` returns the exit code of `tail`: a failed test of the script did not stop the next command. Use `set -o pipefail`.
 - The goggles with the native menu report `init.svc.dji_glasses=stopped` and `dji.glasses_service=0` in their normal state, because the menu's supervisor runs the UI. One `0x1c00` socket and the supervisor's PID file are the sign that all is well.
 
@@ -3086,10 +3086,10 @@ A healthy renderer shows 60 with `scale_us` near 2 ms. Its two scaling helpers r
 | Decode thread's limit 75 % / 120 ms (was 65 % / 200 ms) | on | Worst second 883 ms of real time in 3,000 random loads, rule: under 900. The 120 ms is needed: 75 % with 200 ms reaches 960 |
 | Decode thread takes at most a third of the shared rows (coherent QUAD) | on | Both together: no drops. Either one alone still drops in QUAD |
 | Cheaper decoder: despiker skips clean blocks, half-precision row renderer, integer H-sync measurement, vector carrier table | on | 23 to 38 % less work a field. **Same bytes** in 210 fields of emulated ARM with FP16 |
-| Cheaper detector (`exp_iq_dc`): most step fits end early | on | 11 to 14 % fewer cycles. Same bytes in 22.3 million samples. Not a proof: with DC steps every 60 to 300 samples it misses about 1 in 10,000 |
+| Cheaper detector (`sdr/n3_iq_dc.h`): most step fits end early | on | 11 to 14 % fewer cycles. Same bytes in 22.3 million samples. Not a proof: with DC steps every 60 to 300 samples it misses about 1 in 10,000 |
 | `[perf]` `rtd=` and `cpu%=`: decode thread, helper 1, helper 2, I/Q | on | - |
 | `exp_di_par`: deinterlacer on three threads | opt-in | Same bytes |
-| `exp_iq_lift`: lifts weak sync tips (§44.4) | opt-in, needs `exp_iq_dc` | Refused lines on weak recordings 20 to 16 % and 21 to 14 % |
+| `exp_iq_lift`: lifts weak sync tips (§44.4) | opt-in, 10 MHz QUAD only, not with `no_iq_dc` | Refused lines on weak recordings 20 to 16 % and 21 to 14 % |
 | `exp_old_rt`: the old limits | opt-in | For comparison only |
 
 All `exp_*` files go in `/data/local/tmp/odji/` and are read once at start. `iqdcfit` now counts full fits only and cannot be compared with older logs. `exp_di_par` must stay the only place that shares the deinterlacer rows: a second one inside the decoder would start a job while another is running.
@@ -3168,3 +3168,59 @@ Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 
 **Not a valid test:** three runs after the transmitter was first moved (W0, W0b, W0c). The sync height was 13 instead of 38 codes, with the `dev` files too; after the wiring was checked it was back. `depth.py` checks this before a session.
 
 **Still open:** motion (QUAD against DUAL, gain rules, deinterlacer), an overexposed and a detailed scene, 10 minutes on a weak signal, PAL, recording. A session started from the PC cannot open a clip (SELinux), and `dmesg` is not readable from `adb`, so RT throttling was only excluded through `rtd=` and the steady frame rate.
+
+---
+
+## 45. One branch, and the repaired QUAD as the normal QUAD (2026-12-24)
+
+**Not proven yet:** the files of this section have not run on goggles. The live results of §41.10 and §44.6 belong to AP hook `411a0d58` with daemon `793bf361`, those of §42.9 to the packaged files of `c7dee46`. Walking, a weak signal at 20 MHz, ten minutes on a weak signal, repeated cold starts, recording and PAL are open (AGENT_KT §7.2 item 11). `[OFFLINE]` unless marked.
+
+`test/quad-gain-video` now holds everything: the QUAD repair (§41), gain and picture (§43), decode cost (§44) and 20 MHz (§42).
+
+### 45.1 What runs without any file
+
+| | Before (v0.6.2, v0.6.3) | Now | Back to the old way |
+|---|---|---|---|
+| 10 MHz QUAD, antenna weights | `sdr/n3_mrc4_iq.h`, ~17 ms | `s2_quad_pi.h`, one step a job | bench only: `build_hooks.ps1 -OldQuad` |
+| 10 MHz QUAD, FM detector | `sdr/n3_iq_demod.h` | `sdr/n3_iq_dc.h` | file `no_iq_dc` in `/data/local/tmp/odji/`, read when Analog starts. Also on a CPU without FP16 |
+| 20 MHz | one antenna | one antenna, same detector as before | - |
+| 20 MHz, two or four antennas | - | opt-in `exp_bw5_mrc`, `exp_bw5_4r` (§42.3) | no file |
+
+Why now: the merged package shipped the old weights and the old detector together with the new gain rules, a mix that nobody had measured and the one QUAD that is known to lose to DUAL (§41.3). A tester has to run the files that will be released.
+
+A leftover `exp_iq_dc` file does nothing. With `no_iq_dc` the hook still runs the new weights, and takes out the DC itself.
+
+### 45.2 Faults found in the review of the merge
+
+| Fault | Effect | Repair |
+|---|---|---|
+| The rule for empty chains (§42.3) also ran at 10 MHz and took live antennas of up to 2.3 codes for empty | One loud antenna with nothing but noise got the whole weight `[MODEL]` | 20 MHz only, limit 0.75 codes (`QUAD_PI_EMPTY`). 10 MHz has the weights of the live tests again |
+| Two antennas at 20 MHz stream 8-bit samples, but rested at the gain of 12-bit ones | Coarser signal than needed | The higher resting level goes with the stream format, not with the menu setting |
+| `exp_iq_lift` also acted at 20 MHz | It corrects a filter that is not there | 10 MHz only |
+
+Share of the best possible carrier-to-noise ratio, 10 MHz, one loud antenna (carrier / noise in codes) beside three faint clean ones, three seeds `[MODEL]`:
+
+| Loud antenna, faint ones | No rule (now) | Limit 0.75 codes | Limit 1.5 codes (`c7dee46`) |
+|---|---|---|---|
+| 0 / 8, 2.2 codes | 0.89 | 0.89 | 0.00 |
+| 8 / 8, 2.2 codes | 0.70 | 0.70 | 0.01 |
+| 0 / 8, 1.5 codes | 0.74 | 0.38 | 0.00 |
+| 8 / 8, 1.5 codes | 0.40 | 0.24 | 0.02 |
+
+At 20 MHz the rule stays, because DUAL leaves two chains empty there. So with four antennas at 20 MHz, signals of 1.5 codes and less beside a loud noisy antenna are still combined badly.
+
+### 45.3 Files
+
+| | |
+|---|---|
+| `s2_ap_hook.bin` | `32a1d897`, 23,565 of 24,576 B |
+| `s2_cp_hook_n3.bin` | `540be1be`, 6,828 of 6,912 B, as in `c7dee46` |
+| `s2_sdr_daemon` | `48b01b55` |
+
+Which weights run shows as in §41.2: `readmem 611809bc 4` is not 0 at 10 MHz with the new ones. `[perf]` always has `iqdc=`, `iqdcst=` and `iqdcfit=` now; `iqdc=1` means that the new detector runs.
+
+### 45.4 Tests
+
+Full suite: **1,590 passed**, none skipped. Five faults put back on purpose (old limit, rule taken out, old gain condition, lift at 20 MHz, inverted file) are each caught. A second review (three reviewers and a checker) found no fault in the code that runs. Its strongest check: over 90,000 random jobs at 10 MHz the hook's weights, DC words and state are identical to those of the hook of the live tests (`7e00544` with `-DODJI_QUAD_PI`), whose machine code for the weight step is the same. Four gaps in tests and comments were closed; since then a test without the ARM compiler also notices an old hook or daemon in the package.
+
+---

@@ -49,7 +49,7 @@
  *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
  *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
- *                          last word is fast_dc (1 = fast DC in the last job). In the shipped hook the weights and noise there are
+ *                          last word is fast_dc (1 = fast DC in the last job). With -OldQuad the weights there are
  *                          live only at 20 MHz. Hooks up to v0.6.2 keep the power of chain 0 (g_mrc4) at that
  *                          address, which never gets that large.
  *   readmem 611809e8 10    (16 bytes) noise of RX0, RX1, ANT2, ANT3; all alike within 2x = no chain is turned down.

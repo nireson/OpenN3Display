@@ -8,6 +8,7 @@ give the shipped binary, byte for byte."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -681,11 +682,18 @@ def test_default_build_is_the_shipped_hook(tmp_path: Path) -> None:
 
 
 def test_the_package_has_the_hook_with_the_new_weights() -> None:
-    """Without the ARM compiler, as in CI: the size tells the two builds apart (24,557 B with the old weights)."""
-    assert len(PREBUILT.read_bytes()) == 23565
+    """Without the ARM compiler, as in CI. test_default_build_is_the_shipped_hook ties this file to the source."""
+    assert hashlib.sha256(PREBUILT.read_bytes()).hexdigest() == "32a1d8975805b3441c16d8a695e1f742230b8b3edebf54eafae4125b44c35132"
+
+
+def test_the_package_has_the_daemon_with_the_new_detector() -> None:
+    """The one built when the detector still needed exp_iq_dc has the older detector as its default."""
+    daemon = PREBUILT.with_name("s2_sdr_daemon").read_bytes()
+    assert b"/no_iq_dc" in daemon and b"exp_iq_dc" not in daemon
 
 
 def test_the_comparison_build_still_links(tmp_path: Path) -> None:
+    _needs_14_2()                                               # 7 bytes are free: another compiler may need more
     blob, syms = _link(tmp_path, "-DODJI_QUAD_OLD_WEIGHTS")
     assert len(blob) <= AP_ITCM and "g_mrc4" in syms and "g_pi" in syms
 
