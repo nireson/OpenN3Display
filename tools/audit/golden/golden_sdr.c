@@ -3,7 +3,9 @@
  *
  * Prints one line per stage and case: "<stage> <case> <fnv64> <extra>". tests/test_audit_golden.py compares the
  * lines with tools/audit/golden/expected_sdr.txt, made from main's sources (0c7eb48). An optimisation must leave
- * every line unchanged; a bug fix that moves one names it in docs/audit/2026-12-20-analog-audit.md.
+ * every line unchanged; a bug fix that moves one names it in docs/audit/2026-12-20-analog-audit.md. The picture fixes
+ * and gain rules of 2026-12-23 (ANALOG_RESEARCH.md section 43) run switched off here (old_way, old_rules): the table
+ * proves that switching them off gives the earlier output. test_cvbs_quality.c holds the hashes with them on.
  *
  * Stages: the composite decoder (field rows, native rows, 640x360 canvas, decoder counters) over standard x scene x
  * CNR x settings, plus gaps, holes, level drift, detune and the CP front-end model; the DC tracker (s2_dcf.h), ring
@@ -18,6 +20,7 @@
  *   ./golden_sdr [quick|dec]  quick: the decoder at 2 CNRs and 8 settings (what the pytest runs); dec: decoder only */
 #include "cvbs/cvbs_math.h"
 #include <math.h>
+#include <stddef.h>
 static double q_sin(double x) { double s, c; m_sincos(x, &s, &c); return s; }
 static double q_cos(double x) { double s, c; m_sincos(x, &s, &c); return c; }
 static double q_log(double x) { return m_ln(x); }
@@ -93,7 +96,14 @@ static void d_cfg(cvbs_cfg_t *c)
     c->sharpness = (uint8_t)g_dc->sharp;
     c->n_strips = (uint8_t)g_dc->strips;
     c->weak_adapt = (uint8_t)g_dc->weak;
+    c->sideband = 0;
+    c->old_way = CVBS_OLD_ALL;       /* the table is the decoder before the 2026-12-23 picture fixes: each can be switched off */
     c->chroma_smooth = (uint8_t)g_dc->chroma;
+    if (!g_dc->ext) {                /* old_way needs the magic: the same picture as without it, every other field neutral */
+        c->ext_magic = CVBS_CFG_EXT_MAGIC;
+        c->despike = c->mono_comb = c->sharpness = c->n_strips = c->weak_adapt = c->chroma_smooth = 0;
+        c->contrast = c->brightness = c->gamma = 0;
+    }
 }
 
 /* every output stage of each field, kept apart: field rows, native (deinterlaced) rows, canvas, counters */
@@ -315,8 +325,9 @@ static void int_rules(void)
     out("sdr_gain", "parse", h, 0);
     /* n3_agc_step.h: seeded pk / lock sequences through the step rule */
     for (int seq = 0; seq < 6; seq++) {
-        struct n3_agc a;
+        struct n3_agc a;                /* old_rules below: the table is from before the 2026-12-23 gain rules */
         memset(&a, 0, sizeof a);
+        a.old_rules = 1;
         int idx = seq * 2;
         unsigned long long now = 1000000ull, good = 0;
         h = FNV0;
@@ -332,7 +343,7 @@ static void int_rules(void)
             if (st) idx += st;
             if (idx < 0) idx = 0;
             if (idx > N3_AGC_IDX_MAX) idx = N3_AGC_IDX_MAX;
-            h = fnv(fnv(fnv(h, &st, 4), &idx, 4), &a, sizeof a);
+            h = fnv(fnv(fnv(h, &st, 4), &idx, 4), &a, offsetof(struct n3_agc, old_rules));
         }
         char key[16];
         snprintf(key, sizeof key, "seq%d", seq);

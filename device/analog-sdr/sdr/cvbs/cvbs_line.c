@@ -259,7 +259,9 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     int nin = (int)(pend - (double)i0) + 6;
     if (nin > LRAW) nin = LRAW;
     const float span = (float)S->span_ratio * d->sync_h;
-    const float lo = d->tip - 0.6f * d->sync_h, hi = d->blank + 2.2f * span;
+    /* a damaged sync must not clip white */
+    const float hd = d->depth_f > d->sync_h && !(d->cfg.old_way & CVBS_OLD_DEPTH) ? d->depth_f : d->sync_h;
+    const float lo = d->tip - 0.6f * d->sync_h, hi = d->blank + 2.2f * ((float)S->span_ratio * hd);
     const float sg = d->cfg.invert ? -1.0f : 1.0f;
     const uint64_t mask = v->mask, rs = (uint64_t)i0 & mask;
     int n1 = (int)(mask + 1 - rs) < nin ? (int)(mask + 1 - rs) : nin;     /* split at the ring wrap */
@@ -499,6 +501,7 @@ void cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc)
     float g = (float)S->burst_amp * span / rmag;
     if (g > 4.0f) g = 4.0f;
     g *= (float)(d->cfg.sat_pct > 0 ? d->cfg.sat_pct : 100) * 0.01f;  /* 0 = the standard (burst-referenced) level */
+    g /= cvbs_sbc_inv(&CVBS_SBC[S->id == CVBS_NTSC ? d->cfg.sideband : 0], d->blank);   /* the burst sits at blanking; the row renderer adds each pixel's own */
     if (S->id != CVBS_PAL && d->cfg.ntsc_vsign < 0) sw = -1.0f;
     rc->gu = a->bbad ? 0.0f : -2.0f * g / span;
     rc->gv = rc->gu * sw;
@@ -640,6 +643,9 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
 #ifndef LUMA_C
 #define LUMA_C 4.0f                                         /* luma [1 C 1] / (C + 2) */
 #endif
+#ifndef LUMA_VK
+#define LUMA_VK 0.8f                                        /* line average: detail above K x noise (codes) is kept */
+#endif
 #define CORE2 (0.03f * 0.03f)
 /* HYBRID: decoded (y, u, v) -> BT.709 Y'CbCr, through R = y + 1.1403 v, G = y - 0.3947 u - 0.5806 v, B = y + 2.0325 u */
 #define K709_YU (0.0722f * 2.0325f - 0.7152f * 0.3947f)
@@ -651,6 +657,9 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
 
 /* single precision: any CPU */
 #if defined(__aarch64__)
+/* cvbs_sbc_inv of 4 / 8 pixels, v in FM codes */
+#define SBC32(v) ({ float32x4_t _x = vabsq_f32(v); vminq_f32(vmaxq_f32(vfmaq_n_f32(vdupq_n_f32(sbc->a), _x, sbc->b), vdupq_n_f32(sbc->lo)), vfmaq_n_f32(vdupq_n_f32(sbc->c), _x, sbc->d)); })
+#define SBC16(v) ({ float16x8_t _x = vabsq_f16(v); vminq_f16(vmaxq_f16(vfmaq_n_f16(vdupq_n_f16(sbc->a), _x, (float16_t)sbc->b), vdupq_n_f16(sbc->lo)), vfmaq_n_f16(vdupq_n_f16(sbc->c), _x, (float16_t)sbc->d)); })
 #define recip(v) ({ float32x4_t _v = (v), _r = vrecpeq_f32(_v); vmulq_f32(_r, vrecpsq_f32(_v, _r)); })   /* ~1e-5 rel. */
 #define RENDER_YUV_NEON \
         {\
@@ -660,6 +669,7 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
                 float32x4_t y = vmulq_f32(vsubq_f32(vld1q_f32(Y + i), vbl), vinv);\
                 float32x4_t sat = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.04f), y), 1.0f / 0.12f), z), one),\
                                             vminq_f32(vmaxq_f32(vmulq_n_f32(y, 1.0f / 0.05f), z), one));\
+                sat = vmulq_f32(sat, SBC32(vld1q_f32(Y + i)));\
                 float32x4_t r0 = vld1q_f32(U + i), i0 = vld1q_f32(V + i);\
                 float32x4_t uu = vmulq_f32(vmulq_n_f32(sat, gu), vfmaq_n_f32(vmulq_n_f32(r0, rre), i0, rim));\
                 float32x4_t vv = vmulq_f32(vmulq_n_f32(sat, gv), vfmsq_n_f32(vmulq_n_f32(i0, rre), r0, rim));\
@@ -704,6 +714,7 @@ void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float 
                     float32x4_t y = vmulq_f32(vsubq_f32(vld1q_f32(Y + i + 4 * h), vbl), vinv);\
                     float32x4_t sat = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_n_f32(vsubq_f32(vdupq_n_f32(1.04f), y), 1.0f / 0.12f), z), one),\
                                                 vminq_f32(vmaxq_f32(vmulq_n_f32(y, 1.0f / 0.05f), z), one));\
+                    sat = vmulq_f32(sat, SBC32(vld1q_f32(Y + i + 4 * h)));\
                     float32x4_t r0 = vld1q_f32(U + i + 4 * h), i0 = vld1q_f32(V + i + 4 * h);\
                     float32x4_t uu = vmulq_f32(vmulq_n_f32(sat, gu), vfmaq_n_f32(vmulq_n_f32(r0, rre), i0, rim));\
                     float32x4_t vv = vmulq_f32(vmulq_n_f32(sat, gv), vfmsq_n_f32(vmulq_n_f32(i0, rre), r0, rim));\
@@ -752,6 +763,7 @@ void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float 
                 float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
                 float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \
                                             vminq_f16(vmaxq_f16(vmulq_n_f16(y, (float16_t)(1.0f / 0.05f)), z), one)); \
+                sat = vmulq_f16(sat, SBC16(vld1q_f16((const float16_t *)(Y + i)))); \
                 float16x8_t r0 = vld1q_f16((const float16_t *)(U + i)), i0 = vld1q_f16((const float16_t *)(V + i)); \
                 float16x8_t uu = vmulq_f16(vmulq_n_f16(sat, hgu), vfmaq_n_f16(vmulq_n_f16(r0, hre), i0, him)); \
                 float16x8_t vv = vmulq_f16(vmulq_n_f16(sat, hgv), vfmsq_n_f16(vmulq_n_f16(i0, hre), r0, him)); \
@@ -790,6 +802,7 @@ void cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float 
                 float16x8_t y = vmulq_f16(vsubq_f16(vld1q_f16((const float16_t *)(Y + i)), vbl), vinv); \
                 float16x8_t sat = vmulq_f16(vminq_f16(vmaxq_f16(vmulq_n_f16(vsubq_f16(vdupq_n_f16(1.04f), y), (float16_t)(1.0f / 0.12f)), z), one), \
                                             vminq_f16(vmaxq_f16(vmulq_n_f16(y, (float16_t)(1.0f / 0.05f)), z), one)); \
+                sat = vmulq_f16(sat, SBC16(vld1q_f16((const float16_t *)(Y + i)))); \
                 float16x8_t r0 = vld1q_f16((const float16_t *)(U + i)), i0 = vld1q_f16((const float16_t *)(V + i)); \
                 float16x8_t uu = vmulq_f16(vmulq_n_f16(sat, hgu), vfmaq_n_f16(vmulq_n_f16(r0, hre), i0, him)); \
                 float16x8_t vv = vmulq_f16(vmulq_n_f16(sat, hgv), vfmsq_n_f16(vmulq_n_f16(i0, hre), r0, him)); \

@@ -23,9 +23,9 @@ static int avail(const cvbs_view_t *v, double s, double e)
 
 /* ---------------------------------------------------------------- statistics */
 
-static float median_f(float *a, int n)     /* selection; reorders a[] */
+static float quantile_f(float *a, int n, int k)     /* k-th smallest: selection; reorders a[] */
 {
-    int k = n / 2, lo = 0, hi = n - 1;
+    int lo = 0, hi = n - 1;
     while (lo < hi) {
         float p = a[(lo + hi) / 2];
         int i = lo, j = hi;
@@ -38,6 +38,8 @@ static float median_f(float *a, int n)     /* selection; reorders a[] */
     }
     return a[k];
 }
+
+static float median_f(float *a, int n) { return quantile_f(a, n, n / 2); }
 
 /* ---------------------------------------------------------------- line grid */
 
@@ -400,9 +402,9 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe)
     acq_smooth(d->acq, (int)(n - nq));                   /* the newest nq are done */
     int ne = h_edges(d->acq, (int)n, thr, spu, e, 4096);
     if (ne < 100) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
-    float tips[96], blanks[96];
+    float tips[96], blanks[96], lv[96];
     int nm = 0;
-    for (int i = ne - 1; i >= 0 && nm < 96; i -= 3) { line_levels(d->acq, (int)n, e[i], spu, &tips[nm], &blanks[nm]); nm++; }
+    for (int i = ne - 1; i >= 0 && nm < 96; i -= 3) { line_levels(d->acq, (int)n, e[i], spu, &tips[nm], &blanks[nm]); lv[nm] = blanks[nm] - tips[nm]; nm++; }
     float tip = median_f(tips, nm), blank = median_f(blanks, nm);
     if (blank - tip < 4.0f) { DBG("acq: fail at line %d\n", __LINE__); return 0; }
     thr = 0.5f * (tip + blank);
@@ -513,6 +515,11 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe)
     d->sync_h = blank - tip;
     d->black = blank;
     d->depth = d->depth_f = d->sync_h;
+    for (int i = 0; i < nm; i++) tips[i] = lv[i];
+    d->dep_hi = quantile_f(tips, nm, nm * 9 / 10);
+    d->bl_prev = blank;
+    d->bl_nz = 0.5f;
+    d->pw = 1.0f;
 
     /* Use the validated field and look one field back to learn its cadence. */
     d->lam0 = l0;

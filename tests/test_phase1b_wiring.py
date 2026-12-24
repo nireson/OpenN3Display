@@ -142,7 +142,7 @@ PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us",
                "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
                "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb",
+               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb", "gi", "pk", "fix",
                "iqdc", "iqdcst", "iqdcfit"]   # bw5v2 only with the opt-in 20 MHz rules, iqdc* only with exp_iq_dc
 
 
@@ -153,6 +153,15 @@ def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
     assert keys == PERF_FIELDS
     assert "g_di_us_acc / p_fields" in line
     assert "g_di_us_acc = 0ULL;" in worker[worker.index("log_write(1, pb,"):]
+
+
+def test_fix_off_restarts_the_gain_when_its_rules_change() -> None:
+    """The old gain rules accept every level the new ones rest at: without a restart set-fix-off 16 shows nothing."""
+    handler = DAEMON[DAEMON.index('starts_with(line, "set-fix-off ")'):DAEMON.index('starts_with(line, "set-contrast ")')]
+    guard = ("if (((fix_was ^ g_fix_off) & FIX_OFF_GAIN) && g_rf_gain_mode == 0 && cur_mode == 1 && fd >= 0) {")
+    assert handler.index("const u32 fix_was = g_fix_off;") < handler.index("g_fix_off = (u32)clamp_int(") < handler.index(guard)
+    body = handler[handler.index(guard):]
+    assert body.index("apply_rf_gain_idx(fd, FIX_OFF_GAIN_START);") < body.index("n3_agc_reset_streaks(&g_agc);")
 
 
 def test_di_us_times_every_native_render() -> None:

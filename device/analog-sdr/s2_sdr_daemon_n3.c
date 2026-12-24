@@ -1339,6 +1339,19 @@ static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4
 #define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
 static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
 static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
+/* Colour strength over brightness at 10 MHz (cvbs.h sideband), bench command set-sideband: 0 = off, 1 = corrected in
+ * every antenna mode, 2 = only QUAD, to the colours of DUAL / AUTO. */
+static int g_sideband  = 0;
+/* analog.cmd set-fix-off <bits>: run a step as before 2026-12-23, to compare at the same spot. 1 / 2 / 4 / 8 =
+ * CVBS_OLD_* (cvbs.h), 16 = gain rules (n3_agc_step.h). 0 = everything new. Not kept over a restart.
+ * Changing bit 16 in auto gain restarts the gain at FIX_OFF_GAIN_START: the old rules accept every level the new
+ * ones rest at, so without it nothing would change. Wait for the gain to settle (gi= in [perf], up to ~20 s).
+ * Compare with auto level off (its changes have no bit). Bit 1 is for the picture only: the faster edge search stays,
+ * so di_us with bit 1 is not that of the earlier daemon. */
+#define FIX_OFF_GAIN 16u
+#define FIX_OFF_GAIN_START 2
+static u32 g_fix_off = 0u;
+static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on the A55 (n3_iq_demod.h) */
 /* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
  * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
  * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
@@ -4679,6 +4692,9 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : CVBS_STRIPS;
     c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
     c.chroma_smooth = (u8)(g_chroma_smooth ? 1 : 0);
+    c.old_way       = (u8)(g_fix_off & CVBS_OLD_ALL);
+    const u32 on_a55 = __atomic_load_n(&g_fm_on_a55, __ATOMIC_RELAXED);
+    c.sideband      = (u8)(!cp_on || g_rf_bw == 5u ? 0 : g_sideband == 1 ? (on_a55 ? 2 : 1) : g_sideband == 2 && on_a55 ? 3 : 0);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -5029,6 +5045,10 @@ static void demod_worker_main(void)
                 /* I/Q thread: pushes dropped on a full ring (since start), largest backlog since the last line */
                 pp = buf_str(pp, " iqdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_iq_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " iqpk_kb="); pp = buf_u64(pp, (u64)(__atomic_exchange_n(&g_iq_peak, 0u, __ATOMIC_RELAXED) >> 10));
+                /* Gain index and input level now, steps switched off by set-fix-off */
+                pp = buf_str(pp, " gi="); pp = buf_u64(pp, (u64)g_rf_gain_idx);
+                pp = buf_str(pp, " pk="); pp = buf_u64(pp, (u64)cur_pk);
+                pp = buf_str(pp, " fix="); pp = buf_u64(pp, (u64)g_fix_off);
                 /* exp_iq_dc only: stage in use, DC steps and step fits since the last line */
                 if (g_iq_dc_perf) {
                     static u32 s_steps, s_fits;
@@ -6039,6 +6059,19 @@ int c_main(int argc, char **argv)
                             g_weak_adapt = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-chroma-smooth ")) {
                             g_chroma_smooth = parse_dec(line + 18) ? 1 : 0;
+                        } else if (starts_with(line, "set-sideband ")) {
+                            g_sideband = clamp_int(parse_dec(line + 13), 0, 2);
+                        } else if (starts_with(line, "set-fix-off ")) {
+                            const u32 fix_was = g_fix_off;
+                            g_fix_off = (u32)clamp_int(parse_dec(line + 12), 0, 31);
+                            if (((fix_was ^ g_fix_off) & FIX_OFF_GAIN) && g_rf_gain_mode == 0 && cur_mode == 1 && fd >= 0) {
+                                apply_rf_gain_idx(fd, FIX_OFF_GAIN_START);
+                                n3_agc_reset_streaks(&g_agc);
+                            }
+                            char fb[64], *fp = buf_str(fb, "[sdr] fixes off mask=");
+                            fp = buf_u64(fp, g_fix_off);
+                            fp = buf_str(fp, "\n");
+                            out_str(fb);
                         } else if (starts_with(line, "set-contrast ")) {
                             g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-brightness ")) {
@@ -6249,6 +6282,7 @@ int c_main(int argc, char **argv)
                 (g_hook_caps & ODJI_CAP_IQ_MRC))
                 fm_flags |= FM_FLG_IQ_OUT;
             if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;
+            if (!is_probe) __atomic_store_n(&g_fm_on_a55, (fm_flags & FM_FLG_IQ_OUT) ? 1u : 0u, __ATOMIC_RELAXED);
             const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
@@ -6439,6 +6473,8 @@ int c_main(int argc, char **argv)
                     ) {
                         u64 agc_now_us = now_us();
                         int agc_locked = n3_agc_locked(__atomic_load_n(&g_last_good_us, __ATOMIC_RELAXED), agc_now_us);
+                        g_agc.old_rules = (g_fix_off & FIX_OFF_GAIN) != 0u;
+                        g_agc.int8 = !g_agc.old_rules && g_gain_v2 && sel_ant == ANT_QUAD; /* 8-bit samples: rest higher */
                         s32 agc_idx = n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked);
                         if (agc_idx != g_rf_gain_idx) {
                             apply_rf_gain_idx(fd, agc_idx);

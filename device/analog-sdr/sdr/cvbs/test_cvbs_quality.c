@@ -354,6 +354,7 @@ static const hcase_t HCASE[] = {
 };
 #define NHCASE (int)(sizeof HCASE / sizeof *HCASE)
 static const hcase_t *g_hc;
+static int g_h_old;                       /* CVBS_OLD_* bits; with them the magic is set in every case */
 static int g_h_exp;                       /* 1: set the experiment fields to 0 explicitly (they are 0 already) */
 static void h_cfg(cvbs_cfg_t *c)
 {
@@ -371,6 +372,11 @@ static void h_cfg(cvbs_cfg_t *c)
 #ifdef CVBS_EXP_FLAGS
     c->weak_adapt = c->chroma_smooth = 0;
     if (!g_hc->ext && g_h_exp) c->weak_adapt = c->chroma_smooth = 0xa5;   /* garbage without the magic: ignored */
+#endif
+#ifdef CVBS_OLD_ALL
+    c->sideband = c->old_way = 0;
+    if (!g_hc->ext && g_h_exp) c->sideband = c->old_way = 0xa5;
+    if (g_h_old) { c->ext_magic = CVBS_CFG_EXT_MAGIC; c->old_way = (uint8_t)g_h_old; }
 #endif
 }
 
@@ -390,8 +396,15 @@ static uint64_t hash_case(const hcase_t *h, int *fields)
  * DSP_MIN=0.14f, DSP_RUN=4 (2026-12-20: cases 0/1/6/7/10 byte-identical to main; the noisy cases 2..5/8/9 change
  * with the despiker). The lone burst outlier rule (cvbs_line_chroma_ref) flags no line in any case: same hashes.
  * 2026-12-21: the PAL despiker also needs lam +- 1 to differ (moving 2-/3-row bars are no streak): the noisy PAL
- * cases 3 and 5 moved; every NTSC case and the clean PAL cases are unchanged. */
+ * cases 3 and 5 moved; every NTSC case and the clean PAL cases are unchanged.
+ * 2026-12-23: every case moved with the line comb's brightness fix. GOLDEN_OLD is the table before it: with
+ * old_way = CVBS_OLD_ALL the decoder must still give exactly that picture. */
 static const uint64_t GOLDEN[NHCASE] = {
+    0xe0acb6b0e248c581ull, 0xf8a8db3d6ec16e72ull, 0xa853e28f8dd2f919ull, 0x3a4a79a8aee9589cull,
+    0x31e5dd3564c2c705ull, 0xdf12260af615a958ull, 0x64eb0f57636c31abull, 0xdaeeb033ceee38ccull,
+    0x48cd42fa52d1d71dull, 0x48987af1679a514cull, 0x8db464a53f8fc48full,
+};
+static const uint64_t GOLDEN_OLD[NHCASE] = {
     0xd27a6419470710b8ull, 0xfbd403a37478d100ull, 0xc0031e1635aaa393ull, 0xd9493a800448d95aull,
     0x19a91752e0d8cb0aull, 0x7a8612e394d6d144ull, 0xc32bc756f84a76a6ull, 0xf6d28ed804e4979full,
     0x37563ef326c5630eull, 0x50246f80bd68da82ull, 0xad3a3f9de4712fabull,
@@ -400,7 +413,7 @@ static const int GOLDEN_FIELDS[NHCASE] = { 16, 14, 13, 13, 13, 12, 16, 14, 16, 1
 
 static int test_identity(int print_only)
 {
-    int bad = 0, gold_bad = 0;
+    int bad = 0, gold_bad = 0, old_bad = 0;
     for (int i = 0; i < NHCASE; i++) {
         int nf[2];
         uint64_t h[2];
@@ -424,10 +437,22 @@ static int test_identity(int print_only)
                    (unsigned long long)h[0], nf[0], (unsigned long long)GOLDEN[i], GOLDEN_FIELDS[i]);
         }
 #endif
+#ifdef CVBS_OLD_ALL
+        int no;
+        g_h_old = CVBS_OLD_ALL;
+        const uint64_t ho = hash_case(&HCASE[i], &no);
+        g_h_old = 0;
+        printf("old  case %2d: %016llx %2d fields\n", i, (unsigned long long)ho, no);
+#  if defined(__x86_64__) && !defined(N3_NO_GOLDEN)
+        if (check_gold) old_bad += ho != GOLDEN_OLD[i] || no != GOLDEN_FIELDS[i];
+#  endif
+#endif
     }
     if (!print_only) {
         CHECK(!bad, "experiment fields without the magic changed the output in %d cases", bad);
         CHECK(!gold_bad, "%d of %d default-output cases are no longer byte-identical to main", gold_bad, NHCASE);
+        CHECK(!old_bad, "with every fix off, %d of %d cases differ from the decoder before 2026-12-23", old_bad, NHCASE);
+        printf("every fix off: %d of %d cases differ from the decoder before 2026-12-23\n", old_bad, NHCASE);
     }
     return bad + gold_bad;
 }

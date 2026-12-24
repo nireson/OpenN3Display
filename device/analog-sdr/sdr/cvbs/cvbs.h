@@ -90,8 +90,17 @@ typedef struct {
     /* Weak-signal experiments (overnight Goal 4), off by default; also behind ext_magic. With both 0 the output is
      * byte-identical to the decoder without them (test_cvbs_quality.c checks golden hashes). */
     uint8_t  weak_adapt;       /* 1: thresholds that follow the measured picture noise (ADAPTIVE motion test, grain filter, comb match) */
+    uint8_t  sideband;         /* colour gain follows luma where the 10 MHz channel cuts one chroma sideband: 0 off,
+                                * 1 FM made on the CP (its [1 1] / 2 IF filter), 2 FM made on the A55 (n3_iq_demod.h),
+                                * 3 A55, but only made to look like the uncorrected CP picture */
+    uint8_t  old_way;          /* CVBS_OLD_* bits: that step as before 2026-12-23, to compare on the goggles; 0 = all new */
     uint8_t  chroma_smooth;    /* 1: HYBRID vertical chroma average on weak colour (burst-reference gated) + noise-power coring */
 } cvbs_cfg_t;
+#define CVBS_OLD_DEINT   1u    /* ADAPTIVE tests only the rows around, not the woven row itself */
+#define CVBS_OLD_DEPTH   2u    /* contrast from the average sync depth, not from the deep lines */
+#define CVBS_OLD_COMB    4u    /* line comb with its brightness error at medium line differences */
+#define CVBS_OLD_VDETAIL 8u    /* the line average also removes vertical detail above the noise */
+#define CVBS_OLD_ALL     15u
 #define CVBS_EXP_FLAGS 1       /* cvbs_cfg_t has weak_adapt / chroma_smooth */
 
 typedef struct {

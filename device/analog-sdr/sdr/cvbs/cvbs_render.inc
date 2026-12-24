@@ -12,6 +12,7 @@
 #define soften_ RCAT(soften, RSUF)
 #define sharpen_ RCAT(sharpen, RSUF)
 #define comb_ RCAT(comb, RSUF)
+#define comb_y_ RCAT(comb_y, RSUF)
 #define CABS(x) ((x) < (CF)0 ? -(x) : (x))
 #define CCLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
 
@@ -40,9 +41,11 @@ RATTR static inline void sharpen_(const CF *y, CF *Y, CF thr, CF k, CF pmax)
 
 /* Comb match for one chunk: 3-line where both neighbours match, else the matching 2-line, else 1-D (band-pass
  * alone). Match: the line difference with the subcarrier notched out, over 3 px. Missing neighbour: bu / bd huge.
- * Out: c (the comb's chroma estimate) and kw (0 lines match .. 1 1-D) at [-5, CH+5); s[-8 .. CH+8). */
+ * Out: c (the comb's chroma estimate) and kw (0 lines match .. 1 1-D) at [-5, CH+5); s[-8 .. CH+8).
+ * lf: the vertical luma detail the averaging takes out, below the subcarrier (the notched 3-px means of the match
+ * test, so no chroma). */
 RATTR static inline void comb_(const CF *s, const float *uu0, const float *ww0, CF bu, CF bd, int both_lines, CF T,
-                               CF iT2, CF m0, CF m1, CF m2, CF m3, CF *c, CF *kw)
+                               CF iT2, CF m0, CF m1, CF m2, CF m3, CF *c, CF *kw, CF *lf)
 {
     const CF c0 = (CF)0, c1 = (CF)1, chalf = (CF)0.5f, cq = (CF)0.25f;
     CF dub[CH + 16], dwb[CH + 16], *du = dub + 8, *dw = dwb + 8;
@@ -60,7 +63,17 @@ RATTR static inline void comb_(const CF *s, const float *uu0, const float *ww0, 
         al = CCLAMP(al, c0, c1);
         c[i] = cm + al * (s[i] - cm);
         kw[i] = al;
+        CF f3 = cq * (fu + fd), f2 = eu <= ed ? chalf * fu : chalf * fd;
+        lf[i] = both ? f3 : f2;
     }
+}
+
+/* Luma after the comb, one pixel. oldc is a constant in every call: tested inside the loop, CVBS_OLD_COMB keeps
+ * clang from unrolling it. */
+RATTR static inline __attribute__((always_inline)) CF comb_y_(CF s, CF v, CF c, CF kw, CF lf, CF vth, const int oldc)
+{
+    const CF c1 = (CF)1;
+    return (oldc ? s - v - (c1 - kw) * (c - v) : s - c + kw * (s - v)) + (c1 - kw) * (lf - CCLAMP(lf, -vth, vth));
 }
 
 #ifdef RYUV
@@ -105,6 +118,10 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const int both_lines = cu && cw;
     float Tf = 0.05f * spanf;
     if (d->wa & WA_COMB) Tf = Tf > WA_COMB_K * d->nz_f ? Tf : WA_COMB_K * d->nz_f;   /* noise is no mismatch */
+    /* vertical luma detail above the picture noise is given back after the line average (all of it averaged away while
+     * there is no noise measurement) */
+    const CF vth = d->wa && d->nz_f > 0.0f && !(d->cfg.old_way & CVBS_OLD_VDETAIL) ? (CF)(LUMA_VK * d->nz_f) : huge;
+    const int old_comb = (d->cfg.old_way & CVBS_OLD_COMB) != 0;
     const CF T = (CF)Tf, iT2 = (CF)(1.0f / (2.0f * Tf));
     const CF m0 = (CF)d->mk[0], m1 = (CF)d->mk[1], m2 = (CF)d->mk[2], m3 = (CF)d->mk[3];
     const CF b0 = (CF)d->bp[0], b1 = (CF)d->bp[1], b2 = (CF)d->bp[2];
@@ -112,6 +129,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     /* demodulation reference, rotated to pixel 0's carrier phase on this line */
     const float rre = color ? rc->rre * a->cth - rc->rim * a->sth : 0.0f, rim = color ? rc->rre * a->sth + rc->rim * a->cth : 0.0f;
     const float gu = color ? rc->gu : 0.0f, gv = color ? rc->gv : 0.0f;
+    const cvbs_sbc_t *sbc = &CVBS_SBC[S->id == CVBS_NTSC ? d->cfg.sideband : 0];   /* constants are for 3.58 MHz */
     /* TNR (luma): blend with the last field of the same parity (itself filtered: a first-order recursive filter)
      * where the picture has not changed. The change is averaged over 3 px, so FM noise (~4 codes rms) passes as
      * still and real motion does not. Still: 50/50 (noise x0.58 at steady state); fades to the live value between
@@ -125,20 +143,24 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
         for (int i = -8; i < CH + 8; i++) s[i] = (CF)sf[i];
         CF Yb[CH + 4], U[CH], V[CH], *Y = Yb + 2;           /* Y[-2 .. CH+1] */
         if (color) {
-            CF cbuf[CH + 10], kwb[CH + 10], wrb[CH + 6], wib[CH + 6], yrb[CH + 6];
-            CF *c = cbuf + 5, *kw = kwb + 5, *wr = wrb + 3, *wi = wib + 3, *yr = yrb + 3;
-            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw);
+            CF cbuf[CH + 10], kwb[CH + 10], lfb[CH + 10], wrb[CH + 6], wib[CH + 6], yrb[CH + 6];
+            CF *c = cbuf + 5, *kw = kwb + 5, *lf = lfb + 5, *wr = wrb + 3, *wi = wib + 3, *yr = yrb + 3;
+            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw, lf);
             /* band-pass at fsc, luma = rest; demodulate by the carrier table (the line's phase is in rre / rim).
              * Luma: where the lines match (kw -> 0) the whole comb output, which also averages the luma over the
              * matching lines ([1 2 1] / 4 vertically, or 2 lines): FM noise down by ~1.6x, vertical detail kept
-             * (the lines are equal there by the match test). */
+             * (the lines are equal there by the match test). c already holds kw * s: taking (1 - kw) * c off once more
+             * would leave out kw (1 - kw) s, a brightness error of up to a quarter of the raw FM code. */
             const float *lc = d->lo_c + PXO + x0, *ls = d->lo_s + PXO + x0;
-            for (int i = -3; i < CH + 3; i++) {
-                CF v = b0 * c[i] + b1 * (c[i - 1] + c[i + 1]) + b2 * (c[i - 2] + c[i + 2]);
-                wr[i] = v * (CF)lc[i];
-                wi[i] = -v * (CF)ls[i];
-                yr[i] = s[i] - v - (c1 - kw[i]) * (c[i] - v);
+#define COMB_LOOP(oldc) \
+            for (int i = -3; i < CH + 3; i++) { \
+                CF v = b0 * c[i] + b1 * (c[i - 1] + c[i + 1]) + b2 * (c[i - 2] + c[i + 2]); \
+                wr[i] = v * (CF)lc[i]; \
+                wi[i] = -v * (CF)ls[i]; \
+                yr[i] = comb_y_(s[i], v, c[i], kw[i], lf[i], vth, oldc); \
             }
+            if (old_comb) COMB_LOOP(1) else COMB_LOOP(0)
+#undef COMB_LOOP
             LUMA_(yr);
             if (x0 == 0) Y[-2] = Y[-1] = huge;               /* no chroma in the 2 edge pixels (step test below) */
             if (x0 + CH == CVBS_W) Y[CH] = Y[CH + 1] = huge;
@@ -164,13 +186,16 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
             /* colour off (MONO, colour killer, 7.68 MSPS), cfg.mono_comb: the same comb, luma only. The subcarrier
              * of a colour camera is still in the line; [1 4 1] / 6 alone leaves it at -4.8 dB (dot crawl). No
              * demodulation, no chroma filter: less work than the colour path. */
-            CF cbuf[CH + 10], kwb[CH + 10], yrb[CH + 6];
-            CF *c = cbuf + 5, *kw = kwb + 5, *yr = yrb + 3;
-            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw);
-            for (int i = -3; i < CH + 3; i++) {
-                CF v = b0 * c[i] + b1 * (c[i - 1] + c[i + 1]) + b2 * (c[i - 2] + c[i + 2]);
-                yr[i] = s[i] - v - (c1 - kw[i]) * (c[i] - v);
+            CF cbuf[CH + 10], kwb[CH + 10], lfb[CH + 10], yrb[CH + 6];
+            CF *c = cbuf + 5, *kw = kwb + 5, *lf = lfb + 5, *yr = yrb + 3;
+            comb_(s, uu0, ww0, bu, bd, both_lines, T, iT2, m0, m1, m2, m3, c, kw, lf);
+#define COMB_LOOP(oldc) \
+            for (int i = -3; i < CH + 3; i++) { \
+                CF v = b0 * c[i] + b1 * (c[i - 1] + c[i + 1]) + b2 * (c[i - 2] + c[i + 2]); \
+                yr[i] = comb_y_(s[i], v, c[i], kw[i], lf[i], vth, oldc); \
             }
+            if (old_comb) COMB_LOOP(1) else COMB_LOOP(0)
+#undef COMB_LOOP
             LUMA_(yr);
             for (int i = 0; i < CH; i++) U[i] = V[i] = c0;
         } else {
@@ -206,7 +231,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
             for (int j = 0; j < CH; j += 8) {
                 float y01 = ((float)Y[j] - rc->blank) * inv0_f;
                 int bin = (int)(y01 * 31.0f + 0.5f);
-                bin = bin < 0 ? 0 : (bin > 31 ? 31 : bin);
+                bin = bin < 0 ? 0 : (bin > AE_BINS - 1 ? AE_BINS - 1 : bin);
                 sc->ae_hist[bin]++;
             }
         }
@@ -221,7 +246,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
             float cb = 0.0f, cr = 0.0f;
             for (int k = 0; k < 2; k++) {
                 float yv = ((float)Y[i + k] - (float)bl) * (float)inv;
-                float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f);
+                float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f) * cvbs_sbc_inv(sbc, (float)Y[i + k]);
                 float r0 = (float)U[i + k], i0 = (float)V[i + k];
                 float uu = gu * sat * (r0 * rre + i0 * rim), vv = gv * sat * (i0 * rre - r0 * rim);
                 float m2v = uu * uu + vv * vv, cr2 = m2v / (m2v + CORE2);
@@ -244,7 +269,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
         RENDER_YUV_NEON
         for (; i < CH; i++) {
             float yv = ((float)Y[i] - (float)bl) * (float)inv;
-            float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f);
+            float sat = clampf((1.04f - yv) * (1.0f / 0.12f), 0.0f, 1.0f) * clampf(yv * (1.0f / 0.05f), 0.0f, 1.0f) * cvbs_sbc_inv(sbc, (float)Y[i]);
             float r0 = (float)U[i], i0 = (float)V[i];
             float uu = gu * sat * (r0 * rre + i0 * rim), vv = gv * sat * (i0 * rre - r0 * rim);
             float m2v = uu * uu + vv * vv, cr = m2v / (m2v + CORE2);
@@ -264,6 +289,7 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
 #undef soften_
 #undef sharpen_
 #undef comb_
+#undef comb_y_
 #undef CABS
 #undef CCLAMP
 #undef RCAT

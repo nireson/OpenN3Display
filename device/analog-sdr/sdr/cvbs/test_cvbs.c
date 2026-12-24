@@ -901,6 +901,43 @@ static void test_deint_kernels(void)
     }
 }
 
+/* --- weak_adapt: the woven row tested against the frame before (cvbs_adaptive_row_p) */
+static void test_deint_prev(void)
+{
+    static uint8_t A[YR], B[YR], A2[YR], B2[YR], pr[YR], p3[YR], ref[YR], out[YR];
+    static const int THR[] = { 6, 7, 12, 40 };
+    int bad = 0, bad_same = 0;
+    for (int t = 0; t < 600; t++) {
+        fill_rows(t % 6, A, B, A2, B2, pr);
+        for (int k = 0; k < 4; k++) {
+            for (int x = 0; x < YR; x++) p3[x] = (uint8_t)(t & 1 ? krand() : clampi(pr[x] + (x % CVBS_W) / 40 * 3 - 20, 0, 255));
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, p3, ref, THR[k]);
+            memset(out, 0x5a, YR);
+            cvbs_adaptive_row_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#ifdef HAVE_NEON_MODEL
+            memset(out, 0x5a, YR);
+            adaptive_row_neon_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#endif
+            /* the woven row unchanged since the frame before: exactly the test of the rows around alone */
+            cvbs_adaptive_row_t_ref(A, B, A2, B2, pr, ref, THR[k]);
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, pr, out, THR[k]);
+            bad_same += memcmp(ref, out, YR) != 0;
+        }
+    }
+    printf("ADAPTIVE with the woven row's own test: %d differ, %d differ on an unchanged row\n", bad, bad_same);
+    CHECK(!bad, "ADAPTIVE + previous frame: vector differs from the scalar reference in %d rows", bad);
+    CHECK(!bad_same, "ADAPTIVE + previous frame: an unchanged woven row changes the result in %d rows", bad_same);
+    /* a dark branch that crossed the other field only: rows around still, woven row changed -> interpolated */
+    memset(A, 150, YR); memset(pr, 150, YR); memset(p3, 150, YR);
+    memset(pr + 300, 40, 4);
+    cvbs_adaptive_row_ref(A, A, A, A, pr, out);
+    CHECK(out[301] == 40, "the shipped test weaves the ghost (%d)", out[301]);
+    cvbs_adaptive_row_p(A, A, A, A, pr, p3, out, 6);
+    CHECK(out[300] == 150 && out[303] == 150, "ghost of the other field left: %d %d", out[300], out[303]);
+}
+
 /* --- gamma table and its row kernel */
 static void test_gamma_lut(void)
 {
@@ -1426,6 +1463,7 @@ static void test_phase1a(void)
 {
     test_cfg_sanitize();
     test_deint_kernels();
+    test_deint_prev();
     test_gamma_lut();
 #ifdef CVBS_CS_KERNELS
     test_cs_kernels();

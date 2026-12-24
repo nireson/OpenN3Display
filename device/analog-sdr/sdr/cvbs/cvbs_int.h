@@ -47,15 +47,33 @@ typedef struct {
     float nzy;                     /* weak_adapt / chroma_smooth: mean |px - pedestal| on the porch after the burst */
 } cvbs_aline_t;
 
+#define AE_BINS 64
 typedef struct {                     /* per-slice line scratch */
     float    raw[LRAW];
     int8_t   fm[LRAW];
     int16_t  iq[2][LRAW];
     uint16_t hraw[LRAW + 8];   /* half-precision input (cfg.fp16 load path) */
-    uint32_t ae_hist[32];      /* per-slice active luma histogram when auto_level is active */
+    uint32_t ae_hist[AE_BINS]; /* per-slice active luma histogram, 1/31 of white per bin (up to 2x white) */
 } cvbs_scr_t;
 
 typedef struct { float rre, rim, gu, gv, blank; int color; } cvbs_rowc_t;
+
+/* cfg.sideband: 1 / (colour gain of channel + FM detector) against the distance |f| of the carrier from the channel
+ * centre, in FM codes (fs / 256 = 60 kHz) as the lines hold it: min(max(lo, a + b |f|), c + d |f|). Both chroma
+ * sidebands pass near the centre (lo), one of them is outside the +-5 MHz channel from about 1.9 MHz on (c, d). */
+typedef struct { float lo, a, b, c, d; } cvbs_sbc_t;
+static const cvbs_sbc_t CVBS_SBC[4] = {
+    { 1.0f, 1.0f, 0.0f, 1.0f, 0.0f },                 /* off: 1 everywhere, bit-identical output */
+    { 1.34f, 0.53f, 0.0465f, 2.47f, -0.0165f },       /* CP: [1 1] / 2 before the detector weakens a sideband pair */
+    { 1.03f, -0.11f, 0.066f, 2.10f, -0.003f },        /* A55: 9-tap 6 MHz filter, flat over the channel */
+    { 0.775f, 0.57f, 0.0138f, 0.75f, 0.009f },        /* A55 relative to CP: QUAD colours as strong as DUAL at every luma */
+};
+static inline float cvbs_sbc_inv(const cvbs_sbc_t *t, float f)
+{
+    float x = f < 0.0f ? -f : f, r = t->a + t->b * x, h = t->c + t->d * x;
+    if (r < t->lo) r = t->lo;
+    return r < h ? r : h;
+}
 
 struct cvbs {
     cvbs_cfg_t        cfg;
@@ -90,6 +108,9 @@ struct cvbs {
     float   black, black_at[NAL];   /* picture black: follows the level drift along a field, one value per line */
     float   depth, depth_f;         /* picture contrast: sync depth averaged over fields / used for this field */
     float   ae_black, ae_gain;      /* OpenGoggles 32-bin p2/p98 auto-level black offset & gain */
+    float   dep_hi;                 /* 90 % quantile of the lines' sync depth: damage only makes a sync shallower */
+    float   bl_prev, bl_nz;         /* back porch of the line before, mean |change| from line to line (the levels' own noise) */
+    float   pw;                     /* peak-white guard: >= 1, times the sync depth */
 
     /* chroma */
     double  wsc;                     /* carrier, rad per input sample */
@@ -240,6 +261,12 @@ void   cvbs_adaptive_row_t(const uint8_t *A, const uint8_t *B, const uint8_t *A2
                            uint8_t *o, int thr);
 void   cvbs_adaptive_row_t_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
                                const uint8_t *pr, uint8_t *o, int thr);
+/* weak_adapt (WA_PREV): the woven row pr itself also has to match p3, the same row one frame before it. A / B alone miss
+ * whatever crossed the row in the other field only (branches, wires, poles in a pan): it stayed as a comb ghost. */
+void   cvbs_adaptive_row_p(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2, const uint8_t *pr,
+                           const uint8_t *p3, uint8_t *o, int thr);
+void   cvbs_adaptive_row_p_ref(const uint8_t *A, const uint8_t *B, const uint8_t *A2, const uint8_t *B2,
+                               const uint8_t *pr, const uint8_t *p3, uint8_t *o, int thr);
 int    cvbs_adaptive_thr(const cvbs_t *d);
 float  cvbs_noise_y(const cvbs_t *d);                                     /* nz_f in BT.709 Y codes */
 /* chroma_smooth row kernels, integer only; the NEON versions (cvbs_yuv_neon.h) are bit-identical to the _ref ones.
@@ -277,8 +304,9 @@ void   cvbs_grain_q(const cvbs_t *d, int *qy, int *qc);
 #define WA_ADAPT   1                 /* weak_adapt sub-rules (bits, for the bench; the flag turns on WA_ALL) */
 #define WA_GRAIN   2
 #define WA_COMB    4
+#define WA_PREV    8                 /* ADAPTIVE also tests the woven row against the frame before */
 #ifndef WA_ALL
-#define WA_ALL     (WA_ADAPT | WA_GRAIN | WA_COMB)
+#define WA_ALL     (WA_ADAPT | WA_GRAIN | WA_COMB | WA_PREV)
 #endif
 #ifndef WA_ADAPT_K
 #define WA_ADAPT_K 0.7f              /* ADAPTIVE motion threshold 6 + K x noise (Y codes) */

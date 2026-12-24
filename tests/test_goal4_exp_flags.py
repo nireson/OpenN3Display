@@ -202,15 +202,16 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
         subprocess.run([compiler, "-O3", *extra, *inc, *srcs, "-lm", "-o", str(exe)], check=True, timeout=120)
         run = subprocess.run([str(exe), "hash"], cwd=tmp_path, capture_output=True, check=True,
                              timeout=300 if extra else 120)
-        outs.append([ln for ln in run.stdout.decode().splitlines() if ln.startswith("hash case")])
-    main_h, tree_h = _hashes(outs[0]), _hashes(outs[1])
+        outs.append(run.stdout.decode().splitlines())
+    main_h, tree_h, old_h = _hashes(outs[0]), _hashes(outs[1]), _hashes(outs[1], "old  case")
     assert main_h and sorted(main_h) == sorted(tree_h)
     assert not any("garbage" in ln for ln in outs[1])
-    # Every case matches the stored v0.6.2 table, the one the cvbs_quality suite enforces in-binary
+    # Every case matches the stored table, the one the cvbs_quality suite enforces in-binary
     assert tree_h == _stored_golden()
-    # and stays byte-identical to main, except the noisy cases the v0.6.2 despiker moved on purpose (empty once
-    # main has it)
-    moved = {i for i in tree_h if tree_h[i] != main_h[i]}
+    # The picture fixes of 2026-12-23 move every case. Switched off (old_way = CVBS_OLD_ALL) the decoder stays
+    # byte-identical to main, except the noisy cases the v0.6.2 despiker moved on purpose (empty once main has it)
+    assert old_h == _stored_golden("GOLDEN_OLD")
+    moved = {i for i in old_h if old_h[i] != main_h[i]}
     assert moved <= V062_DESPIKER_CASES, sorted(moved - V062_DESPIKER_CASES)
 
 
@@ -220,18 +221,18 @@ def test_default_output_hashes_match_main(tmp_path: Path) -> None:
 V062_DESPIKER_CASES = {2, 3, 4, 5, 8, 9}
 
 
-def _hashes(lines: list[str]) -> dict[int, tuple[int, int]]:
+def _hashes(lines: list[str], tag: str = "hash case") -> dict[int, tuple[int, int]]:
     out = {}
-    for ln in lines:
-        m = re.match(r"hash case\s+(\d+): ([0-9a-f]{16})\s+(\d+) fields", ln)
+    for ln in (ln for ln in lines if ln.startswith(tag)):
+        m = re.match(tag + r"\s+(\d+): ([0-9a-f]{16})\s+(\d+) fields", ln)
         assert m, ln
         out[int(m[1])] = (int(m[2], 16), int(m[3]))
     return out
 
 
-def _stored_golden() -> dict[int, tuple[int, int]]:
+def _stored_golden(name: str = "GOLDEN") -> dict[int, tuple[int, int]]:
     src = (CVBS / "test_cvbs_quality.c").read_text(encoding="utf-8")
-    h = re.search(r"static const uint64_t GOLDEN\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
+    h = re.search(r"static const uint64_t " + name + r"\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
     f = re.search(r"static const int GOLDEN_FIELDS\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
     hs = [int(v, 16) for v in re.findall(r"0x([0-9a-f]+)ull", h)]
     fs = [int(v) for v in re.findall(r"\d+", f)]

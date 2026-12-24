@@ -2796,3 +2796,47 @@ Two runs per version were planned; the second pair was not done.
 **Idea, not tested: the sync pulses sit on the edge of the receive filter.** In the weak recordings the carrier is 10 to 18 dB weaker at the sync frequency (about 5 MHz below the channel) than in the picture; at close range it was 1 to 3 dB. The decoder's `carrier_khz` had moved from about +200 to about -350 kHz between the two, which is towards the edge `[ASSUMPTION]`: that this causes the torn sync at low signal was not checked. It would hurt all modes. The test is `set-finetune -1` against `0`, in DUAL and QUAD, on a weak signal. If it helps, the automatic fine-tune (now a placeholder, `fine_tune=auto` means 0) is worth building.
 
 **Restored:** all 17 files in `/data/dji/analog/` match their old checksums, flag file and dumps removed, `/vendor` stayed `ro`, no reboot.
+
+## 43. 8-bit samples, gain steps and the picture (2026-12-23, PC only)
+
+**Nothing in this section ran on goggles.** Models and saved recordings from one transmitter. Branch `test/quad-gain-video`, on top of §41. Section 42 is kept free for the 20 MHz work, which is on another branch. Full study with patches and pictures: `C:\Development\OpenN3Display-quad-research-2026-12`, `findings/7_bits_speed_video.md` and `video_and_bits_2026-12-23` (not in git).
+
+### 43.1 Do 8-bit samples hold QUAD back?
+
+- **Not at the range limit** `[MODEL]`: 12 bits would add at most 0.2 dB there, once the gain has settled.
+- **They do for about 10 to 15 s after a transmitter leaves fast.** The gain climbs too slowly and the samples sit at 1 to 3 codes. That is the gain loop, not the format.
+- The slow antenna weights and DC correction are the subject of §41.
+
+### 43.2 What changed
+
+| Step | Before | Now | Effect on the PC |
+|---|---|---|---|
+| Gain, down | Quick only without a lock | Also quick with a lock, from level 850 | Overloaded time in a fast approach, QUAD of §41: 14.6 to 3.4 % |
+| Gain, up, int8 QUAD | Raise under 70 to 115 | Raise under 150 below index 12; under 50 with a picture no 2.5 s wait, except after a step down | Leaving at 20 m/s, first 25 s, QUAD of §41: 29.8 to 31.7 dB |
+| Deinterlacer | Compared with one older field | The woven row must also fit the field before | 25 to 35 % less error in fast motion |
+| Sync depth | Mean of the lines | Deepest 10 % of the lines | Over-white on two overexposed recordings: 12.7 to 1.9 % and 9.2 to 0.9 % |
+| Comb | Took part of the brightness off twice | Exact blend | 9 % less detail error on recordings |
+| Vertical detail | Averaged away with the colour | Kept above the noise | With the comb fix 14.5 % less detail error, 6 % more flicker in flat areas |
+| `set-sideband 2` | - | QUAD colours matched to DUAL, off by default | QUAD mid-tones are about 1.3 times as strong as DUAL |
+| Auto level (off by default) | Could only brighten | Peak-white guard, can darken | Only with auto level on |
+
+- **The gain rules belong together.** The quick step down alone, or with the 150 limit only, makes the shipped QUAD worse in laps of 6 to 10 s (30 runs per flight). For DUAL and AUTO the quick step down alone is a gain. `[MODEL]`
+- **A level that swings by 10 dB or more can still move the gain back and forth**: 12 dB lower for 1 s in every 4 s gives 7 reversals a minute on average and 30 at worst, against none before. In exchange the time under 7 codes falls from 3.0 to 0.5 %. `[MODEL]`
+- **Cost** `[MODEL]` (llvm-mca for the A55, no cache misses): the main colour path costs about 4 % more, the deinterlacer 12 % less. QUAD has no room to spare (§41.10), so `dec_us` and `di_us` decide.
+
+### 43.3 Comparing old and new at the same spot
+
+`set-fix-off <bits>` in `analog.cmd` runs steps the old way: 1 deinterlacer, 2 sync depth, 4 comb, 8 vertical detail, 16 gain rules; 0 = all new. It is not kept over a restart. `[perf]` shows the mask as `fix=`, the gain index as `gi=` and the input level as `pk=`.
+
+- **Bit 16 restarts the gain at index 2** in auto gain, because the old rules accept every level at which the new ones rest. Wait until `gi=` stops moving, up to about 20 s.
+- Ignore the first `[perf]` line after a change: it covers 128 fields.
+- **Keep auto level off**: its changes have no bit.
+- **Do not judge deinterlacer speed with bit 1.** The new, faster edge search stays, so the old rule looks faster than it was. Compare `di_us` with the daemon of `feat/quad4r-a55-dc`.
+
+### 43.4 Checks
+
+With every fix off, the 649 stored cases of the golden corpus and the 11 picture hashes are identical to before `[OFFLINE]`. The faster edge search can differ by up to 3 codes where the rows above and below are about 251 codes apart; it cannot be seen. Four reviewers and one checker found no fault that had to be fixed. Four smaller ones were fixed: the missing gain restart, the missing `[perf]` fields, gain swings in repeated deep fades (52 to 20 reversals a minute, 12 with the old rules) and an off-switch that slowed the renderer. The ARM vector paths were compiled, not run.
+
+### 43.5 Rejected
+
+Weaker horizontal smoothing (its gain was mostly noise), more than 8 bits for four antennas, full colour correction as a default, a weaker pull on the antenna weights, a faster reaction to the colour burst.

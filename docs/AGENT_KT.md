@@ -299,3 +299,10 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **With a transmitter, decode rows:** `[perf]` `bal=` grows in QUAD4R and stays 0 in DUAL; `dec_us` against v0.6.3.
    - [ ] **With a transmitter:** record raw i8x4 with four live antennas first. Then DUAL, shipped QUAD, and QUAD with both parts, same channel and power: still, walking, and with the strongest antenna covered. Judge the worst lines, not only the mean.
    - [ ] **Before QUAD becomes the default again:** it must not lose to DUAL in any of those cases, 10 minutes locked at 60 fps.
+8. **Gain steps and picture** (`sdr/n3_agc_step.h`, `sdr/cvbs/*`; ANALOG_RESEARCH §43), branch `test/quad-gain-video`. PC only so far. The gain and picture changes are on in every antenna mode; `set-fix-off <bits>` switches them off one by one (§43.3). Auto level off, `chroma_smooth=0`. In this order:
+   - [ ] **Speed first:** `dec_us`, `di_us`, `rtdrop`, frames a second in DUAL and QUAD, 5 minutes each, against the daemon of `feat/quad4r-a55-dc`. Stop if QUAD is slower.
+   - [ ] **Still scene, bits 2, 4 and 8 one at a time:** brightness, fine detail, flicker in flat areas. Also with the transmitter very close (overexposed, issue 59).
+   - [ ] **Moving scene, bit 1:** ghosting and torn edges.
+   - [ ] **Gain, bit 16:** the same path each time: walk away fast, come back fast, short laps, past an obstacle. Note `gi=` and `pk=`. Fail if gain steps can be seen or the picture is worse in laps.
+   - [ ] **`set-sideband 2`** in QUAD against DUAL: colours and mid-tones.
+   - [ ] Weak signal and PAL, or list them as not tested.
