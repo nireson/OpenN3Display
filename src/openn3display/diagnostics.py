@@ -35,6 +35,17 @@ GOGGLES_LOG_FILES: tuple[tuple[str, str], ...] = (
 )
 
 
+OLD_LOGS_DIR = "/data/local/tmp/odji/old_logs"   # earlier sessions, kept by n3_analog_launcher.sh
+
+
+def old_session_logs(device: Any) -> list[tuple[str, str]]:
+    """The logs of the sessions before the last one, newest first, as in GOGGLES_LOG_FILES."""
+    listing = device.shell(f"ls -d {OLD_LOGS_DIR}/*/*.log 2>/dev/null", timeout=4.0).stdout or ""
+    found = re.findall(rf"^{OLD_LOGS_DIR}/(\d+)/(analog_disp|sdr_daemon)\.log\r?$", listing, re.M)
+    found.sort(key=lambda f: (-int(f[0]), f[1]))
+    return [(f"{OLD_LOGS_DIR}/{n}/{name}.log", f"goggles/old_logs/{n}/{name}.log") for n, name in found]
+
+
 SDRUART_LOGS = 3          # DJI's radio log of the newest radio boots
 SDRUART_TAIL = 262144     # bytes from the end of each
 
@@ -186,7 +197,7 @@ def export_support_bundle(
                     "echo '=== PROCS ==='; "
                     "ps -A 2>/dev/null | grep -E 'dji_glasses|s2_sdr|n3_analog|n3_video0|menu_sup' || true; "
                     "echo '=== FILES ==='; "
-                    "ls -la /data/dji/analog /data/local/tmp/odji /vendor/mod_n3_menu.so /vendor/odji_* 2>&1 || true",
+                    "ls -la /data/dji/analog /data/local/tmp/odji /data/local/tmp/odji/old_logs/* /vendor/mod_n3_menu.so /vendor/odji_* 2>&1 || true",
                     timeout=6.0,
                 )
                 sys_out = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
@@ -195,7 +206,12 @@ def export_support_bundle(
             except Exception as exc:
                 goggles_notes.append(f"system_info capture failed: {exc}")
 
-            for remote_path, arcname in GOGGLES_LOG_FILES:
+            old_logs: list[tuple[str, str]] = []
+            try:
+                old_logs = old_session_logs(device)
+            except Exception as exc:
+                goggles_notes.append(f"{OLD_LOGS_DIR}: {exc}")
+            for remote_path, arcname in (*GOGGLES_LOG_FILES, *old_logs):
                 try:
                     # Tail last 256 KiB per remote log so a huge log never stalls export
                     res = device.shell(

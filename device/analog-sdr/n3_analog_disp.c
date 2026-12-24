@@ -1934,6 +1934,9 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
 
 int main(int argc, char **argv)
 {
+    /* DJI's library prints to stdout, which is the same log file. Unset, 4 KB of it are collected and written at once:
+     * in the middle of a line, with the next of our own lines (stderr) glued to it, and the last ones never. */
+    setvbuf(stdout, NULL, _IOLBF, 4096);
     if (argc == 2 && !strcmp(argv[1], "--avc-test"))
         _exit(avc_run(1, 1, 0));
     if (argc == 4 && !strcmp(argv[1], "--avc"))
