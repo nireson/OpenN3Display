@@ -92,7 +92,7 @@ def _daemon_quad_requests() -> tuple[str, str]:
     """The daemon's ant_in_use (verbatim) and its stream-request flags, plus the hook's QUAD refusal (verbatim)."""
     daemon = (ROOT / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
     hook = (ROOT / "s2_ap_hook.c").read_text(encoding="utf-8")
-    ant = daemon[daemon.index("static int bw5_multi_on(void)\n{"):daemon.index("/* QUAD at 10 MHz asks for L1C's 4 RX chains.")]
+    ant = daemon[daemon.index("static int bw5_multi_on(void)\n{"):daemon.index("/* DUAL, AUTO and single antennas on QUAD's path")]
     flags = daemon[daemon.index("            if (cur_vmode == 1) {\n"):daemon.index("#ifdef N3_FAST_GAIN_BENCH\n            if (!is_probe")]
     # rate_bad: the cold-start ring rate check (a radio state, not the request; the daemon retunes on it)
     refuse = ("if (rate_bad || (quad_mrc && ((bw5 && !iq_out) || !use_cp || decim2_bw || "

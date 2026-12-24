@@ -878,7 +878,7 @@ def test_ap_hook_streams_quad_as_i8x4_on_the_high_ring() -> None:
     assert "rxdfe_arm_dma_wait(base, ring_base, ring_len, quad_mrc ? RXDFE_CFG_I8X4 : 0x00103100u," in fn
     # 8 B a sample: QUAD never sets dup2, so the ring stride is that of AUTO and a clean DUAL
     quad = fn[fn.index("if (quad_mrc) {\n#if"):fn.index("} else if (dual_mrc) {")]
-    assert "init_mean_abs = quad_pi_probe(psrc, 256u, x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD);" in quad
+    assert "init_mean_abs = quad_pi_probe(psrc, 256u, (x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD) |\n" in quad
     assert "else init_mean_abs = quad_dc_probe(psrc, 256u, 1u);" in quad and "dup2" not in quad
     # 256 outputs: 8 B each at 15.36 MSPS, 2 slots at 30.72; one antenna at 20 MHz still seeds from 2 KiB
     assert "dup2 = 1;" not in fn and "const uint32_t seed_bytes = (dual_mrc | (quad_mrc & x2)) ? 4096u : 2048u;" in fn
@@ -1597,7 +1597,8 @@ def test_ap_hook_op_and_dc_fit_selection(tmp_path: Path) -> None:
 def test_ap_hook_caps_and_itcm_trade() -> None:
     hook = _read("s2_ap_hook.c")
     caps = _c_func(hook, "static uint32_t hook_caps(void)")
-    assert "if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC) quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR;" in caps
+    assert ("if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC)\n#ifndef ODJI_QUAD_OLD_WEIGHTS\n"
+            "        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP;") in caps
     # CMD_IQ_STREAM_I8 (no shipped caller) is out of the N3 CP build: the ITCM it used now holds the I/Q path
     # and so is CMD_IQ_STREAM_RAW, for 20 MHz with 2 or 4 antennas
     assert "#if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)\n#define ODJI_IQ_STREAM_I8    1\n" in hook

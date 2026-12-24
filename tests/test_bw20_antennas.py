@@ -305,6 +305,7 @@ static int g_rf_gain_idx = 12, g_dvr_want, g_cv_inited;
 static volatile u32 g_pa_prearm;
 static u32 g_rf_bw = 4u;
 static int g_low_latency;
+static int g_no_ant_iq, g_iq_dc = 1;  /* no file no_ant_iq; the CPU has FP16 */
 @CODE@
 
 static int probe_hook_live(int *fdp)
@@ -355,6 +356,7 @@ static void step(void)
         int is_probe = 0;
         @ROUTE@
         }
+        @CHAIN@
         const u64 t0 = t_ms;
         if (!radio_streams(asel)) {
             t_ms = t0 + 70u;
@@ -412,6 +414,7 @@ def _receiver() -> str:
                         '} else if (starts_with(line, "set-mode digital"))', keep_end=False)
     route = _between(DAEMON, "            bw5_path_check(fd, cur_ant);", "            } else if (sel_ant == 0u && g_ant_probe_rem > 0u &&",
                      keep_end=False) + "            } else { asel = g_auto_ant_idx & 3u;"
+    chain = _between(DAEMON, "            const u32 chain_id = ", "if (drop) asel = 0x0fu;\n")
     good = _between(DAEMON, "                    dead_streak = 0u;\n                    site5_reclock = 0;\n                    quad_rate_tries = 0u;",
                     "u64 usb_dt_ms", keep_end=False)
     shown = _between(DAEMON, "frames  = g_pipe_frames;", "hsync   = g_pipe_hsync;", keep_end=False).replace("cur_dbm = g_pipe_dbm;", "")
@@ -422,7 +425,7 @@ def _receiver() -> str:
     assert code.count("static int g_iq_dc_ok;") == 1
     code = code.replace("static int g_iq_dc_ok;", "static int g_iq_dc_ok = 1;")      # c_main: cpu_has_fp16()
     code = MODEL.replace("@CODE@", code).replace("@DEFINES@", defines)
-    for key, text in (("@STATE@", state), ("@SET_MODE@", set_mode), ("@ROUTE@", route), ("@GOOD@", good),
+    for key, text in (("@STATE@", state), ("@SET_MODE@", set_mode), ("@ROUTE@", route), ("@CHAIN@", chain), ("@GOOD@", good),
                       ("@SHOWN@", shown), ("@ERROR@", error), ("@RECOVER@", recover)):
         code = code.replace(key, text)
     return code
@@ -589,7 +592,7 @@ def _request_program(main: str) -> str:
     defs = re.findall(r"^#define (?:FM_\w+|IQ_DC_ACTIVE\(\))(?!\w).*$", DAEMON, re.M)
     return (_receiver() + "\n".join(re.sub(r"/\*.*", "", d) for d in defs) + r'''
 static u32 g_last_pk_iq, g_bw5_v2, g_bigreq, g_fm_on_a55;
-static int g_locked_ntsc, g_gapfill, g_iq_dc;
+static int g_locked_ntsc, g_gapfill;
 static u32 ran;                /* index for ant_chain_name(), as analog.status gets it (ant_active=) */
 static int dcfit_on(void) { return 0; }
 ''' + _func("static const char *ant_chain_name(u32 idx)") + _func("static int bw5_v2_on(void)") + r'''
@@ -598,11 +601,10 @@ static void request(void)
     int is_probe = 0;
     u32 asel;
 ''' + _request() + r'''
-    @CHAIN@
     ran = chain_id;
     printf("%u:%x:%x:%u%s ", sel_ant, asel, fm_flags & (FM_FLG_IQ_OUT | FM_FLG_A55_DC | 2u), req_bytes, cur_vmode ? "f" : "");
 }
-'''.replace("@CHAIN@", _between(DAEMON, "const u32 chain_id = ", "\n")) + main)
+''' + main)
 
 
 def test_stream_requests(tmp_path: Path) -> None:

@@ -72,6 +72,9 @@
 #define ODJI_CAP_MRC4_30M    (1u << 8)     /* 20 MHz with mask 0x0f and FM flag 0x20000: coherent MRC of 2 or 4 antennas on
                                            * 8 B i8x4 slots (CP_OP_MRC4_IQ_30M), and ODJI_TUNE_QUAD4R at bw=5. Such a hook
                                            * runs 20 MHz as I/Q only: an FM request there answers 0xe0000006 */
+#define ODJI_CAP_CHAIN_DROP  (1u << 9)     /* I/Q requests with mask 0x0f: FM flag bits 20 to 23 name chains to leave out
+                                           * (RX0, RX1, ANT2, ANT3; s2_quad_pi.h), so DUAL and one antenna run as QUAD's
+                                           * I/Q on a radio with 4 chains. Older hooks do not read the bits */
 
 /* CMD_TUNE_5G a1 flags (older hooks ignore a1; the host sends a flag only to a hook that reports its cap). */
 #define ODJI_TUNE_PA_PREARM (1u << 0)     /* exp_pa_prearm: path_align_arm() before the tune (DUAL, 10 MHz) */

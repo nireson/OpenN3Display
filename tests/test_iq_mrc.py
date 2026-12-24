@@ -133,9 +133,9 @@ def test_stream_request_asks_for_iq_for_quad_and_for_20_mhz() -> None:
     # 10 MHz QUAD (coherent MRC) and 20 MHz one antenna (pair average); never a diversity probe, never B/W FAST
     # (20 MHz only from a hook that reports ODJI_CAP_IQ_PAIR: an older one refuses it and costs a radio reset)
     assert ("if (!is_probe && cp_on && cur_vmode != 1 &&\n"
-            "                (sel_ant == ANT_QUAD || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&\n"
+            "                (sel_ant == ANT_QUAD || drop || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&\n"
             "                (g_hook_caps & ODJI_CAP_IQ_MRC))\n"
-            "                fm_flags |= FM_FLG_IQ_OUT;") in loop
+            "                fm_flags |= FM_FLG_IQ_OUT | (drop << FM_FLG_DROP_SHIFT);") in loop
     assert "const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;" in loop
     # the pipelined request and the one sent compare equal: both carry the I/Q byte count
     assert "struct odji_req want = { ODJI_MAGIC, CMD_IQ_FIELD_FM, req_bytes, asel, gain_word(), fm_flags };" in DAEMON
@@ -629,7 +629,7 @@ int main(void)
 def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None:
     err = _between(DAEMON, "                    int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);",
                    "                    } else {\n                        if (g_stream_err_site == 5u) g_ant_probe_rem = 0u;")
-    assert ("quad_rate_action(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw,\n"
+    assert ("quad_rate_action(g_stream_err_site, g_stream_err_rc, ring_ant, g_rf_bw,\n"
             "                                                           quad_rate_tries);") in err
     # bw=5 keeps its own branch (back to 10 MHz); the QUAD branches come before the generic site=5 ones
     i_bw5, i_retune = err.index("if (bw5 != BW5_NONE) {"), err.index("} else if (quad_rate == 1) {")
@@ -644,6 +644,9 @@ def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None
     # Cold start (start_wait && g_start_tries < START_TRIES_MAX) resets Sparrow2 to recover QUAD4R;
     # mid-flight (else) falls back without resetting the radio.
     assert "if (start_wait && g_start_tries < START_TRIES_MAX) {" in fallback
+    # fewer antennas on QUAD's path go back to their own path first, never to a reset
+    drop_br, fallback = fallback.split("} else if (start_wait", 1)
+    assert "if (drop) {" in drop_br and "g_ant_iq_off = 1;" in drop_br and "close_sparrow2_bulk10" not in drop_br
     reset_br, mid_br = fallback.split("} else {", 1)
     assert "close_sparrow2_bulk10(fd);" in reset_br and "dead_streak = 1u;" in reset_br
     assert "close_sparrow2_bulk10" not in mid_br and "g_dual_fallback = 1;" in mid_br
@@ -723,7 +726,7 @@ def test_quad_path_mode_check_wiring() -> None:
     assert "CMD_W32" not in chk and "PA_WR" not in chk  # reads only
     # called before sel_ant is chosen, so the first request of the tune already runs as DUAL
     loop = _between(DAEMON, "            int is_probe = 0;\n            u32 asel;\n", "            if (sel_ant >= 1u && sel_ant <= 4u) {")
-    assert "if (!g_quad_pa_checked && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(fd);" in loop
+    assert "if (!g_quad_pa_checked && (ant_in_use(cur_ant) == ANT_QUAD || ant_iq_on())) quad_path_mode_check(fd);" in loop
     assert loop.index("quad_path_mode_check(fd)") < loop.index("const u32 run_ant = ant_in_use(cur_ant);")
     # cleared by every tune (before the 4R request) and by set-antenna quad
     tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
@@ -850,6 +853,7 @@ typedef unsigned long long u64; typedef long long s64;
 struct odji_rsp { u32 magic, cmd, status, len; };
 static int g_dual_fallback, g_video_mode, g_radio_new = 1, g_bw5_say, g_bw5_drop;
 static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_cp_ready = 1u, g_bw5_multi;
+static int g_no_ant_iq, g_iq_dc = 1;
 static const char *g_bw_note = "ok";
 static u64 t_ms = 9000u;
 static u32 hold = 0x7320e040u, cur_nf = 0x0a00u;
@@ -926,7 +930,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
 
 
 def _pa_receiver() -> str:
-    defines = "\n".join(re.findall(r"^#define (?:CMD_(?:PING|R32|W32|TUNE_5G|SET_BW)|ODJI_TUNE_\w+|ODJI_CAP_(?:QUAD|IQ_MRC|MRC4_30M)|ANT_\w+)\b.*$",
+    defines = "\n".join(re.findall(r"^#define (?:CMD_(?:PING|R32|W32|TUNE_5G|SET_BW)|ODJI_TUNE_\w+|ODJI_CAP_(?:QUAD|IQ_MRC|MRC4_30M|CHAIN_DROP)|ANT_\w+)\b.*$",
                                    DAEMON, re.M))
     helpers = _between(DAEMON, "static char *buf_str(char *p, const char *s)", "static u32 parse_hex(const char *s)")
     first = _between(DAEMON, "static const u32 k_phy_arg1_ms[]", "/* Release/re-apply the N3")
