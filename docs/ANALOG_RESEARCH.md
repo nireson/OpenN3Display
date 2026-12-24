@@ -2943,6 +2943,8 @@ Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 
 
 **`set-finetune -1` changes the colours.** On a strong signal brightness, sync and noise stay the same, but the colour strength falls to about 0.4. Replaying the recordings gives the reason: the colour burst is 0.35 of the sync depth at 0 and 0.58 at -1, and the standard is 0.5. At 0 the filter weakens the burst and the decoder turns the colour up too far. `set-sideband 2` at 0 gives nearly the strength of -1 (1.5 against 1.2, and 3.4 without either). The saturation default of 100 was chosen with the strong colours, so it has to be judged again by eye if either becomes a default. One transmitter and one scene with little colour.
 
+**Decision (2026-12-24, from side-by-side screenshots): the colours stay as they are**, `set-sideband 0` and `set-finetune 0`. At -1 the picture looked dull; `set-sideband 2` was closer to DUAL with a less yellow white, but the owner prefers the stronger colours. `set-finetune -1` stays a manual choice for a very weak signal, with `set-sat 150` against the dull colours.
+
 **The fixes of §43 on the finished picture**, strong still scene, 40 frames a phase, on and off in turn:
 
 | Fix | With it, against without |

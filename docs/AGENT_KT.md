@@ -304,7 +304,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **Still scene, bits 2, 4 and 8 one at a time:** brightness, fine detail, flicker in flat areas. Also with the transmitter very close (overexposed, issue 59).
    - [ ] **Moving scene, bit 1:** ghosting and torn edges.
    - [ ] **Gain, bit 16:** the same path each time: walk away fast, come back fast, short laps, past an obstacle. Note `gi=` and `pk=`. Fail if gain steps can be seen or the picture is worse in laps.
-   - [ ] **`set-sideband 2`** in QUAD against DUAL: colours and mid-tones.
+   - [x] **`set-sideband 2`** in QUAD against DUAL: matches DUAL's colours, but the owner prefers the default (§44.6). Stays off.
    - [ ] Weak signal and PAL, or list them as not tested.
 9. **Real-time drops and decode cost** (`sdr/n3_rt_budget.h`, `sdr/n3_parfor_plan.h`, `sdr/n3_iq_dc.h`, `sdr/cvbs/*`; ANALOG_RESEARCH §44), branch `test/quad-gain-video`. On goggles with a transmitter on 2026-12-24 (§44.6). Scripts: `vtx_session2` in the research folder (`run3.sh`, `finish.sh`, `sum3.py`). Still strong signal, no `bbdump` while measuring, one fresh start per flag. **Judge by the shown frames (`shm3:` `fps=`), `scale_us` and `restage=`, not by `fps=` in `[perf]`.**
    - [x] **Cause:** with `exp_old_rt`, at least 90 % of new drops are in the first number of `rtd=` and the fourth stays 0. Refuted if another number rises as fast.
@@ -316,5 +316,5 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [x] 12 minutes in QUAD with `chroma_smooth=1` on a strong signal: 59.3 to 60.4 shown frames, no drops, holes or freezes.
    - [ ] The same on a weak signal.
    - [ ] **Motion** (`move3.sh`): QUAD against DUAL on the same loop, then the old gain rules (`set-fix-off 16`). The last condition before QUAD of this branch can become the normal QUAD.
-   - [ ] **Colours by eye:** `set-finetune -1` or `set-sideband 2` against the default, and the saturation that goes with it.
+   - [x] **Colours by eye** (screenshots, 2026-12-24): the default stays, `set-sideband 0`, `set-finetune 0`, saturation 100. Do not propose it again without a new reason.
    - [ ] **Recording** (MP4 and AVI) and the menu with the new daemon. Needs a session started on the goggles, without the USB cable.
