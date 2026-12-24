@@ -1627,7 +1627,39 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
 }
 
+/* One line in the log for each change made in the menu: the name on its tile and the new value. */
 static const char *const ll_mode_word[LOW_LATENCY_MODES] = { "Off", "Standard", "Ultra" };
+static void log_setting(const input_ctl_t *ic, menu_setting_t set)
+{
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
+    const char *word = NULL;
+    int n = 0;
+    switch (set) {
+    case SET_ASPECT: word = ic->aspect_16_9 ? "16:9" : "4:3"; break;
+    case SET_STANDARD: word = std[ic->std_mode]; break;
+    case SET_FORMAT: word = fmt[dvr_mode]; break;
+    case SET_DECODER: word = ic->preset ? "Hybrid" : "Quality"; break;
+    case SET_ANTENNA: word = k_ant_names[ic->ant_mode]; break;
+    case SET_LOW_LATENCY: word = ll_mode_word[ic->menu.low_latency]; break;
+    case SET_RF_BW: word = ic->rf_bw == 5 ? "20 MHz at the next start" : "10 MHz at the next start"; break;
+    case SET_VSIGN: word = ic->vsign_pos ? "+1" : "-1"; break;
+    case SET_BW: word = ic->fast_bw ? "On" : "Off"; break;
+    case SET_STATUS_LINE: word = ic->show_osd ? "On" : "Off"; break;
+    case SET_AUTOLEVEL: word = ic->auto_level ? "On" : "Off"; break;
+    case SET_DESPIKE: word = ic->despike ? "On" : "Off"; break;
+    case SET_MONO_COMB: word = ic->mono_comb ? "On" : "Off"; break;
+    case SET_CHROMA_SMOOTH: word = ic->chroma_smooth ? "On" : "Off"; break;
+    case SET_WEAK_ADAPT: word = ic->weak_adapt ? "On" : "Off"; break;
+    case SET_SATURATION: n = ic->saturation; break;
+    case SET_BRIGHTNESS: n = ic->brightness; break;
+    case SET_CONTRAST: n = ic->contrast; break;
+    case SET_GAMMA: n = ic->gamma; break;
+    case SET_SHARPNESS: n = ic->sharpness; break;
+    case SET_COUNT: return;
+    }
+    if (word) fprintf(stderr, "n3_analog_disp: menu: %s = %s\n", ui_tile_labels[set], word);
+    else fprintf(stderr, "n3_analog_disp: menu: %s = %d\n", ui_tile_labels[set], n);
+}
 
 static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
 {
@@ -1662,6 +1694,7 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         break;
     case SET_FORMAT:
         if (!worker && !avi_active) dvr_mode = (dvr_mode + 3 + delta) % 3;
+        else return; /* not while it records */
         break;
     case SET_DECODER:
         ic->preset = !ic->preset;
@@ -1732,6 +1765,7 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
     case SET_COUNT:
         return;
     }
+    log_setting(ic, set);
     save_analog_conf(ic);
 }
 

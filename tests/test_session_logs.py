@@ -109,6 +109,55 @@ def test_djis_lines_reach_the_log_whole() -> None:
     assert first.startswith("setvbuf(stdout, NULL, _IOLBF, ")
 
 
+def _run_c(tmp: Path, code: str) -> str:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    (tmp / "t.c").write_text(code, encoding="utf-8")
+    subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused", "-I", str(ROOT), str(tmp / "t.c"),
+                    "-lm", "-o", str(tmp / "t.exe")], check=True, timeout=120)
+    return subprocess.run([str(tmp / "t.exe")], capture_output=True, text=True, timeout=60, check=True).stderr
+
+
+def test_a_change_in_the_menu_is_logged_by_name_and_value(tmp_path: Path) -> None:
+    start = DISP.index("static const char *const ll_mode_word[")
+    source = DISP[start:DISP.index("\nstatic void apply_setting(", start)]
+    names = DISP[DISP.index("static const char *k_ant_names["):]
+    names = names[:names.index(";") + 1]
+    fields = sorted(set(re.findall(r"ic->(\w+)", source)) - {"menu"})
+    said = _run_c(tmp_path, f"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "n3_ui_draw.h"
+static int dvr_mode = 2;
+{names}
+typedef struct {{ n3_menu menu; int {", ".join(fields)}; }} input_ctl_t;
+{source}
+int main(void)
+{{
+    input_ctl_t ic = {{ .menu.low_latency = LOW_LATENCY_ULTRA, .ant_mode = ANT_QUAD, .saturation = 120, .rf_bw = 5 }};
+    for (int s = 0; s < SET_COUNT; s++) log_setting(&ic, (menu_setting_t)s);
+    return 0;
+}}
+""").splitlines()
+    assert all(re.fullmatch(r"n3_analog_disp: menu: [A-Z][\w -]+ = \S.*", line) for line in said), said
+    for want in ("Low Latency Mode = Ultra", "Antenna = QUAD", "Colour = 120", "Recording = MP4 + HUD",
+                 "Bandwidth = 20 MHz at the next start"):
+        assert f"n3_analog_disp: menu: {want}" in said, want
+    assert len(said) == len(set(said)) == 20   # every setting has its line
+
+
+def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
+    setting = DISP[DISP.index("static void apply_setting("):]
+    setting = setting[:setting.index("\n}\n")]
+    assert DISP.count("log_setting(") == 2 and setting.count("log_setting(ic, set);") == 1
+    assert setting.index("log_setting(ic, set);") > setting.index("case SET_COUNT:")
+    kept = setting[setting.index("case SET_FORMAT:"):]
+    assert re.match(r"case SET_FORMAT:\s+if \(!worker && !avi_active\) [^;]+;\s+else return;", kept)
+
+
 def test_the_state_line_reads_no_display_register() -> None:
     """state: and the menu say what the LCD does in every mode, Off included: from words in memory only."""
     lcd = _read("n3_lcd_phase.h")
