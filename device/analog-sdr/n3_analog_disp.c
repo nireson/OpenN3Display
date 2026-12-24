@@ -957,6 +957,7 @@ typedef struct {
     int live;             /* the picture is on, so menu keys count */
     int scanning;         /* the receiver is scanning and throws away commands */
     n3_menu menu;
+    menu_ll_t ll;         /* what Low Latency Mode does now */
     chan_state chan;      /* channel on now; may be one outside the grid, such as H3 */
     hud_state hud;
     hud_trend trend;      /* the signal's last 2 s, for the arrow after the dB */
@@ -1913,13 +1914,13 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
                       (!ic->menu.low_latency ? !!ic->despike + !!ic->chroma_smooth : 0),
         .hits = scan_hit_bits(ic->read.hits, ic->read.n_hits),
         .batt_pct = ic->read.goggles_pct, .trend = trend, .left_shown = left_shown,
-        .ant_label = ant_label, .ants = menu_ants(ant_set, ants), .wide = wide_now,
+        .ant_label = ant_label, .ants = menu_ants(ant_set, ants), .wide = wide_now, .ll = ic->ll,
         .trying = !scanning && ic->chan.n_tries ? trying : NULL,
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
             [SET_STATUS_LINE] = ic->show_osd && !menu_low_latency_locked(&ic->menu, SET_STATUS_LINE) ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
-            [SET_LOW_LATENCY] = ic->menu.low_latency == LOW_LATENCY_ULTRA ? "Ultra" : ic->menu.low_latency ? "Standard" : "Off",
+            [SET_LOW_LATENCY] = menu_ll_value(ic->menu.low_latency, ic->ll),
             [SET_DECODER] = ic->preset || ic->menu.low_latency ? "Hybrid" : "Quality", [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
             [SET_ANTENNA] = menu_ant_value(ic->ant_mode, rf_note), [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
@@ -1930,6 +1931,16 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         },
         .anim_ms = (unsigned)(now / 1000u),
     };
+}
+
+/* What Low Latency Mode does now. held: Ultra runs as Standard (ultra_held); pal: the last picture was no NTSC field;
+ * beam: the LCD phase the mode wants. */
+static menu_ll_t low_latency_now(int held, int pal, int beam)
+{
+    static const menu_ll_t of[] = { [N3_LCD_LOCKED] = LL_RUNS, [N3_LCD_WAITS] = LL_WAITS, [N3_LCD_NO_PICTURE] = LL_NO_PICTURE,
+                                    [N3_LCD_MENU] = LL_MENU, [N3_LCD_GONE] = LL_GAVE_UP };
+    const menu_ll_t lcd = of[n3_lcd_doing(beam, now_us())];
+    return lcd == LL_GAVE_UP ? lcd : pal ? LL_PAL : held ? LL_HELD : lcd;
 }
 
 int main(int argc, char **argv)
@@ -2061,8 +2072,10 @@ int main(int argc, char **argv)
     if (n3_lcd) {
         int (*vsync_cb)(void *, int8_t, void *, void *) =
             dlsym(h_hal, "duss_hal_display_register_vsync_callback");
-        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)n3_lcd_vsync, NULL))
+        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)n3_lcd_vsync, NULL)) {
             fprintf(stderr, "LCDPHASE VSYNC unavailable\n");
+            __atomic_store_n(&n3_lcd->gone, 1, __ATOMIC_RELEASE); /* nothing to lock to */
+        }
     }
     void *ion_mem[NBUFS] = {0}, *ion_va[NBUFS] = {0};
     const size_t buf_bytes = DISP_STRIDE * ((DISP_H + 15) & ~15) * 3 / 2 + 4096u;
@@ -2230,6 +2243,7 @@ int main(int argc, char **argv)
     ultra_hold weak_hold = {0};
     int ultra_is_held = 0; /* Ultra runs as Standard: weak signal (n3_beam.h) */
     const int no_ultra_hold = access("/data/local/tmp/odji/no_ultra_hold", F_OK) == 0; /* for the bench */
+    int not_ntsc = 0;     /* the last single field was PAL: the LCD cannot follow it */
     int picture_only = 0; /* the last frame had no menu, message or card: only then Beam may run */
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
@@ -2259,6 +2273,7 @@ int main(int argc, char **argv)
         }
         const int beam_on = ultra && !ultra_is_held;
         n3_lcd_want_beam(beam_on, ic.menu.page != MP_CLOSED);
+        ic.ll = low_latency_now(ultra_is_held, not_ntsc, beam_on);
         if (live_low_latency != !!ic.menu.low_latency) {
             live_low_latency = !!ic.menu.low_latency;
             n3_lcd_enable(0);
@@ -2432,6 +2447,7 @@ int main(int argc, char **argv)
 
         const int lcd_field = live_low_latency && video_locked(shm) &&
                               (sfmt & SHM3_FMT_FIELD) && sh == 240u;
+        if (sfmt & SHM3_FMT_FIELD) not_ntsc = sh != 240u;
         if (beam_on) beam_field(&beam, sgen, live_low_latency && (sfmt & SHM3_FMT_FIELD) && sh == 240u, video_locked(shm), sts, last_frame_us);
         const ui_view view = ui_now(&ic, shm, 0, now_us());
         /* The receiver's strip holds its own recording time; the HUD shows that already. */

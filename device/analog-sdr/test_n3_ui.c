@@ -1377,9 +1377,26 @@ static void draw_help(void)
     g_m.row = 3;
     g_m.col = 1;
     g_m.low_latency = LOW_LATENCY_ULTRA;
-    v.value[SET_LOW_LATENCY] = "Ultra";
+    v.value[SET_LOW_LATENCY] = menu_ll_value(LOW_LATENCY_ULTRA, v.ll = LL_WAITS);
     draw_checked(&v, r);
-    CHECK(drew("Ultra") && drew("Fastest, tearing might occur"));
+    CHECK(drew("Ultra waits") && drew("Ultra waits for the LCD, up to 20 s"));
+    /* what the mode really does: in the tile also when another one is selected, in full on the helper line, never cut */
+    for (int low = 0; low < LOW_LATENCY_MODES; low++)
+        for (int now = 0; now < LL_STATES; now++)
+            for (int on = 0; on < 2; on++) {
+                g_m.low_latency = low;
+                g_m.col = on;
+                v.value[SET_LOW_LATENCY] = menu_ll_value(low, v.ll = (menu_ll_t)now);
+                draw_checked(&v, r);
+                CHECK(drew(menu_ll_value(low, (menu_ll_t)now)) && !drew_part("..."));
+                CHECK(!on || drew(low ? menu_ll_help(low, (menu_ll_t)now) : "Faster video with BOB scaling"));
+            }
+    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_OFF, LL_WAITS), "Off"));
+    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_STANDARD, LL_RUNS), "Standard on"));
+    /* the open menu itself stops Ultra's early rows: never "on" or "running" */
+    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_ULTRA, LL_RUNS), "Ultra ready"));
+    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_RUNS), "Ready: runs when the menu closes"));
+    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_HELD), "Weak signal: Ultra runs as Standard"));
     /* Quad is locked in Low Latency Mode, the other antennas are not, and OK steps on from it */
     for (int low = 0; low < LOW_LATENCY_MODES; low++)
         for (int quad = 0; quad < 2; quad++) {

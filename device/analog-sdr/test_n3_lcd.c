@@ -120,6 +120,7 @@ static struct {
     double locked_at[8];          /* field end to VSYNC when each lock of Ultra began, signed */
     unsigned locks;
     uint64_t lock_seen;
+    uint64_t said[N3_LCD_GONE + 1]; /* how long the menu said each of n3_lcd_doing, us */
     sim_input (*input)(uint64_t at);
 } sim;
 
@@ -151,6 +152,10 @@ static void sim_run(uint64_t until)
                     sim.last_channel = in.channel;
                     n3_lcd_retuned();
                 }
+                const n3_lcd_doing_t says = n3_lcd_doing(in.mode == 2, sim_now);
+                if (in.mode) sim.said[says] += (uint64_t)sim_field_us;
+                /* "locked" only with the LCD at 59.94 Hz, and for Ultra only at Ultra's phase */
+                CHECK(says != N3_LCD_LOCKED || (sim.shm.owned && !sim.shm.beam_since == (in.mode != 2)));
                 const uint64_t push = sim_now + (uint64_t)in.phase;
                 if (in.mode && in.field && !n3_lcd_quiet()) {
                     n3_lcd_enable(1);
@@ -487,6 +492,8 @@ static void test_sessions(void)
             CHECK(sim.changes == T[i].changes && sim.direct == (with_regs ? sim.changes : 0) && !sim.resets);
             CHECK(T[i].out ? sim.out_of_range < T[i].out * S : !sim.out_of_range);
             CHECK(!with_regs || sim.longest < 17000);
+            if (T[i].input == steady || T[i].input == steady_ultra)     /* waits up to 20 s, then locked to the end */
+                CHECK(sim.said[N3_LCD_WAITS] < 22 * S && sim.said[N3_LCD_LOCKED] > 270 * S && !sim.said[N3_LCD_GONE] && !sim.said[N3_LCD_MENU]);
         }
         srand(1 + (unsigned)with_regs);
         for (int i = 0; i < 40; i++) {
