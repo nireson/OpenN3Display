@@ -565,13 +565,16 @@ static void n3_lcd_want_beam(int beam, int menu_open)
 }
 
 /* What the LCD does for Low Latency Mode, for the menu and the log. beam: the phase the mode wants. Only words in memory
- * are read, never the display. */
+ * are read, never the display. The watcher keeps a lock for N3_LCD_HOLD_US without a picture; the menu says much sooner
+ * that there is none, but not at each short loss. */
+#define N3_LCD_SAY_GONE_US 2000000u
 typedef enum { N3_LCD_LOCKED, N3_LCD_WAITS, N3_LCD_NO_PICTURE, N3_LCD_MENU, N3_LCD_GONE } n3_lcd_doing_t;
 static n3_lcd_doing_t n3_lcd_doing(int beam, uint64_t at)
 {
     if (!n3_lcd || __atomic_load_n(&n3_lcd->gone, __ATOMIC_ACQUIRE)) return N3_LCD_GONE;
-    if (!__atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE))
-        return n3_lcd_signal(__atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE), at, 0) ? N3_LCD_WAITS : N3_LCD_NO_PICTURE;
+    const uint64_t good = __atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE);
+    if (!good || at > good + N3_LCD_SAY_GONE_US) return N3_LCD_NO_PICTURE;
+    if (!__atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE)) return N3_LCD_WAITS;
     if (__atomic_load_n(&n3_lcd->beam, __ATOMIC_ACQUIRE) != beam) return N3_LCD_MENU; /* n3_lcd_want_beam waits for it */
     return !__atomic_load_n(&n3_lcd->beam_since, __ATOMIC_ACQUIRE) == !beam ? N3_LCD_LOCKED : N3_LCD_WAITS;
 }

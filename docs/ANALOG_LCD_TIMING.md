@@ -153,8 +153,8 @@ surface goes to `VIDEO0` with its upper 560 rows drawn, about 3 ms before the fi
 **Weak signal** `[LIVE]`. Below -62 dB the HUD shows its left corner, and anything drawn stops the early rows. In 18 minutes 95 % of the
 fields went early at -60 dB, 80 % at -62, 54 % at -63 and 15 % at -64. So Ultra runs as Standard when the mean of the last
 2 s is below -62 dB, or at the first loss of sync below that. It returns after 30 s at the earliest, once the signal has had sync at -61 dB or
-better for 3 s. The menu goes on saying Ultra. Each way moves the LCD to the other phase: about 12 s at 60 Hz to
-Standard, 2 s back. If the signal is too weak to measure a phase, the lock is counted from the phase just left. That count
+better for 3 s. `[OFFLINE]` The Low Latency tile then says "Ultra, weak", and its helper line whether Standard runs or still waits for the
+LCD. `[LIVE]` Each way moves the LCD to the other phase: about 12 s at 60 Hz to Standard, 2 s back. If the signal is too weak to measure a phase, the lock is counted from the phase just left. That count
 is `[MODEL]`, shown on the simulated display only, and a camera that restarts in under 3 s can make it wrong until the phase is measured.
 
 ## The end of the field
@@ -207,8 +207,8 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 
 In the renderer's log, `LCDPHASE` lines report each lock, return to 60 Hz and link reset. While Ultra runs, a `beam:` line every 2 s
 counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`) and gives the least time left before the scan.
-A `state:` line every 2 s, in every mode, names the mode, what it does (`doing=`: `runs`, `waits`, `no_picture`, `menu`, `held`, `pal`,
-`gave_up`), `lcd_locked=`, the antenna setting and the antennas in use. Its `vsync_wait_us=` is the mean time from the end of a field to the
+A `state:` line every 2 s, in every mode, names the mode, what it does (`doing=`: `runs`, `waits`, `no_picture`, `menu`, `held`,
+`held_waits`, `pal`, `gave_up`), `lcd_locked=`, the antenna setting and the antennas in use. Its `vsync_wait_us=` is the mean time from the end of a field to the
 VSYNC that shows it `[MODEL]`; `lat_us` stops at the push and leaves that wait out. A change made in the menu is logged as `menu: name = value`.
 The Low Latency tile says the same as `doing=`; nothing is drawn outside the menu, because that stops Ultra's early rows. While the menu is
 open Ultra is "ready", not running. `[OFFLINE]` The `state:` and `menu:` lines and the tile's texts have not run on the goggles.

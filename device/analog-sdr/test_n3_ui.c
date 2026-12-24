@@ -1397,6 +1397,7 @@ static void draw_help(void)
     CHECK(!strcmp(menu_ll_value(LOW_LATENCY_ULTRA, LL_RUNS), "Ultra ready"));
     CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_RUNS), "Ready: runs when the menu closes"));
     CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_HELD), "Weak signal: Ultra runs as Standard"));
+    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_HELD_WAITS), "Weak signal: Standard waits for the LCD"));
     /* Quad is locked in Low Latency Mode, the other antennas are not, and OK steps on from it */
     for (int low = 0; low < LOW_LATENCY_MODES; low++)
         for (int quad = 0; quad < 2; quad++) {

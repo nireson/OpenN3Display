@@ -1980,14 +1980,17 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     };
 }
 
-/* What Low Latency Mode does now. held: Ultra runs as Standard (ultra_held); pal: the last picture was no NTSC field;
- * beam: the LCD phase the mode wants. */
+/* What Low Latency Mode does now. held: Ultra is to run as Standard (ultra_held), which it does once the LCD has got there;
+ * pal: the last picture was no NTSC field; beam: the LCD phase the mode wants. */
 static menu_ll_t low_latency_now(int held, int pal, int beam)
 {
     static const menu_ll_t of[] = { [N3_LCD_LOCKED] = LL_RUNS, [N3_LCD_WAITS] = LL_WAITS, [N3_LCD_NO_PICTURE] = LL_NO_PICTURE,
                                     [N3_LCD_MENU] = LL_MENU, [N3_LCD_GONE] = LL_GAVE_UP };
     const menu_ll_t lcd = of[n3_lcd_doing(beam, now_us())];
-    return lcd == LL_GAVE_UP ? lcd : pal ? LL_PAL : held ? LL_HELD : lcd;
+    if (lcd == LL_GAVE_UP) return lcd;
+    if (pal) return LL_PAL;
+    if (!held || lcd == LL_NO_PICTURE) return lcd;
+    return lcd == LL_RUNS ? LL_HELD : LL_HELD_WAITS;
 }
 
 int main(int argc, char **argv)

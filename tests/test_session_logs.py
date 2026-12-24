@@ -149,6 +149,36 @@ int main(void)
     assert len(said) == len(set(said)) == 20   # every setting has its line
 
 
+def test_held_says_standard_runs_only_with_the_lcd_locked(tmp_path: Path) -> None:
+    """On the way from Ultra's phase to Standard's the LCD is at 60 Hz for some 11 s: Standard does not run yet."""
+    source = DISP[DISP.index("static menu_ll_t low_latency_now("):]
+    source = source[:source.index("\n}\n") + 3]
+    lcd = _read("n3_lcd_phase.h")
+    states = re.search(r"typedef enum \{[^}]*\} n3_lcd_doing_t;", lcd)[0]
+    said = _run_c(tmp_path, f"""
+#include <stdint.h>
+#include <stdio.h>
+#include "n3_menu.h"
+{states}
+static n3_lcd_doing_t lcd;
+static n3_lcd_doing_t n3_lcd_doing(int beam, uint64_t at) {{ (void)beam; (void)at; return lcd; }}
+static uint64_t now_us(void) {{ return 0; }}
+{source}
+int main(void)
+{{
+    for (int held = 0; held < 2; held++)
+        for (int pal = 0; pal < 2; pal++)
+            for (int k = 0; k <= N3_LCD_GONE; k++) {{
+                lcd = (n3_lcd_doing_t)k;
+                fprintf(stderr, "%s ", menu_ll_word[low_latency_now(held, pal, !held)]);
+            }}
+    return 0;
+}}
+""").split()
+    assert said == ("runs waits no_picture menu gave_up pal pal pal pal gave_up "
+                    "held held_waits no_picture held_waits gave_up pal pal pal pal gave_up").split()
+
+
 def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
     setting = DISP[DISP.index("static void apply_setting("):]
     setting = setting[:setting.index("\n}\n")]
@@ -163,7 +193,7 @@ def test_the_state_line_reads_no_display_register() -> None:
     lcd = _read("n3_lcd_phase.h")
     doing = lcd[lcd.index("static n3_lcd_doing_t n3_lcd_doing("):]
     doing = doing[:doing.index("\n}\n")]
-    assert set(re.findall(r"\b(\w+)\(", doing)) == {"n3_lcd_doing", "n3_lcd_signal", "__atomic_load_n"}
+    assert set(re.findall(r"\b(\w+)\(", doing)) == {"n3_lcd_doing", "__atomic_load_n"}
     line = DISP[DISP.index('"state: vsync_wait_us=%s low_latency=%s doing=%s lcd_locked=%d ant=%s ants=%s\\n"'):]
     assert "n3_regs" not in line[:line.index("restage_n = 0;")]
     # the figure counts both ways a field reaches the LCD: whole, and with its upper rows first (Ultra)
