@@ -30,15 +30,19 @@ typedef struct {
     unsigned seq, gen;
     int primed;            /* seq is valid; cleared when the daemon re-creates the shared memory */
     int was_full, whole;   /* whole: never take half the lines */
-    uint64_t half_until;
+    uint64_t behind, half_until; /* behind: since when AVC_HALF_DEPTH pictures wait, 0 = they do not */
 } avc_raws;
 
 /* A whole frame (640x480, Low Latency off) has twice the lines of a field to widen, and scaling is most of the
- * recorder's work. When the encoder loop falls AVC_HALF_DEPTH pictures behind, whole frames are taken as their even
- * lines for a while: a complete picture with half the vertical detail instead of a lost one. Always the same lines,
- * so nothing jumps, and long enough that the sharpness does not flicker. Fields (Low Latency) stay as they are. */
+ * recorder's work. When the encoder loop cannot keep up, whole frames are taken as their even lines for a while: a
+ * complete picture with half the vertical detail instead of a lost one. One slow picture is not that, the queue is
+ * there for it and drains again: AVC_HALF_DEPTH or more must have waited for AVC_HALF_AFTER_US, and AVC_HALF_FULL
+ * must wait still. Always the same lines, so nothing jumps, and long enough that the sharpness does not flicker.
+ * Fields (Low Latency) stay as they are. */
 #define AVC_HALF_DEPTH 4u
-#define AVC_HALF_US 30000000u
+#define AVC_HALF_FULL 6u
+#define AVC_HALF_AFTER_US 250000u
+#define AVC_HALF_US 10000000u
 
 /* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
 static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
@@ -65,7 +69,11 @@ static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
     q->freq_mhz = s->freq_mhz;
     q->signal_db = s->signal_db;
     const uint64_t ts = q->sl.ts_us;
-    if (waiting >= AVC_HALF_DEPTH && !r->whole)
+    if (waiting < AVC_HALF_DEPTH)
+        r->behind = 0;
+    else if (!r->behind)
+        r->behind = ts;
+    else if (waiting >= AVC_HALF_FULL && ts - r->behind >= AVC_HALF_AFTER_US && !r->whole)
         r->half_until = ts + AVC_HALF_US;
     const int half = ts < r->half_until && (q->sl.fmt & SHM3_FMT_YUV) && !(q->sl.fmt & SHM3_FMT_FIELD) && !(q->sl.h & 1u);
     if (half) {
