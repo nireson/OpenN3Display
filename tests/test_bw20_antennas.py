@@ -634,10 +634,8 @@ int main(void)
     assert out[:4] == [ten, ten_fast] * 2                 # 10 MHz: the file changes nothing, fast mode is 2:1
     # 20 MHz: never the 2:1 decimator, which the hook refuses there, and never mask 0x0c
     assert out[4:8] == [one, one, four, four]
-    # Low Latency Mode: Quad is Dual at 10 MHz, down to the last bit of the request; at 20 MHz nothing changes
-    dual = "5:4:0:1261568 "
-    assert out[8:12] == [ten[:ten.rindex("6:f")] + dual, ten_fast] * 2
-    assert out[12:] == out[4:8]
+    # Low Latency Mode changes no request: Quad stays Quad, at 10 MHz too
+    assert out[8:] == out[:8]
 
 
 def test_black_and_white_at_20_mhz_is_the_full_picture_without_colour(tmp_path: Path) -> None:

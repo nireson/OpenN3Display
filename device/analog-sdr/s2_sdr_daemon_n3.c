@@ -1426,10 +1426,13 @@ static volatile u32 g_tail_overlap = 1u;
  * splits in two, never three (§11.5, §40.1).
  * exp_di_par: the deinterlacer (di_us, 3.4 ms a field on the decode thread alone) shares its rows with the parfor
  * helpers. Same bytes for any split. It takes load off the one thread that runs out of real-time budget (rtdrop).
+ * exp_ll_adaptive: Low Latency Mode keeps the deinterlacer of the setting (ADAPTIVE) instead of BOB. For Standard: Ultra
+ * sends only BOB fields early. About 3 ms more work a field (di_us).
  * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
 #define PATH_EXP_DI_PAR        ODJI_DIR "/exp_di_par"
+#define PATH_EXP_LL_ADAPTIVE   ODJI_DIR "/exp_ll_adaptive"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
  * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
@@ -1437,6 +1440,7 @@ static volatile u32 g_tail_overlap = 1u;
 #define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
 static int g_di_par        = 0;
+static int g_ll_adaptive   = 0;
 static int g_old_rt        = 0;
 static int g_iq_dc         = 0;       /* the CPU has FP16 and no_iq_dc is not there */
 static int g_iq_lift       = 0;       /* exp_iq_lift is there */
@@ -5010,7 +5014,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low
     c.fs         = want_fs;
     c.std        = (g_std_override == 1) ? CVBS_NTSC : (g_std_override == 2) ? CVBS_PAL : CVBS_AUTO;
     c.mode       = (vmode == 1u || __atomic_load_n(&g_bb_mono, __ATOMIC_RELAXED)) ? CVBS_MODE_MONO : CVBS_MODE_COLOR;
-    c.deint      = low_latency ? CVBS_DEINT_BOB : (deint < 0 ? 0 : deint > 3 ? 3 : deint);
+    c.deint      = low_latency && !g_ll_adaptive ? CVBS_DEINT_BOB : (deint < 0 ? 0 : deint > 3 ? 3 : deint);
     c.invert     = g_invert_fm;
     c.ntsc_vsign = g_ntsc_vflip ? 1 : -1;
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
@@ -5831,6 +5835,7 @@ int c_main(int argc, char **argv)
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
     g_di_par = path_exists(PATH_EXP_DI_PAR) ? 1 : 0;
+    g_ll_adaptive = path_exists(PATH_EXP_LL_ADAPTIVE) ? 1 : 0;
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);
     g_iq_dc_ok = cpu_has_fp16();
@@ -5841,6 +5846,7 @@ int c_main(int argc, char **argv)
     if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
                                      : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
     if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
+    if (g_ll_adaptive) out_str("[sdr] " PATH_EXP_LL_ADAPTIVE ": Low Latency Mode keeps the deinterlacer of the setting\n");
     if (g_di_par) out_str("[sdr] " PATH_EXP_DI_PAR ": deinterlacer rows shared with the decode helpers\n");
     if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
 
@@ -6622,12 +6628,7 @@ int c_main(int argc, char **argv)
             bw5_path_check(fd, cur_ant);
             /* once a tune, before the first request on QUAD's path: chains in different path modes -> DUAL */
             if (!g_quad_pa_checked && (ant_in_use(cur_ant) == ANT_QUAD || ant_iq_on())) quad_path_mode_check(fd);
-            /* Low Latency Mode has no QUAD at 10 MHz (decoding takes 3 ms more): DUAL while it is on. Only this request
-             * changes: the radio keeps the 4 chains the setting asked for, so neither way needs a retune. At 20 MHz DUAL is
-             * the same request as QUAD, so the change would only give it a wrong name. */
-            const u32 run_ant = ant_in_use(cur_ant);
-            const u32 sel_ant = run_ant == ANT_QUAD && g_rf_bw != 5u && __atomic_load_n(&g_low_latency, __ATOMIC_RELAXED)
-                                ? ANT_DUAL : run_ant;
+            const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
             } else if (sel_ant == ANT_QUAD || (sel_ant == ANT_DUAL && g_rf_bw == 5u)) {
