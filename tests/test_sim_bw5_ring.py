@@ -101,7 +101,7 @@ def test_opt_in_wiring() -> None:
     assert "static volatile u32 g_bw5_v2 = 1u;" in daemon
     assert "g_bw5_v2 = path_exists(PATH_NO_BW5_V2) ? 0u : 1u;" in daemon
     assert "return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;" in daemon
-    assert ("if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && sel_ant == ANT_QUAD)))"
+    assert ("if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && (sel_ant == ANT_QUAD || drop))))"
             " fm_flags |= FM_FLAG_BW5_V2;") in daemon
     assert 'PATH_NO_BW5_V2 ODJI_DIR "/no_bw5_v2"' in daemon and 'starts_with(line, "set-bw5-v2 ")' in daemon
     assert "exp_bw5_v2" not in daemon
