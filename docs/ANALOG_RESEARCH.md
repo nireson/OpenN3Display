@@ -3267,7 +3267,7 @@ SHOWN = `shm3:` `fps=`. Sync = `hsync_on_time`, read about once a second.
 | Walking, one session each, 80 s (DUAL switched from QUAD at its beginning) | QUAD 78.9, DUAL 66.8 %. At equal level only 2 to 5 points apart (-50s: 92 against 87); DUAL's walk had more seconds without signal |
 | Low Latency Off | no LCD line at all, 59.9, 99.9 %, `lat_us` 4444 (median of the 2 s lines) |
 | Standard and Ultra, 180 s each | 59.9, 98.7 and 98.8 %, locked once, 60 Hz back at the end, `lat_us` 1064 and 1070 |
-| Off to Standard and back, six live changes | QUAD to DUAL and back, picture there within 5 s each time |
+| Off to Standard and back, six live changes, **receiver only** | QUAD to DUAL and back, picture there within 5 s each time. The script did not switch the renderer, so the LCD never locked: no test of a live change to Standard |
 | Standard at 20 MHz with four antennas | 59.9, 100 %, stays `QUAD4R` |
 | 20 MHz near: one antenna 2 minutes, four antennas 10 minutes | 59.9 both, 99.1 and 99.9 %, nothing lost |
 | 20 MHz, ten channels, antenna modes, colour, with two and with four antennas | all back after 1.2 to 3.3 s |
@@ -3288,3 +3288,16 @@ Not tested: PAL, recording with these files, a start from the goggles menu and a
 Four starts of §46.2 ended with `another Analog start is in progress`. `start_lock_wait start` failed to take the lock, spent about 100 ms on the stale check, and only then looked for the stop's mark. A stop that ended in between had taken
 lock and mark away, and no mark was read as another start. Older than this branch. Now a lock counts as another start only when it is there without a mark for three looks in a row. The lock functions alone on the goggles: 5 of 40
 starts refused before, 0 of 60 after; a real second start is still refused, after 0.8 s instead of 0.15 s. Known and rare: a menu start that meets the lock between its creation and its mark now waits for that stop instead of being refused, and without the separate helper (after a power-on) the stop may then miss the supervisor's help; and, older than this, `lockdir_stale` can judge a lock stale whose owner changed while it looked (0 of 560 starts and stops on a PC). Then eight real stops and starts of Analog in a row with 0 to 0.9 s between them: none refused. Test: `test_a_start_is_not_refused_when_a_stop_ends_while_it_looks`.
+
+### 46.4 The owner's test from the goggles' menu (2026-12-24)
+
+`[LIVE]` This branch installed in `/vendor`; seven starts from the menu, all worked. Not release worthy yet: delay, lines outside Quad, slow replay. Only the last session's logs exist (each start overwrites them).
+
+- `[LIVE]` **Ultra never ran in the logged session:** about 18 s on, no LCD lock, `early=0` in all nine reports. At 60 Hz the lock can take up to 17 s, and the menu does not say that it is missing.
+- `[MODEL]` **Antenna to light, from the logs:** Off with Quad about 32 ms, Standard 21, Ultra 18. About 15 of the 32 ms are the wait for an LCD out of step, which `lat_us` does not contain. Not filmed; camera and LCD response are unknown.
+- `[LIVE]` **Drift:** this camera moves 0.50 to 0.53 ms a minute against the locked LCD, so the lock should end after 3 to 4 minutes `[MODEL]`.
+- `[OFFLINE]` **Streaks outside Quad** sit on the radio's 1 ms tick in the owner's recording (2.7 to 5.1 times the average there): light or dotted on grey, black on near-white. The detector on the CP uses one DC value for 512 samples.
+- `[OFFLINE]` **Recording:** 16 % of the pictures are missing, all in one stretch of about 70 s; the time stamps are right. The mode in that stretch is not known.
+- `[CODE]` **Replay** decodes also the pictures it skips, and restarts its clock after 1 s of lag, so a slow decoder gives slow motion. The "1.0x" of v0.6.3 was never timed; the unit test assumes 14 ms a picture, 19.9 were measured.
+
+Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner_test_2026-12-24` (`FIXLIST.md`, `study.json`; the recording is private).
