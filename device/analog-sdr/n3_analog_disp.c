@@ -745,12 +745,22 @@ static uint32_t recyc_n;
  * scanned out for a whole refresh (>= ~16.9 ms); a shorter one means VOP dropped a queued frame for a newer one
  * (latest-wins), which decides whether exp_disp_latest can help (tools/overnight/sim_display_latency.py). */
 static uint64_t recyc_min_us = UINT64_MAX;
+static uint64_t recyc_last_us;       /* when the last surface came back */
 static uint32_t pushed_seq;          /* main thread: newest submitted[] sequence pushed */
 static uint64_t inflight_sum;        /* main thread */
 static uint32_t inflight_n;          /* main thread */
 static fn_disp_push_t real_disp_push;
 /* lat_us= on the shm3: line: push - slot ts_us (the field's last samples in at the receiver), main thread */
 static n3_lat_stats g_lat;
+/* vsync_wait_us= on the state: line (n3_vsync_wait): push - ts_us, below 0 for a field sent early; main thread */
+static int64_t field_push_sum;
+static uint32_t field_push_n;
+static void field_pushed(uint64_t pushed, uint64_t ended)
+{
+    if (!ended) return;
+    field_push_sum += (int64_t)(pushed - ended);
+    field_push_n++;
+}
 
 /* exp_disp_latest (n3_disp_policy.h): bounded VOP queue, latest field only. Off (cap 0) unless the flag file
  * exists; read at start and at every 2 s report, so a bench can switch it without a restart. Main thread. */
@@ -794,6 +804,7 @@ static int recycle_frame(void *inst, int8_t plane, void *fb, void *user)
             const uint64_t d = now > pushed ? now - pushed : 0;
             __atomic_fetch_add(&recyc_us_sum, d, __ATOMIC_RELAXED);
             __atomic_fetch_add(&recyc_n, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&recyc_last_us, now, __ATOMIC_RELAXED);
             uint64_t m = __atomic_load_n(&recyc_min_us, __ATOMIC_RELAXED);
             while (d < m && !__atomic_compare_exchange_n(&recyc_min_us, &m, d, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         }
@@ -859,7 +870,7 @@ static int beam_queue_free(void)
     return held == 1;
 }
 
-typedef struct { uint64_t seen, finished, work; } beam_times; /* the end of the field seen, its rows drawn, drawing time */
+typedef struct { uint64_t sent, seen, finished, work; } beam_times; /* its push, the end of the field seen, its rows drawn, drawing time */
 
 /* Send the surface with only the rows above the cut, then draw the others while the LCD scans. commit: the last
  * complete field. 0: not sent; 1: sent and complete; -1: sent, but the field did not come in time. */
@@ -869,7 +880,7 @@ static int beam_send(const sdr_shm3_t *shm, uint32_t commit, yuv_stage_t *st, vo
     uint64_t deadline, now = now_us();
     if (beam_decide(&beam, st->gen, now, n3_lcd_last_vsync(now), beam_queue_free(), &deadline) != BEAM_GO ||
         __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE) != commit) return 0;
-    const uint64_t sent = now;
+    const uint64_t sent = t->sent = now;
     if (disp_push_counted(inst, plane, desc[slot])) _exit(1);
     beam_sent(&beam, st->gen);
 
@@ -1615,6 +1626,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
             ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
 }
+
+static const char *const ll_mode_word[LOW_LATENCY_MODES] = { "Off", "Standard", "Ultra" };
 
 static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
 {
@@ -2465,6 +2478,7 @@ int main(int argc, char **argv)
             if (tail + pre_since > work_max) work_max = tail + pre_since;
             pre_since = 0;
             n3_lat_add(&g_lat, sts, by_beam.finished);
+            field_pushed(by_beam.sent, sts);
             frames++;
             goto report;
         }
@@ -2555,6 +2569,7 @@ int main(int argc, char **argv)
             uint64_t lcd_submit = now_us();
             rc = disp_push(disp_inst, plane, desc[slot]);
             if (!rc && lcd_field) n3_lcd_submitted(lcd_submit, sts);
+            if (!rc) field_pushed(lcd_submit, sts);
             if (rc) {
                 fprintf(stderr, "VIDEO0 NV12 push failed ret=%d\n", rc);
                 _exit(1);
@@ -2585,6 +2600,15 @@ report:;
             const double inflight = inflight_n ? (double)inflight_sum / (double)inflight_n : 0.0;
             inflight_sum = 0;
             inflight_n = 0;
+            static uint64_t shown_before;
+            const uint64_t shown_last = __atomic_load_n(&recyc_last_us, __ATOMIC_RELAXED);
+            int vsync_wait = 0;
+            char wait_text[16] = "na";
+            if (n3_vsync_wait(field_push_sum, field_push_n, rec_sum, n_rec, shown_before ? shown_last - shown_before : 0u, &vsync_wait))
+                snprintf(wait_text, sizeof wait_text, "%d", vsync_wait);
+            shown_before = shown_last;
+            field_push_sum = 0;
+            field_push_n = 0;
             uint32_t lat50 = 0, lat95 = 0;
             n3_lat_report(&g_lat, &lat50, &lat95);   /* capture (field arrival) to push, this window */
             char dl[96] = "";   /* only with exp_disp_latest on: the default line is unchanged */
@@ -2611,11 +2635,15 @@ report:;
             g_dl_drops = 0;
             g_dl_wait_us = 0;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
-                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n",
+                            " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n"
+                            /* one write for both lines: a write to /data can wait for the disk */
+                            "state: vsync_wait_us=%s low_latency=%s doing=%s lcd_locked=%d ant=%s ants=%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
-                    (unsigned)restage_n, dl, vs);
+                    (unsigned)restage_n, dl, vs,
+                    wait_text, ll_mode_word[ic.menu.low_latency], ic.menu.low_latency ? menu_ll_word[ic.ll] : "off",
+                    n3_lcd && __atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE), k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta));
             restage_n = 0;
             if (beam_on)
                 fprintf(stderr, "beam: early=%u/%u wait=%u phase=%u margin=%u queue=%u late=%u ahead_us=%u margin_min_us=%u\n", beam.fields, nrep,

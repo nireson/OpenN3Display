@@ -107,3 +107,15 @@ def test_djis_lines_reach_the_log_whole() -> None:
     main = DISP[DISP.index("\nint main("):]
     first = re.sub(r"/\*.*?\*/", "", main[main.index("{") + 1:], flags=re.S).strip()
     assert first.startswith("setvbuf(stdout, NULL, _IOLBF, ")
+
+
+def test_the_state_line_reads_no_display_register() -> None:
+    """state: and the menu say what the LCD does in every mode, Off included: from words in memory only."""
+    lcd = _read("n3_lcd_phase.h")
+    doing = lcd[lcd.index("static n3_lcd_doing_t n3_lcd_doing("):]
+    doing = doing[:doing.index("\n}\n")]
+    assert set(re.findall(r"\b(\w+)\(", doing)) == {"n3_lcd_doing", "n3_lcd_signal", "__atomic_load_n"}
+    line = DISP[DISP.index('"state: vsync_wait_us=%s low_latency=%s doing=%s lcd_locked=%d ant=%s ants=%s\\n"'):]
+    assert "n3_regs" not in line[:line.index("restage_n = 0;")]
+    # the figure counts both ways a field reaches the LCD: whole, and with its upper rows first (Ultra)
+    assert "if (!rc) field_pushed(lcd_submit, sts);" in DISP and "field_pushed(by_beam.sent, sts);" in DISP

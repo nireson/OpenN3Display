@@ -265,8 +265,65 @@ static void test_policy_against_fifo_model(void)
     CHECK(dl.shown + dl.dropped >= 3500u);
 }
 
+/* vsync_wait_us=: fields of a camera, pushed `push` us after their end (below 0: Ultra), onto an LCD of its own pace that
+ * takes a surface for a VSYNC until 1.1 ms before it and gives the one it replaces back 0.2 ms after it. The figure must
+ * be the mean time from the end of each field to the VSYNC that showed it. */
+static void check_vsync_wait(double field_us, double refresh_us, double first_vsync, int push, double lo, double hi)
+{
+    enum { NF = 1200 };
+    double back_before = 0, pushed_before = 0, seen_lo = 1e9, seen_hi = -1e9;
+    int64_t pushed_sum = 0;
+    uint64_t recyc_sum = 0, last_back = 0, window_back = 0;
+    uint32_t pushed_n = 0, recyc_n = 0;
+    double truth = 0, err_max = 0;
+    for (int i = 1; i <= NF; i++) {
+        const double end = 50000.0 + i * field_us, pushed = end + push;
+        double vs = first_vsync;
+        vs += (double)(int64_t)((pushed + 1100.0 - vs) / refresh_us + 1.0) * refresh_us;   /* the VSYNC that shows it */
+        if (i > 1) {                                                   /* and gives the one before back */
+            back_before = vs + 200.0;
+            recyc_sum += (uint64_t)(back_before - pushed_before);
+            recyc_n++;
+            last_back = (uint64_t)back_before;
+        }
+        pushed_before = pushed;
+        pushed_sum += push;
+        pushed_n++;
+        truth += vs - end;
+        if (i % 120 == 0) {
+            int us = -99999;
+            const int ok = n3_vsync_wait(pushed_sum, pushed_n, recyc_sum, recyc_n, window_back ? last_back - window_back : 0u, &us);
+            CHECK(ok == (i > 120));                                    /* the first window has no return before it */
+            if (ok) {
+                const double e = us - truth / 120.0;
+                if (e > err_max || -e > err_max) err_max = e < 0 ? -e : e;
+                if (us < seen_lo) seen_lo = us;
+                if (us > seen_hi) seen_hi = us;
+            }
+            window_back = last_back;
+            pushed_sum = 0; recyc_sum = 0; pushed_n = recyc_n = 0; truth = 0;
+        }
+    }
+    CHECK(err_max < 160.0);                                            /* the return of a frame falls into the next window */
+    CHECK(seen_lo >= lo && seen_hi <= hi);
+}
+
+static void test_vsync_wait(void)
+{
+    check_vsync_wait(16683.333, 16666.667, 0, 4400, 5500, 22200);     /* Off: drifts through the whole refresh */
+    check_vsync_wait(16683.333, 16683.333, 50000 + 3900 - 3 * 16683.333, 1100, 3700, 4100);    /* Standard, locked */
+    check_vsync_wait(16683.333, 16683.333, 50000 + 900 - 3 * 16683.333, -3900, 700, 1100);     /* Ultra */
+    check_vsync_wait(16683.333, 16683.333, 50000 - 400 - 3 * 16683.333, -4900, -600, -200);    /* the VSYNC before the end */
+    check_vsync_wait(20000.0, 16666.667, 0, 4400, 5500, 22200);       /* PAL at 60 Hz: every fifth refresh repeats a field */
+    int us = 7;
+    CHECK(!n3_vsync_wait(0, 0u, 0u, 0u, 0u, &us) && us == 7);
+    CHECK(!n3_vsync_wait(4400 * 40, 40u, 3000000u, 120u, 2000000u, &us) && us == 7);   /* a clip was shown as well */
+    CHECK(!n3_vsync_wait(4400 * 120, 120u, 0u, 0u, 2000000u, &us) && us == 7);          /* nothing came back */
+}
+
 int main(void)
 {
+    test_vsync_wait();
     test_empty_window();
     test_known_percentiles();
     test_rejects_bad_samples();
