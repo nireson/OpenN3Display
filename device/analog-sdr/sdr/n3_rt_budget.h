@@ -10,7 +10,12 @@
  *
  * The I/Q thread (FM_FLG_IQ_OUT) runs the IF filter and FM detector for QUAD 10 MHz at 30.72 MB/s; its startup
  * load can sit above 65 % for over a second, so it drains at 75 % with a smaller 120 ms bucket instead:
- * 750 + 120 + one check interval is still under 900 ms of real-time CPU in any one second. */
+ * 750 + 120 + one check interval is still under 900 ms of real-time CPU in any one second.
+ *
+ * The decode thread gets the same numbers. It does its third of the rows, everything between the parallel stages and
+ * the deinterlacer: about 11 ms a field, or 66 % at 59.94 fields/s (worked out from the time between drops in the
+ * [perf] logs of 2026-12-23, not measured directly). At 65 % its bucket filled slowly in every mode, and in normal
+ * scheduling it still needed about 63 %, so the bucket took 5 to 10 s to empty: the slow stretches of DUAL. */
 #ifndef N3_RT_BUDGET_H
 #define N3_RT_BUDGET_H
 
@@ -19,6 +24,11 @@
 #define N3_RT_CHECK_US  20000ull
 #define N3_RT_IQ_DRAIN_PCT 75
 #define N3_RT_IQ_FULL_US   120000
+#define N3_RT_DEC_DRAIN_PCT 75
+#define N3_RT_DEC_FULL_US   120000
+
+/* Threads with a budget, in the order of rtd= and cpu%= in [perf]. */
+enum { N3_RT_DEC = 0, N3_RT_HELP0, N3_RT_HELP1, N3_RT_IQ, N3_RT_IDS };
 
 typedef struct {
     unsigned long long wall, cpu;     /* at the last check, us */
@@ -27,6 +37,7 @@ typedef struct {
     unsigned           drain_pct;     /* bucket drain, percent of real time */
     unsigned           drops;         /* times real time was given up */
     int                rt;            /* 1 = real-time class */
+    int                id;            /* N3_RT_DEC .. N3_RT_IQ; set after the start */
 } n3_rt_budget;
 
 /* drain_pct * 10 + full_us / 1000 + N3_RT_CHECK_US / 1000 must stay under 900 (ms of real-time CPU per second). */
@@ -40,6 +51,7 @@ static inline void n3_rt_budget_start_cap(n3_rt_budget *b, unsigned long long wa
     b->drain_pct = drain_pct;
     b->drops = 0;
     b->rt = 1;
+    b->id = N3_RT_DEC;
 }
 
 static inline void n3_rt_budget_start(n3_rt_budget *b, unsigned long long wall, unsigned long long cpu)

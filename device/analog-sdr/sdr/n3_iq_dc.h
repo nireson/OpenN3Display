@@ -16,7 +16,8 @@
  *      sample where the step happened                                                         n3_dc_fit, n3_dc_cut
  *   4. slow estimate of the I/Q image from the mean square of the chords
  * Per sample, in half precision (n3_dc_tile): DC line off, image off, the 9 FIR taps of n3_iq_demod.h, product with the
- * previous sample, angle by division and a polynomial, click hold.
+ * previous sample, angle by division and a polynomial, click hold. With lift_on (/exp_iq_lift, off by default), while
+ * the sync tips are weak (edge of the channel): the taps N3_DC_LIFT around them.
  *
  * Coordinates are the int8 codes as they are. The hook's shift rounds down, so a carrier without DC is centred on
  * (-0.5, -0.5): that is the start value of the centre and does the job of the +0.5 LSB term in n3_iq_demod.h.
@@ -41,8 +42,10 @@
 #define N3_DC_NEON 1
 #endif
 #define N3_DC_FP16 __attribute__((target("fullfp16"), noinline))
+#define N3_DC_FP16I __attribute__((target("fullfp16"), always_inline))
 #else
 #define N3_DC_FP16
+#define N3_DC_FP16I
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -54,7 +57,7 @@
 #define N3_DC_CUT_MAX  (2u * N3_DC_B + 24u)                  /* samples from a block's start on that a search may read */
 #define N3_DC_NEED     (N3_DC_B * (1u + N3_DC_LA) + N3_DC_REACH)  /* samples from a block's start on to work on it */
 #define N3_DC_HOLD_MAX (N3_DC_NEED + 32u)                    /* most samples held back between two pushes */
-#define N3_DC_CAP      1152u                                 /* samples of the work buffer */
+#define N3_DC_CAP      2176u                                 /* samples of the work buffer */
 #define N3_DC_ROOM     256u                                  /* samples free behind wp after a push */
 #define N3_DC_KB       (N3_DC_CAP / N3_DC_B + 2u)
 
@@ -64,11 +67,24 @@
 #define N3_DC_LAM      0.7f     /* weight per block of the look-ahead */
 #define N3_DC_CHI      40.0f    /* step test, 2 degrees of freedom */
 #define N3_DC_CHI1     16.0f    /* the same without the block that says most */
+#if defined(N3_DC_CHI0_OFF)
+#define N3_DC_CHI0     0.0f     /* host test only: every search does the full fit */
+#else
+#define N3_DC_CHI0     4.0f     /* the raw step must reach this before the full fit is worth it. Not a proven bound: where the
+                                 * DC steps every 60 to 300 samples, about 1 step in 10,000 is missed (none with a limit of
+                                 * 0.25). With steps 1600 samples apart or more: none missed in 10,000. */
+#endif
 #define N3_DC_CHI_ARC  25.0f    /* step test when one block alone shows a clean arc */
 #define N3_DC_STEP2    0.0025f  /* smallest step, share of radius^2 */
 #define N3_DC_GAP      4.0f     /* information left of the centre after a gap, in 1 / radius^2 */
 #define N3_DC_ARC      0.25f    /* clean arc: chord spread per chord, share of radius^2, in both directions */
 #define N3_DC_ARC_R    0.12f    /* clean arc: residual, share of radius^2 */
+#define N3_DC_DIP      0.62f    /* radius^2 of a block against the slow one: below it the block holds half a sync tip or
+                                 * more that the radio's channel filter has weakened */
+#define N3_DC_DIP_MAX  2u       /* blocks in a row: a line's tip has no more, a fade has */
+#define N3_DC_WEAK_ON  0.34f    /* lowest block of every 16 (one line), mean over 8 lines: tips 7 dB down or more */
+#define N3_DC_WEAK_OFF 0.42f    /* above it the tips are strong again. Between 3 and 7 dB the place of a tip in the blocks
+                                 * decides whether it is seen as a dip: lifting some and not others moves line edges */
 
 _Static_assert(N3_DC_CUT_MAX <= N3_DC_ROOM, "flush needs room behind the last sample");
 
@@ -101,13 +117,17 @@ typedef struct {
     float    env;               /* mean |I| + |Q| */
     uint8_t  seed;              /* the next block sets env */
     uint8_t  back;              /* the block before rp is still there */
+    uint8_t  lift_on;           /* 1: lift weak sync tips. Set by the caller after n3_iqdc_init(); a reset keeps it */
+    uint8_t  low, lift;         /* blocks in a row with a dip, up to rp; the last one was lifted */
+    uint8_t  weak, dcnt;        /* the tips are weak: lift them; blocks in dmin */
+    float    dmin, dip;         /* lowest radius^2 / rm of these 16 blocks, its mean */
     int8_t   pang;              /* last output (click hold) */
     uint32_t starve;
     float    ex, ey, evar, isx, isy, isn, aix, aiy;   /* image: mean, variance, sums, value in use */
     uint32_t icnt, iup;
     n3_f16   wi[8], wq[8];      /* last corrected samples: FIR history */
     n3_f16   pi, pq;            /* last filtered sample */
-    uint32_t steps, fits;       /* since start: DC steps taken, step fits done */
+    uint32_t steps, fits;       /* since start: DC steps taken, full step fits done */
 } n3_iqdc_t;
 
 /* ---- half precision in plain C: each result is rounded once, to nearest even, as FP16 instructions do ---- */
@@ -147,6 +167,14 @@ static inline float n3_h_fms(float a, float b, float c) { return n3_dc_rnd16((do
 #define N3_DC_H2 (-1385.0f / 16384.0f)
 #define N3_DC_H3 (330.0f / 16384.0f)
 #define N3_DC_H4 (-40.0f / 16384.0f)
+/* The radio's own 10 MHz filter ends at the sync tips: about -3 dB at 4.85 MHz from the centre, -12 at 5.15, -16 at 5.25,
+ * -21 at 5.35 (raw four-antenna recordings, all antennas alike). The taps above take another 3 to 4 dB there while the
+ * noise inside the channel stays, and the tip is lost first. These lift 5.2 MHz by 9 dB. They are even at 0.7 and 2.9 MHz
+ * (within 0.1 dB), where the carrier and the sideband of the colour burst lie, and the sum of |tap| is that of the taps
+ * above, so the bound of N3_DC_SCALE holds. Their overall gain is 0.39: it does not touch the angle, only the click hold. */
+#define N3_DC_LIFT { 10719.0f / 16384.0f, -2657.0f / 16384.0f, -264.0f / 16384.0f, 1484.0f / 16384.0f, -885.0f / 16384.0f, \
+                     0.0f, 0.0f, 0.0f }
+#define N3_DC_LIFT_G2 0.1523f   /* gain^2 in the channel */
 /* atan on [0, 1], the polynomial of n3_iq_atan_unit() in 1/256 turn */
 #define N3_DC_TURN 40.7436654f
 #define N3_DC_P0 (0.99997726f * N3_DC_TURN)
@@ -163,6 +191,7 @@ typedef struct {
     const n3_f16 *dx, *dy;      /* ... or, when set, one value per sample */
     float g1, g2, be;           /* scale and image */
     float thr;                  /* click hold below this product, < 0: off */
+    uint32_t lift;              /* 1: taps N3_DC_LIFT */
 } n3_dc_par;
 
 static inline float n3_dc_ramp(uint32_t i) { return ((float)i + 0.5f) * (1.0f / 64.0f); }
@@ -175,8 +204,9 @@ static inline void n3_dc_tile_c(n3_iqdc_t *st, const int8_t *xi, const int8_t *x
     for (uint32_t i = 0u; i < 8u; i++) { wi[i] = st->wi[i]; wq[i] = st->wq[i]; }
     const float px = n3_dc_rnd16(P->px), py = n3_dc_rnd16(P->py), sx = n3_dc_rnd16(P->sx), sy = n3_dc_rnd16(P->sy);
     const float g1 = n3_dc_rnd16(P->g1), g2 = n3_dc_rnd16(P->g2), be = n3_dc_rnd16(P->be), thr = n3_dc_rnd16(P->thr);
-    const float h0 = n3_dc_rnd16(N3_DC_H0), h1 = n3_dc_rnd16(N3_DC_H1), h2 = n3_dc_rnd16(N3_DC_H2),
-                h3 = n3_dc_rnd16(N3_DC_H3), h4 = n3_dc_rnd16(N3_DC_H4);
+    static const float taps[2][8] = { { N3_DC_H0, N3_DC_H1, N3_DC_H2, N3_DC_H3, N3_DC_H4, 0.0f, 0.0f, 0.0f }, N3_DC_LIFT };
+    const float *const h = taps[P->lift];
+    const float h0 = n3_dc_rnd16(h[0]), h1 = n3_dc_rnd16(h[1]), h2 = n3_dc_rnd16(h[2]), h3 = n3_dc_rnd16(h[3]), h4 = n3_dc_rnd16(h[4]);
     const float p0 = n3_dc_rnd16(N3_DC_P0), p1 = n3_dc_rnd16(N3_DC_P1), p2 = n3_dc_rnd16(N3_DC_P2),
                 p3 = n3_dc_rnd16(N3_DC_P3), p4 = n3_dc_rnd16(N3_DC_P4);
     float pi = st->pi, pq = st->pq;
@@ -216,87 +246,125 @@ static inline void n3_dc_tile_c(n3_iqdc_t *st, const int8_t *xi, const int8_t *x
 }
 
 #if defined(N3_DC_NEON)
-/* The same, 16 samples a turn; n is a multiple of 16 and at most 64. Two loops of two times 8 lanes each: one round of 8
- * has long chains of dependent instructions, the second one fills the gaps on the in-order A55. */
+/* The same, 32 samples a turn; n is 32 or 64, i0 is 0 or 32. The samples are split by place modulo 4 (one load instruction
+ * does it). So a FIR tap is a shift by one or two places inside one of four vectors, the sample before is in the vector
+ * next to it, and the four chains of dependent instructions fill each other's gaps on the in-order A55. */
+static const float16_t n3_dc_lane[8][8] = {
+#define N3_L(p) { (p + 0.5f) / 64, (p + 4.5f) / 64, (p + 8.5f) / 64, (p + 12.5f) / 64, (p + 16.5f) / 64, (p + 20.5f) / 64, (p + 24.5f) / 64, (p + 28.5f) / 64 }
+    N3_L(0), N3_L(1), N3_L(2), N3_L(3), N3_L(32), N3_L(33), N3_L(34), N3_L(35)
+#undef N3_L
+};
+/* 9 taps on 32 samples: p the 4 vectors before (places 6 and 7 count), w these. Output k is centred on sample k - 4. */
+static inline N3_DC_FP16I void n3_dc_fir4(const float16x8_t p[4], const float16x8_t w[4], float16x8_t H, float16_t *o)
+{
+    const float16x8_t a0 = vextq_f16(p[0], w[0], 7), a1 = vextq_f16(p[1], w[1], 7), a2 = vextq_f16(p[2], w[2], 7), a3 = vextq_f16(p[3], w[3], 7);
+    const float16x8_t b0 = vextq_f16(p[0], w[0], 6), b1 = vextq_f16(p[1], w[1], 6), b2 = vextq_f16(p[2], w[2], 6), b3 = vextq_f16(p[3], w[3], 6);
+#define N3_TAPS(c, r1, l1, r2, l2, r3, l3, r4, l4) \
+    vfmaq_laneq_f16(vfmaq_laneq_f16(vfmaq_laneq_f16(vfmaq_laneq_f16(vmulq_laneq_f16(c, H, 0), \
+        vaddq_f16(l1, r1), H, 1), vaddq_f16(l2, r2), H, 2), vaddq_f16(l3, r3), H, 3), vaddq_f16(l4, r4), H, 4)
+    vst1q_f16(o,      N3_TAPS(a0, a1, b3, a2, b2, a3, b1, w[0], b0));
+    vst1q_f16(o + 8,  N3_TAPS(a1, a2, a0, a3, b3, w[0], b2, w[1], b1));
+    vst1q_f16(o + 16, N3_TAPS(a2, a3, a1, w[0], a0, w[1], b3, w[2], b2));
+    vst1q_f16(o + 24, N3_TAPS(a3, w[0], a2, w[1], a1, w[2], a0, w[3], b3));
+#undef N3_TAPS
+}
+/* n samples of one channel; h: the last 8 samples before them, then the last 8 of them; H: the taps, centre first */
+static inline N3_DC_FP16I void n3_dc_fir(n3_f16 h[8], const float16_t *x, float16_t *o, uint32_t n, float16x8_t H)
+{
+    float16x8x4_t p = { { H, H, H, H } };
+    p = vld4q_lane_f16(h, p, 6); p = vld4q_lane_f16(h + 4, p, 7);
+    const float16x8x4_t w = { { vld1q_f16(x), vld1q_f16(x + 8), vld1q_f16(x + 16), vld1q_f16(x + 24) } };
+    n3_dc_fir4(p.val, w.val, H, o);
+    if (n == 32u) { vst4q_lane_f16(h, w, 6); vst4q_lane_f16(h + 4, w, 7); return; }
+    const float16x8x4_t z = { { vld1q_f16(x + 32), vld1q_f16(x + 40), vld1q_f16(x + 48), vld1q_f16(x + 56) } };
+    n3_dc_fir4(w.val, z.val, H, o + 32);
+    vst4q_lane_f16(h, z, 6); vst4q_lane_f16(h + 4, z, 7);
+}
 N3_DC_FP16 static void n3_dc_tile_neon(n3_iqdc_t *st, const int8_t *xi, const int8_t *xq, uint32_t i0, uint32_t n,
                                        const n3_dc_par *P, int8_t *fm)
 {
-    static const float16_t taps[8] = { N3_DC_H0, N3_DC_H1, N3_DC_H2, N3_DC_H3, N3_DC_H4, 0.0f, 0.0f, 0.0f };
-    static const float16_t poly[8] = { N3_DC_P0, N3_DC_P1, N3_DC_P2, N3_DC_P3, N3_DC_P4, 0.0f, 0.0f, 0.0f };
-    static const float16_t lane[8] = { 0.5f / 64, 1.5f / 64, 2.5f / 64, 3.5f / 64, 4.5f / 64, 5.5f / 64, 6.5f / 64, 7.5f / 64 };
-    float16_t bi[N3_DC_B + 1u], bq[N3_DC_B + 1u];        /* filtered samples, the last one before them in front */
-    bi[0] = st->pi; bq[0] = st->pq;
+    float16_t wi[N3_DC_B], wq[N3_DC_B];                  /* corrected samples, 4 vectors a turn */
+    float16_t bi[N3_DC_B + 8u], bq[N3_DC_B + 8u];        /* filtered; the vector in front: the sample before in place 7 */
+    float16_t mag[N3_DC_B];                              /* the larger product of each sample */
     {
-        const float16x8_t H = vld1q_f16(taps);
-        const float16x8_t px = vdupq_n_f16((float16_t)P->px), py = vdupq_n_f16((float16_t)P->py);
-        const float16x8_t sx = vdupq_n_f16((float16_t)P->sx), sy = vdupq_n_f16((float16_t)P->sy);
-        const float16x8_t g1 = vdupq_n_f16((float16_t)P->g1), g2 = vdupq_n_f16((float16_t)P->g2);
-        const float16x8_t be = vdupq_n_f16((float16_t)P->be), step = vdupq_n_f16((float16_t)0.125f);
-        const float16x8_t t0 = vaddq_f16(vld1q_f16(lane), vdupq_n_f16((float16_t)((float)i0 * (1.0f / 64.0f))));
-        float16x8_t t = t0, wi = vld1q_f16(st->wi), wq = vld1q_f16(st->wq);
-        for (uint32_t i = 0u; i < n; i += 16u) {
-            float16x8_t d0, d1, e0, e1;
-            const float16x8_t u = vaddq_f16(t, step);
-            if (P->dx) { d0 = vld1q_f16(P->dx + i); d1 = vld1q_f16(P->dx + i + 8u); e0 = vld1q_f16(P->dy + i); e1 = vld1q_f16(P->dy + i + 8u); }
-            else { d0 = vfmaq_f16(px, t, sx); d1 = vfmaq_f16(px, u, sx); e0 = vfmaq_f16(py, t, sy); e1 = vfmaq_f16(py, u, sy); }
-            t = vaddq_f16(u, step);
-            const int8x16_t ri = vld1q_s8(xi + i), rq = vld1q_s8(xq + i);
-            const float16x8_t i0v = vsubq_f16(vcvtq_f16_s16(vmovl_s8(vget_low_s8(ri))), d0), i1v = vsubq_f16(vcvtq_f16_s16(vmovl_high_s8(ri)), d1);
-            const float16x8_t q0v = vsubq_f16(vcvtq_f16_s16(vmovl_s8(vget_low_s8(rq))), e0), q1v = vsubq_f16(vcvtq_f16_s16(vmovl_high_s8(rq)), e1);
-            const float16x8_t ni = vfmsq_f16(vmulq_f16(i0v, g1), q0v, be), mi = vfmsq_f16(vmulq_f16(i1v, g1), q1v, be);
-            const float16x8_t nq = vfmsq_f16(vmulq_f16(q0v, g2), i0v, be), mq = vfmsq_f16(vmulq_f16(q1v, g2), i1v, be);
-            /* output k of the interval is centred 4 samples back: taps on w[k] .. w[k + 8] of history + interval */
-#define N3_FIR(a, b) \
-    vfmaq_laneq_f16(vfmaq_laneq_f16(vfmaq_laneq_f16(vfmaq_laneq_f16(vmulq_laneq_f16(vextq_f16(a, b, 4), H, 0), \
-        vaddq_f16(vextq_f16(a, b, 3), vextq_f16(a, b, 5)), H, 1), vaddq_f16(vextq_f16(a, b, 2), vextq_f16(a, b, 6)), H, 2), \
-        vaddq_f16(vextq_f16(a, b, 1), vextq_f16(a, b, 7)), H, 3), vaddq_f16(a, b), H, 4)
-            vst1q_f16(bi + 1u + i, N3_FIR(wi, ni)); vst1q_f16(bi + 9u + i, N3_FIR(ni, mi));
-            vst1q_f16(bq + 1u + i, N3_FIR(wq, nq)); vst1q_f16(bq + 9u + i, N3_FIR(nq, mq));
-#undef N3_FIR
-            wi = mi; wq = mq;
+        const float16_t cf[8] = { (float16_t)P->g1, (float16_t)P->g2, (float16_t)P->be, 0.0f, (float16_t)P->px, (float16_t)P->sx,
+                                  (float16_t)P->py, (float16_t)P->sy };
+        const float16x8_t C = vld1q_f16(cf);
+        for (uint32_t i = 0u; i < n; i += 32u) {
+            const int8x8x4_t ri = vld4_s8(xi + i), rq = vld4_s8(xq + i);
+            float16x8x4_t dx, dy;
+            if (P->dx) { dx = vld4q_f16(P->dx + i); dy = vld4q_f16(P->dy + i); }
+            else for (uint32_t p = 0u; p < 4u; p++) {
+                const float16x8_t t = vld1q_f16(n3_dc_lane[(i0 + i) / 8u + p]);
+                dx.val[p] = vfmaq_laneq_f16(vdupq_laneq_f16(C, 4), t, C, 5);
+                dy.val[p] = vfmaq_laneq_f16(vdupq_laneq_f16(C, 6), t, C, 7);
+            }
+            for (uint32_t p = 0u; p < 4u; p++) {
+                const float16x8_t yi = vsubq_f16(vcvtq_f16_s16(vmovl_s8(ri.val[p])), dx.val[p]);
+                const float16x8_t yq = vsubq_f16(vcvtq_f16_s16(vmovl_s8(rq.val[p])), dy.val[p]);
+                vst1q_f16(wi + i + 8u * p, vfmsq_laneq_f16(vmulq_laneq_f16(yi, C, 0), yq, C, 2));
+                vst1q_f16(wq + i + 8u * p, vfmsq_laneq_f16(vmulq_laneq_f16(yq, C, 1), yi, C, 2));
+            }
         }
-        vst1q_f16(st->wi, wi); vst1q_f16(st->wq, wq);
-        st->pi = bi[n]; st->pq = bq[n];
     }
-    const float16x8_t K = vld1q_f16(poly), eps = vdupq_n_f16((float16_t)N3_DC_EPS), thr = vdupq_n_f16((float16_t)P->thr);
-    const float16x8_t p3 = vdupq_n_f16((float16_t)N3_DC_P3), c64 = vdupq_n_f16((float16_t)64.0f), c128 = vdupq_n_f16((float16_t)128.0f);
-    uint8_t held[N3_DC_B];
-    uint8x16_t any = vdupq_n_u8(0u);
-    for (uint32_t i = 0u; i < n; i += 16u) {
-        int16x8_t c[2];
-        uint16x8_t blank[2];
-        for (uint32_t h = 0u; h < 2u; h++) {
-            const float16_t *a = bi + i + 8u * h, *b = bq + i + 8u * h;
-            const float16x8_t oi = vld1q_f16(a), oq = vld1q_f16(b), fi = vld1q_f16(a + 1), fq = vld1q_f16(b + 1);
-            const float16x8_t re = vfmaq_f16(vmulq_f16(fq, oq), fi, oi), im = vfmsq_f16(vmulq_f16(fq, oi), fi, oq);
+    static const float16_t taps[2][8] = { { N3_DC_H0, N3_DC_H1, N3_DC_H2, N3_DC_H3, N3_DC_H4, 0.0f, 0.0f, 0.0f }, N3_DC_LIFT };
+    const float16x8_t H = vld1q_f16(taps[P->lift]);
+    n3_dc_fir(st->wi, wi, bi + 8, n, H);
+    n3_dc_fir(st->wq, wq, bq + 8, n, H);
+    static const float16_t poly[8] = { N3_DC_P0, N3_DC_P1, N3_DC_P2, N3_DC_P3, N3_DC_P4, 0.0f, 0.0f, 0.0f };
+    const float16x8_t K = vld1q_f16(poly), eps = vdupq_n_f16((float16_t)N3_DC_EPS);
+    const uint16x8_t c64 = vdupq_n_u16(0x5400u), c128 = vdupq_n_u16(0x5800u);      /* 64.0 and 128.0 */
+    float16x8_t low = vdupq_n_f16((float16_t)65504.0f), oi = vdupq_n_f16(st->pi), oq = vdupq_n_f16(st->pq);
+    st->pi = bi[8u + n - 1u]; st->pq = bq[8u + n - 1u];
+    for (uint32_t i = 0u; i < n; i += 32u) {
+        const float16x8_t li = vld1q_f16(bi + 32u + i), lq = vld1q_f16(bq + 32u + i);
+        float16x8_t pi = vextq_f16(oi, li, 7), pq = vextq_f16(oq, lq, 7);
+        int8x16_t c[4], s[4];
+        for (uint32_t p = 0u; p < 4u; p++) {
+            const float16x8_t fi = p == 3u ? li : vld1q_f16(bi + 8u + i + 8u * p), fq = p == 3u ? lq : vld1q_f16(bq + 8u + i + 8u * p);
+            const float16x8_t re = vfmaq_f16(vmulq_f16(fq, pq), fi, pi), im = vfmsq_f16(vmulq_f16(fq, pi), fi, pq);
             const float16x8_t ar = vabsq_f16(re), ai = vabsq_f16(im), hi = vmaxq_f16(ar, ai), lo = vminq_f16(ar, ai);
             const float16x8_t r = vdivq_f16(lo, vmaxq_f16(hi, eps)), r2 = vmulq_f16(r, r);
-            blank[h] = vcltq_f16(hi, thr);
-            float16x8_t p = vfmaq_laneq_f16(p3, r2, K, 4);
-            p = vfmaq_f16(vdupq_laneq_f16(K, 2), p, r2); p = vfmaq_f16(vdupq_laneq_f16(K, 1), p, r2);
-            p = vfmaq_f16(vdupq_laneq_f16(K, 0), p, r2);
-            p = vmulq_f16(p, r);
-            p = vbslq_f16(vcgtq_f16(ai, ar), vsubq_f16(c64, p), p);
-            p = vbslq_f16(vcltzq_f16(re), vsubq_f16(c128, p), p);
-            const int16x8_t neg = vreinterpretq_s16_u16(vcltzq_f16(im));
-            c[h] = vsubq_s16(veorq_s16(vcvtnq_s16_f16(p), neg), neg);
+            vst1q_f16(mag + i + 8u * p, hi);
+            low = vminq_f16(low, hi);
+            float16x8_t g = vfmaq_laneq_f16(vdupq_laneq_f16(K, 3), r2, K, 4);
+            g = vfmaq_f16(vdupq_laneq_f16(K, 2), g, r2); g = vfmaq_f16(vdupq_laneq_f16(K, 1), g, r2);
+            g = vfmaq_f16(vdupq_laneq_f16(K, 0), g, r2);
+            g = vmulq_f16(g, r);                         /* 0 .. 32; then 64 - g and 128 - g as distances */
+            g = vabdq_f16(g, vreinterpretq_f16_u16(vminq_u16(vcgtq_f16(ai, ar), c64)));
+            g = vabdq_f16(g, vreinterpretq_f16_u16(vminq_u16(vcltzq_f16(re), c128)));
+            c[p] = vreinterpretq_s8_s16(vcvtnq_s16_f16(g));
+            s[p] = vreinterpretq_s8_u16(vcltzq_f16(im));
+            pi = fi; pq = fq;
         }
-        const uint8x16_t bl = vcombine_u8(vmovn_u16(blank[0]), vmovn_u16(blank[1]));
-        any = vorrq_u8(any, bl);
-        vst1q_s8(fm + i, vcombine_s8(vqmovn_s16(c[0]), vqmovn_s16(c[1])));
-        vst1q_u8(held + i, bl);
+        oi = li; oq = lq;
+        int8x16x2_t o;
+        for (uint32_t p = 0u; p < 2u; p++) {             /* the low bytes: places 0 and 2, then 1 and 3 */
+            const int8x16_t v = vnegq_s8(vtrn1q_s8(c[p], c[p + 2u]));    /* -128 .. 0; minus that saturates at 127 */
+            o.val[p] = vbslq_s8(vreinterpretq_u8_s8(vtrn1q_s8(s[p], s[p + 2u])), v, vqnegq_s8(v));
+        }
+        vst2q_s8(fm + i, o);
     }
-    if (vmaxvq_u8(any)) {                                /* held samples repeat the last good one */
+    const float16x8_t thr = vdupq_n_f16((float16_t)P->thr);
+    if (vminvq_f16(low) < vgetq_lane_f16(thr, 0)) {      /* held samples repeat the last good one */
         static const uint8_t place[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
         const uint8x16_t id = vld1q_u8(place), zero = vdupq_n_u8(0u);
         int8x16_t last = vdupq_n_s8(st->pang);
-        for (uint32_t i = 0u; i < n; i += 16u) {
-            uint8x16_t m = vbicq_u8(id, vld1q_u8(held + i));   /* place of the last good sample up to here, 0: none */
-            m = vmaxq_u8(m, vextq_u8(zero, m, 15)); m = vmaxq_u8(m, vextq_u8(zero, m, 14));
-            m = vmaxq_u8(m, vextq_u8(zero, m, 12)); m = vmaxq_u8(m, vextq_u8(zero, m, 8));
-            const int8x16_t o = vbslq_s8(vceqq_u8(m, zero), last, vqtbl1q_s8(vld1q_s8(fm + i), vsubq_u8(m, vdupq_n_u8(1u))));
-            vst1q_s8(fm + i, o);
-            last = vdupq_laneq_s8(o, 15);
+        for (uint32_t i = 0u; i < n; i += 32u) {
+            uint8x16_t h[2];
+            for (uint32_t p = 0u; p < 2u; p++) {
+                const uint16x8_t a = vcltq_f16(vld1q_f16(mag + i + 8u * p), thr), b = vcltq_f16(vld1q_f16(mag + i + 16u + 8u * p), thr);
+                h[p] = vtrn1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
+            }
+            for (uint32_t k = 0u; k < 32u; k += 16u) {
+                uint8x16_t m = vbicq_u8(id, k ? vzip2q_u8(h[0], h[1]) : vzip1q_u8(h[0], h[1]));
+                /* m: place of the last good sample up to here, 0: none */
+                m = vmaxq_u8(m, vextq_u8(zero, m, 15)); m = vmaxq_u8(m, vextq_u8(zero, m, 14));
+                m = vmaxq_u8(m, vextq_u8(zero, m, 12)); m = vmaxq_u8(m, vextq_u8(zero, m, 8));
+                last = vbslq_s8(vceqq_u8(m, zero), last, vqtbl1q_s8(vld1q_s8(fm + i + k), vsubq_u8(m, vdupq_n_u8(1u))));
+                vst1q_s8(fm + i + k, last);
+                last = vdupq_laneq_s8(last, 15);
+            }
         }
     }
     st->pang = fm[n - 1u];
@@ -320,7 +388,7 @@ static inline uint32_t n3_dc_emit(n3_iqdc_t *st, uint32_t to, uint32_t i0, const
     }
     uint32_t k = 0u;
 #if defined(N3_DC_NEON)
-    k = n & ~15u;
+    k = (i0 & 31u) ? 0u : n & ~31u;
     if (k) n3_dc_tile_neon(st, xi, xq, i0, k, P, fm);
 #endif
     if (k < n) {
@@ -340,34 +408,52 @@ static inline void n3_dc_sums(const int8_t *x, const int8_t *y, uint32_t ns, n3_
     uint64_t mm = 0u;
 #if defined(N3_DC_NEON)
     if (ns == 16u) {
-        const int8x16_t x0 = vld4q_s8(x).val[0], y0 = vld4q_s8(y).val[0];
+        /* One load splits the block by place modulo 4: the starts, and in the next vector the ends 5 samples on, one place
+         * further. The ends 8 samples on are the starts two places further. The last ends come from the next 8 samples. */
+        const int8x16x4_t xs = vld4q_s8(x), ys = vld4q_s8(y);
+        const int8x8_t xt = vld1_s8(x + 64), yt = vld1_s8(y + 64), xu = vuzp1_s8(xt, xt), yu = vuzp1_s8(yt, yt);
+        const int8x8_t xw = vuzp1_s8(xu, xu), yw = vuzp1_s8(yu, yu);
+        const int8x16_t x0 = xs.val[0], y0 = ys.val[0];
+        const int8x16_t x5 = vextq_s8(xs.val[1], vdupq_lane_s8(xt, 1), 1), y5 = vextq_s8(ys.val[1], vdupq_lane_s8(yt, 1), 1);
+        const int8x16_t x8 = vextq_s8(x0, vcombine_s8(xw, xw), 2), y8 = vextq_s8(y0, vcombine_s8(yw, yw), 2);
 #define N3_SQ_LO(a, c) vreinterpretq_u16_s16(vmlal_s8(vmull_s8(vget_low_s8(a), vget_low_s8(a)), vget_low_s8(c), vget_low_s8(c)))
 #define N3_SQ_HI(a, c) vreinterpretq_u16_s16(vmlal_high_s8(vmull_high_s8(a, a), c, c))
         const uint16x8_t pl = N3_SQ_LO(x0, y0), ph = N3_SQ_HI(x0, y0);
         int32x4_t vxx = vdupq_n_s32(0), vxy = vxx, vyy = vxx, vbx = vxx, vby = vxx;
         uint32x4_t vmm = vdupq_n_u32(0u);
-        for (uint32_t h = 0u; h < 2u; h++) {
-            const uint32_t o = h ? 8u : 5u;
-            const int8x16_t x1 = vld4q_s8(x + o).val[0], y1 = vld4q_s8(y + o).val[0];
-            /* |z|^2 is at most 32768: the halving difference of the unsigned values is the exact m */
-            const int16x8_t ml = vreinterpretq_s16_u16(vhsubq_u16(N3_SQ_LO(x1, y1), pl));
-            const int16x8_t mh = vreinterpretq_s16_u16(vhsubq_u16(N3_SQ_HI(x1, y1), ph));
-            const int16x8_t dxl = vsubl_s8(vget_low_s8(x1), vget_low_s8(x0)), dxh = vsubl_high_s8(x1, x0);
-            const int16x8_t dyl = vsubl_s8(vget_low_s8(y1), vget_low_s8(y0)), dyh = vsubl_high_s8(y1, y0);
 #define N3_ACC(s, a, c) s = vmlal_high_s16(vmlal_s16(s, vget_low_s16(a), vget_low_s16(c)), a, c)
-            N3_ACC(vxx, dxl, dxl); N3_ACC(vyy, dyl, dyl); N3_ACC(vxy, dxl, dyl); N3_ACC(vbx, dxl, ml); N3_ACC(vby, dyl, ml);
-            N3_ACC(vxx, dxh, dxh); N3_ACC(vyy, dyh, dyh); N3_ACC(vxy, dxh, dyh); N3_ACC(vbx, dxh, mh); N3_ACC(vby, dyh, mh);
+        /* |z|^2 is at most 32768: the halving difference of the unsigned values is the exact m. vmm: 8 squares of at most
+         * 2^28 per lane fit 32 bit */
+#define N3_SPAN(x1, y1) do { \
+        const int16x8_t ml = vreinterpretq_s16_u16(vhsubq_u16(N3_SQ_LO(x1, y1), pl)); \
+        const int16x8_t mh = vreinterpretq_s16_u16(vhsubq_u16(N3_SQ_HI(x1, y1), ph)); \
+        const int16x8_t dxl = vsubl_s8(vget_low_s8(x1), vget_low_s8(x0)), dxh = vsubl_high_s8(x1, x0); \
+        const int16x8_t dyl = vsubl_s8(vget_low_s8(y1), vget_low_s8(y0)), dyh = vsubl_high_s8(y1, y0); \
+        N3_ACC(vxx, dxl, dxl); N3_ACC(vyy, dyl, dyl); N3_ACC(vxy, dxl, dyl); N3_ACC(vbx, dxl, ml); N3_ACC(vby, dyl, ml); \
+        N3_ACC(vxx, dxh, dxh); N3_ACC(vyy, dyh, dyh); N3_ACC(vxy, dxh, dyh); N3_ACC(vbx, dxh, mh); N3_ACC(vby, dyh, mh); \
+        vmm = vaddq_u32(vmm, vreinterpretq_u32_s32(vmlal_high_s16(vmull_s16(vget_low_s16(ml), vget_low_s16(ml)), ml, ml))); \
+        vmm = vaddq_u32(vmm, vreinterpretq_u32_s32(vmlal_high_s16(vmull_s16(vget_low_s16(mh), vget_low_s16(mh)), mh, mh))); \
+        } while (0)
+        N3_SPAN(x5, y5);
+        N3_SPAN(x8, y8);
+#undef N3_SPAN
 #undef N3_ACC
-            /* 8 squares of at most 2^28 per lane: fits 32 bit */
-            vmm = vaddq_u32(vmm, vreinterpretq_u32_s32(vmlal_high_s16(vmull_s16(vget_low_s16(ml), vget_low_s16(ml)), ml, ml)));
-            vmm = vaddq_u32(vmm, vreinterpretq_u32_s32(vmlal_high_s16(vmull_s16(vget_low_s16(mh), vget_low_s16(mh)), mh, mh)));
-        }
-        xx = vaddvq_s32(vxx); xy = vaddvq_s32(vxy); yy = vaddvq_s32(vyy); bx = vaddvq_s32(vbx); by = vaddvq_s32(vby);
-        mm = vaddlvq_u32(vmm);
-        sx = vaddlvq_s8(x0); sy = vaddlvq_s8(y0); zz = (int32_t)(vaddlvq_u16(pl) + vaddlvq_u16(ph));
+        /* four sums a vector: one conversion for them */
+        const int32x4_t zs = vreinterpretq_s32_u32(vpaddq_u32(vpaddlq_u16(pl), vpaddlq_u16(ph)));
+        const int32x4_t xys = vpaddq_s32(vpaddlq_s16(vpaddlq_s8(x0)), vpaddlq_s16(vpaddlq_s8(y0)));
+        const float32x4_t f0 = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(vxx, vxy), vpaddq_s32(vyy, vbx)));
+        const float32x4_t f1 = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(vby, zs), xys));
+        const float32x4_t f2 = vmulq_n_f32(f1, 0.0625f);
+        vst1q_lane_f32(&k[N3K_XX][b], f0, 0); vst1q_lane_f32(&k[N3K_XY][b], f0, 1);
+        vst1q_lane_f32(&k[N3K_YY][b], f0, 2); vst1q_lane_f32(&k[N3K_BX][b], f0, 3);
+        vst1q_lane_f32(&k[N3K_BY][b], f1, 0); vst1q_lane_f32(&k[N3K_ZZ][b], f2, 1);
+        vst1q_lane_f32(&k[N3K_SX][b], f2, 2); vst1q_lane_f32(&k[N3K_SY][b], f2, 3);
+        k[N3K_MM][b] = (float)vaddlvq_u32(vmm);
+        k[N3K_N][b] = 32.0f;
+        return;
 #undef N3_SQ_LO
 #undef N3_SQ_HI
-    } else
+    }
 #endif
     for (uint32_t s = 0u; s < ns; s++) {
         const int32_t a = x[4u * s], q = y[4u * s], pa = a * a + q * q;
@@ -577,7 +663,6 @@ static inline int n3_dc_fit(n3_iqdc_t *st, uint32_t b, uint32_t nw, const float 
 {
     const n3_v4 n = n3_v4_ld(&st->k[N3K_N][b + 1u]);
     const float cx = st->cx, cy = st->cy, v = st->v;
-    st->fits++;
     /* raw fit; the prior says a step is a share of the radius: N(c, radius^2 / 2) */
     const n3_v4 w = n3_v4_sel(n > n3_v4_set(0.0f), 1.0f / in->p, n3_v4_set(0.0f));
     float pm = 0.0f;
@@ -588,6 +673,11 @@ static inline int n3_dc_fit(n3_iqdc_t *st, uint32_t b, uint32_t nw, const float 
     float fx, fy;
     n3_dc_solve(s, n3_v4_sum(w * n3_v4_ld(&st->k[N3K_BX][b + 1u])) + ev * cx,
                 n3_v4_sum(w * n3_v4_ld(&st->k[N3K_BY][b + 1u])) + ev * cy, &fx, &fy);
+    /* Noise starts a fit in nearly every second block, and most of them can end here: chi^2 of the raw step, with every
+     * chord counted in full, is far below what a real step shows. */
+    const n3_dc_sym sv = { s.xx / v, s.xy / v, s.yy / v };
+    if (n3_dc_chi(J, &sv, fx - cx, fy - cy) < N3_DC_CHI0) return N3_DC_NOCUT;
+    st->fits++;
     /* once more around the raw fit, without the noise share */
     n3_dc_info f;
     n3_dc_info4(st->k, b + 1u, fx, fy, v, &f);
@@ -668,7 +758,8 @@ static inline void n3_iqdc_reset(n3_iqdc_t *st)
 {
     st->wp = st->op = st->rp = N3_DC_B; st->kn = 1u;
     st->cx = st->cy = st->px = st->py = st->ax = st->ay = st->hx = st->hy = -0.5f;
-    st->hcut = 0u; st->hold = 1u; st->fresh = 1u; st->cold = 8u; st->starve = 0u; st->back = 0u;
+    st->hcut = 0u; st->hold = 1u; st->fresh = 1u; st->cold = 8u; st->starve = 0u; st->back = 0u; st->low = st->lift = 0u;
+    st->weak = 0u; st->dcnt = 0u; st->dmin = st->dip = 1.0f;
     st->env = 0.0f; st->seed = 1u;
     st->v = st->vo = 4.0f; st->rm = 0.0f;
     st->j.xx = st->j.yy = 1e-6f; st->j.xy = 0.0f;
@@ -679,7 +770,7 @@ static inline void n3_iqdc_reset(n3_iqdc_t *st)
     st->pi = st->pq = (n3_f16)0.0f;
     st->pang = 0;
 }
-static inline void n3_iqdc_init(n3_iqdc_t *st) { n3_iqdc_reset(st); st->steps = st->fits = 0u; }
+static inline void n3_iqdc_init(n3_iqdc_t *st) { n3_iqdc_reset(st); st->lift_on = 0u; st->steps = st->fits = 0u; }
 
 /* The signal goes on after a gap (marker run). The DC may have stepped meanwhile, so the old centre counts little; noise,
  * radius and image stay. Call after n3_iqdc_flush(). */
@@ -727,8 +818,8 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
     }
     n3_dc_info in;
     n3_dc_info4(st->k, b + 1u, cx, cy, v, &in);
-    uint32_t nw = 0u;
-    while (nw < N3_DC_LA && st->k[N3K_N][b + 1u + nw] > 0.0f) nw++;
+    uint32_t nw = N3_DC_LA;                              /* blocks with chords: all, but not at the end of the stream */
+    if (__builtin_expect(end != 0u, 0)) for (nw = 0u; nw < N3_DC_LA && st->k[N3K_N][b + 1u + nw] > 0.0f;) nw++;
     int cut = N3_DC_NOCUT;
     const float vg = v < 1.5f * st->vo ? v : 1.5f * st->vo;
     /* not right behind a step: it was measured with these blocks, and this bounds the work */
@@ -747,12 +838,6 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
         float up = n3_dc_q(kb, cx, cy) * inb * ipr;
         if (up > 4.0f * v) up = 4.0f * v;
         v += (up - v) * (up < v ? 0.125f : 0.03125f);
-        /* 48 blocks without information: trust the centre, the noise and the radius less */
-        if ((st->u[0] + st->u[2]) * pr * v > 0.05f * nb) st->starve = 0u;
-        else if (++st->starve >= 48u) {
-            st->starve = 0u;
-            v *= 0.5f; J.xx *= 0.25f; J.xy *= 0.25f; J.yy *= 0.25f; st->rm *= 0.5f;
-        }
         {   /* noise around the block's own centre: bounds v, so that a wrong centre does not pass as noise */
             const n3_dc_sym a = { kb[N3K_XX] + 0.5f, kb[N3K_XY], kb[N3K_YY] + 0.5f };
             float x, y;
@@ -760,6 +845,12 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
             x += cx; y += cy;
             const float own = n3_dc_q(kb, x, y) * inb / n3_dc_p(kb, x, y);
             st->vo += (own - st->vo) * (own < st->vo ? 0.125f : 0.03125f);
+        }
+        /* 48 blocks without information: trust the centre, the noise and the radius less */
+        if ((st->u[0] + st->u[2]) * pr * v > 0.05f * nb) st->starve = 0u;
+        else if (++st->starve >= 48u) {
+            st->starve = 0u;
+            v *= 0.5f; J.xx *= 0.25f; J.xy *= 0.25f; J.yy *= 0.25f; st->rm *= 0.5f;
         }
         if (!(st->vo >= 0.0f && st->vo < 1e6f)) st->vo = 4.0f;       /* written so that NaN is caught too */
         if (!(v <= 3.0f * st->vo)) v = 3.0f * st->vo;
@@ -779,7 +870,7 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
 
     /* output: a line from the DC at the middle of the last block to this one, or the pieces around a step */
     n3_dc_par P = { st->px, st->py, fx - st->px, fy - st->py, NULL, NULL,
-                    N3_DC_SCALE * (1.0f - st->aix), N3_DC_SCALE * (1.0f + st->aix), N3_DC_SCALE * st->aiy, -1.0f };
+                    N3_DC_SCALE * (1.0f - st->aix), N3_DC_SCALE * (1.0f + st->aix), N3_DC_SCALE * st->aiy, -1.0f, 0u };
     /* click hold as in n3_iq_demod.h: product below (mean |I| + |Q|)^2 / 128, off below a mean of 10 codes. That
      * file compares |re| | |im| (bitwise or), 1.17 x the larger of the two on average, so 0.85 here. The mean is
      * 4 / pi x radius and has the same time constant, 256 blocks (1.1 ms): in a short fade the hold stays on. */
@@ -789,9 +880,9 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
     st->seed = 0u;
     if (st->env >= 10.0f) P.thr = st->env * st->env * (0.85f * N3_DC_SCALE * N3_DC_SCALE / 128.0f);
     n3_f16 dx[N3_DC_B], dy[N3_DC_B];
-    uint32_t to = st->rp + 32u, got;
+    uint32_t to = st->rp + 32u, got = 0u;
     if (end && to > end) to = end;
-    const uint32_t i0 = st->op + 32u - st->rp;
+    uint32_t i0 = st->op + 32u - st->rp;
     if (st->hold || here) {
         const uint32_t c = here ? 32u + (uint32_t)cut : N3_DC_B;
         if (st->hold) {
@@ -803,7 +894,32 @@ static inline uint32_t n3_dc_block(n3_iqdc_t *st, uint32_t end, int8_t *fm)
         }
         P.dx = dx + i0; P.dy = dy + i0;
     }
-    got = n3_dc_emit(st, to, i0, &P, fm);
+    /* A tip (72 samples) fills more than half of one block. Lift from the middle of the block before it, so that its front
+     * edge is in, to the end of the block: the burst starts 9 samples behind the tip. Not where the DC steps: there the
+     * radius is taken from the wrong centre. */
+    const uint32_t was = st->lift;
+    if (st->lift_on) {
+        const uint32_t low = pr < N3_DC_DIP * st->rm;
+        st->low = (uint8_t)(!low ? 0u : st->low <= N3_DC_DIP_MAX ? st->low + 1u : st->low);
+        if (pr < st->dmin * st->rm) st->dmin = pr / st->rm;
+        if (++st->dcnt >= 16u) {
+            st->dip += (st->dmin - st->dip) * 0.125f;
+            if (!(st->dip >= 0.0f && st->dip <= 1.0f)) st->dip = 1.0f;
+            st->weak = st->dip < (st->weak ? N3_DC_WEAK_OFF : N3_DC_WEAK_ON);
+            st->dcnt = 0u; st->dmin = 1.0f;
+        }
+        st->lift = st->weak && low && !here && st->low <= N3_DC_DIP_MAX;
+    }
+    if (st->lift) { P.lift = 1u; P.thr *= N3_DC_LIFT_G2; }
+    else if (was && i0 < 32u) {
+        const float thr = P.thr;
+        P.lift = 1u; P.thr = thr * N3_DC_LIFT_G2;
+        got = n3_dc_emit(st, to < st->rp ? to : st->rp, i0, &P, fm);
+        P.lift = 0u; P.thr = thr;
+        if (P.dx) { P.dx += 32u - i0; P.dy += 32u - i0; }
+        i0 = 32u;
+    }
+    if (st->op < to) got += n3_dc_emit(st, to, i0, &P, fm + got);
     st->px = fx; st->py = fy; st->hold = 0u;
 
     if (here) {
@@ -854,9 +970,11 @@ static inline uint32_t n3_iqdc_push(n3_iqdc_t *st, const int8_t *iq, uint32_t n,
         if (t > n) t = n;
         int8_t *di = st->xi + st->wp, *dq = st->xq + st->wp;
 #if defined(N3_DC_NEON)
-        for (; i + 16u <= t; i += 16u) {
-            const int8x16x2_t s = vld2q_s8(iq + 2u * i);
-            vst1q_s8(di + i, s.val[0]); vst1q_s8(dq + i, s.val[1]);
+        for (; i + 64u <= t; i += 64u) {
+            const int8x16x2_t a = vld2q_s8(iq + 2u * i), b = vld2q_s8(iq + 2u * i + 32u);
+            const int8x16x2_t c = vld2q_s8(iq + 2u * i + 64u), d = vld2q_s8(iq + 2u * i + 96u);
+            vst1q_s8(di + i, a.val[0]); vst1q_s8(di + i + 16u, b.val[0]); vst1q_s8(di + i + 32u, c.val[0]); vst1q_s8(di + i + 48u, d.val[0]);
+            vst1q_s8(dq + i, a.val[1]); vst1q_s8(dq + i + 16u, b.val[1]); vst1q_s8(dq + i + 32u, c.val[1]); vst1q_s8(dq + i + 48u, d.val[1]);
         }
 #endif
         for (; i < t; i++) { di[i] = iq[2u * i]; dq[i] = iq[2u * i + 1u]; }
@@ -887,7 +1005,7 @@ static inline uint32_t n3_iqdc_flush(n3_iqdc_t *st, int8_t *fm)
     }
     while (st->op < end) got += n3_dc_block(st, end, fm + got);
     st->wp = st->op = st->rp = N3_DC_B; st->kn = 1u;
-    st->hold = 1u; st->hcut = 0u; st->hx = st->cx; st->hy = st->cy; st->back = 0u;
+    st->hold = 1u; st->hcut = 0u; st->hx = st->cx; st->hy = st->cy; st->back = 0u; st->low = st->lift = 0u;
     for (uint32_t i = 0u; i < 5u; i++) st->u[i] = 0.0f;
     return got;
 }

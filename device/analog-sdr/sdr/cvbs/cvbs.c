@@ -503,7 +503,7 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
         double pred = cvbs_gt(d, j->lo + i);
         if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; continue; }
         j->st[i] = (signed char)cvbs_measure(d, j->v, pred, j->win, &j->e[i], &j->tp[i], &j->bl[i],
-                                             d->scr[sl & (NSL - 1)].raw);
+                                             d->scr[sl & (NSL - 1)].fm);
     }
 }
 

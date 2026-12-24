@@ -382,16 +382,21 @@ static u64 thread_cpu_us(void)
 /* Once per loop of a FIFO decoder thread: normal scheduling (at its nice value) while it is over its
  * real-time budget. See sdr/n3_rt_budget.h. */
 static volatile u32 g_rt_drops = 0u;
+static u32 g_rt_drops_of[N3_RT_IDS];   /* the same per thread, [perf] rtd= */
+static u64 g_rt_cpu_us[N3_RT_IDS];     /* CPU time of each thread at its last check, [perf] cpu%= */
 static void rt_check(n3_rt_budget *b, int prio)
 {
     const u64 t = now_us();
     if (!n3_rt_budget_due(b, t)) return;
-    const int r = n3_rt_budget_tick(b, t, thread_cpu_us());
+    const u64 cpu = thread_cpu_us();
+    __atomic_store_n(&g_rt_cpu_us[b->id], cpu, __ATOMIC_RELAXED);
+    const int r = n3_rt_budget_tick(b, t, cpu);
     if (r > 0) set_rt_fifo(prio);
     if (r < 0) {
         int p = 0;
         sc6(SYS_sched_setscheduler, 0, 0u /* SCHED_OTHER */ | 0x40000000u, (u64)&p, 0, 0, 0);
         __atomic_add_fetch(&g_rt_drops, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_rt_drops_of[b->id], 1u, __ATOMIC_RELAXED);
     }
 }
 
@@ -1356,13 +1361,20 @@ static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on th
  * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
  * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
  * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
- * splits in two, never three (§11.5, §40.1). */
+ * splits in two, never three (§11.5, §40.1).
+ * exp_di_par: the deinterlacer (di_us, 3.4 ms a field on the decode thread alone) shares its rows with the parfor
+ * helpers. Same bytes for any split. It takes load off the one thread that runs out of real-time budget (rtdrop).
+ * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
+#define PATH_EXP_DI_PAR        ODJI_DIR "/exp_di_par"
+#define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 /* exp_iq_dc: FM detector with DC tracking (n3_iq_dc.h) for the coherent I/Q of 10 MHz QUAD instead of n3_iq_demod.h.
  * Checked offline only. Needs half-precision vectors; never used for the 20 MHz pair stream. */
 #define PATH_EXP_IQ_DC         ODJI_DIR "/exp_iq_dc"
 static int g_strips8       = 0;
+static int g_di_par        = 0;
+static int g_old_rt        = 0;
 static int g_iq_dc         = 0;       /* exp_iq_dc is there and the CPU has FP16 */
 static int g_iq_dc_perf    = 0;       /* exp_iq_dc is there: [perf] shows the stage */
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
@@ -1850,10 +1862,21 @@ static void native_geom(int *rows, int *frame_h, unsigned *fmt)
 
 /* cvbs_render_native_rows, timed: the deinterlace (weave / adaptive / ELA / bob) and copy of finished field rows
  * into the SHM3 slot. Summed into g_di_us_acc for the [perf] line (di_us, per field). Decode worker only. */
+static void parfor_dispatch(int, cvbs_slice_fn, void *);
+typedef struct { u32 *dst; int r0; } native_job_t;
+/* Rows [i0, i1) of the job, any thread: a row reads finished fields only and writes itself only. */
+static void native_slice(int i0, int i1, int slice, void *ctx)
+{
+    const native_job_t *j = (const native_job_t *)ctx;
+    (void)slice;
+    cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);
+}
 static void render_native_timed(u32 *dst, int r0, int r1)
 {
     const u64 t0 = now_us();
-    cvbs_render_native_rows(g_cv, dst, (int)SHM3_MAX_W, r0, r1);
+    native_job_t j = { dst, r0 };
+    if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);   /* returns when every row is written */
+    else                     native_slice(0, r1 - r0, 0, &j);
     g_di_us_acc += now_us() - t0;
 }
 
@@ -3808,6 +3831,9 @@ static u32 g_iq_hold;                              /* (+127, -128) samples at th
                                                     * marker run or signal is decided by what follows */
 static u8  g_iq_odd, g_iq_odd_n;                   /* an I byte whose Q is in the next push */
 static u8  g_iq_fm[IQ_FM_TILE + N3_DC_HOLD_MAX] __attribute__((aligned(64)));
+/* exp_iq_lift, only with exp_iq_dc: FIR taps that lift weak sync tips at the edge of the radio's channel filter. Offline:
+ * fewer lost lines on weak recordings, up to 13 % more luma error where an echo puts a dip into the picture. */
+#define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"
 static n3_iqdc_t g_iq_dcs;
 #define IQ_DC_ACTIVE()  (g_iq_dc && g_rf_bw == 4u)   /* for I/Q: 10 MHz I/Q is always QUAD */
 static int g_iq_dc_run;                            /* this epoch's I/Q goes through g_iq_dcs (bb_read_epoch) */
@@ -4098,6 +4124,7 @@ static void iq_demod_main(void)
     set_rt_fifo(38);          /* above the decode threads (30), below the USB3 reader (45) */
     n3_rt_budget rb;          /* 75 % drain, 120 ms bucket: the QUAD 10 MHz startup load stays real-time */
     n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_IQ_DRAIN_PCT, N3_RT_IQ_FULL_US);
+    rb.id = N3_RT_IQ;
     u64 rd = g_iq_rd;
     for (;;) {
         rt_check(&rb, 38);
@@ -4510,7 +4537,8 @@ static void par_run_rows(int total, u32 nhelp, u32 id, cvbs_slice_fn fn, void *c
         fn(y0, y1, (int)id, ctx);
         return;
     }
-    for (;;) {
+    int left = id == 0u && !g_old_rt ? n3_parfor_caller_max(total) : total;   /* the helpers always finish the rest */
+    for (; left > 0; left -= N3_PARFOR_BATCH) {
         const int y = __atomic_fetch_add(&g_par_next, N3_PARFOR_BATCH, __ATOMIC_RELAXED);
         if (y >= total) return;
         const int end = y + N3_PARFOR_BATCH;
@@ -4525,6 +4553,7 @@ static void par_helper_loop(int id)
     set_rt_fifo(30);
     n3_rt_budget rb;
     n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    rb.id = N3_RT_HELP0 + id;
     u32 seen = 0u;
     for (;;) {
         rt_check(&rb, 30);
@@ -4815,7 +4844,10 @@ static void demod_worker_main(void)
     set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
-    n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    if (g_old_rt) n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    else          n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_DEC_DRAIN_PCT, N3_RT_DEC_FULL_US);
+    rb.id = N3_RT_DEC;
+    u64 p_cpu[N3_RT_IDS] = { 0ULL }, p_cpu_wall = now_us();   /* at the last [perf] line */
 
     for (;;) {
         rt_check(&rb, 30);
@@ -4987,7 +5019,7 @@ static void demod_worker_main(void)
             field_poor = 0;
 
             if (++p_fields >= 128u) {
-                char pb[832], *pp = pb;   /* ~560 B typical, up to ~50 more with exp_iq_dc */
+                char pb[832], *pp = pb;   /* ~600 B typical, up to ~50 more with exp_iq_dc */
                 __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
@@ -5032,6 +5064,17 @@ static void demod_worker_main(void)
                 if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the 20 MHz rules v2 are sent */
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
+                /* decode thread, helper 1, helper 2, I/Q thread: real time given up (since start), CPU since the last line */
+                pp = buf_str(pp, " rtd=");
+                for (int i = 0; i < N3_RT_IDS; i++) { if (i) *pp++ = ','; pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops_of[i], __ATOMIC_RELAXED)); }
+                pp = buf_str(pp, " cpu%=");
+                for (int i = 0; i < N3_RT_IDS; i++) {
+                    const u64 cpu = __atomic_load_n(&g_rt_cpu_us[i], __ATOMIC_RELAXED);
+                    if (i) *pp++ = ',';
+                    pp = buf_u64(pp, r1 > p_cpu_wall ? (cpu - p_cpu[i]) * 100u / (r1 - p_cpu_wall) : 0ULL);
+                    p_cpu[i] = cpu;
+                }
+                p_cpu_wall = r1;
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
                 pp = buf_str(pp, " freeze_max_ms="); pp = buf_u64(pp, (u64)fz.longest_ms);
                 pp = buf_str(pp, " restarts="); pp = buf_u64(pp, (u64)fz.restarts);
@@ -5471,12 +5514,16 @@ int c_main(int argc, char **argv)
     /* Bench opt-ins (before the decode threads start: they read g_dec_cpus once). */
     g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
+    g_di_par = path_exists(PATH_EXP_DI_PAR) ? 1 : 0;
+    g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);
     g_iq_dc_perf = path_exists(PATH_EXP_IQ_DC) ? 1 : 0;
     g_iq_dc = g_iq_dc_perf && cpu_has_fp16();
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
     if (g_iq_dc_perf) out_str(g_iq_dc ? "[sdr] " PATH_EXP_IQ_DC ": FM detector with DC tracking for 10 MHz QUAD\n"
                                       : "[sdr] " PATH_EXP_IQ_DC ": ignored, no half-precision vectors\n");
+    if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
+    if (g_di_par) out_str("[sdr] " PATH_EXP_DI_PAR ": deinterlacer rows shared with the decode helpers\n");
     if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
@@ -5564,6 +5611,8 @@ int c_main(int argc, char **argv)
     shm_share_start();
     lock_hot_memory();
     log_use_ring(&g_log_usb);   /* in use once aux_worker_main runs (g_aux_ok) */
+    g_iq_dcs.lift_on = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);   /* before the I/Q thread starts */
+    if (g_iq_dcs.lift_on) out_str("[sdr] " PATH_EXP_IQ_LIFT ": weak sync tips lifted\n");
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;

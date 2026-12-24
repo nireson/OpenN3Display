@@ -32,9 +32,13 @@ static inline double prof_now(void) { struct timespec t; clock_gettime(CLOCK_THR
 #define XB       64                  /* pixels kept before the active window (the burst runs through the chroma path) */
 #define PXO      (XB + 4)            /* index of pixel 0 in px[] (4 more for the filters) */
 #define PX_N     (PXO + CVBS_W + 8)  /* line on the 640-px grid: px[PXO + x], x = -XB-4 .. 647 */
+#define PX_PAD   8                   /* zeros after a line: the renderer's last vector reads them, no result uses them */
 
 typedef struct {
-    float   px[PX_N];                /* composite on the line-locked pixel grid (same offset from the H edge on all lines) */
+    float   px[PX_N + PX_PAD];       /* composite on the line-locked pixel grid (same offset from the H edge on all lines) */
+#if defined(__aarch64__)
+    uint16_t hx[PX_N + PX_PAD];      /* the same in IEEE half precision: the renderer (cfg.fp16) reads each line three times */
+#endif
     float   bre, bim;                /* burst phasor (absolute carrier phase) */
     float   porch_amp;               /* post-burst subcarrier amplitude */
     float   nre, nim;                /* post-burst phasor, like bre / bim */
@@ -53,6 +57,7 @@ typedef struct {                     /* per-slice line scratch */
     int8_t   fm[LRAW];
     int16_t  iq[2][LRAW];
     uint16_t hraw[LRAW + 8];   /* half-precision input (cfg.fp16 load path) */
+    uint16_t hln[PX_N + PX_PAD];    /* a despiked line in half precision */
     uint32_t ae_hist[AE_BINS]; /* per-slice active luma histogram, 1/31 of white per bin (up to 2x white) */
 } cvbs_scr_t;
 
@@ -128,6 +133,9 @@ struct cvbs {
     float   bp[3];                    /* chroma band-pass on the pixel grid: centre, +-1, +-2 */
     float   mk[4];                    /* comb match: subcarrier notch, then 3-px mean (7 taps: centre .. +-3) */
     float   lo_c[PX_N], lo_s[PX_N];   /* cos / sin (dth * x), x = j - PXO: carrier phase past pixel 0 */
+#if defined(__aarch64__)
+    uint16_t lo_ch[PX_N], lo_sh[PX_N];   /* the same in IEEE half precision */
+#endif
     double  pp, th0, dth, lo_gb;      /* pixel pitch (samples); carrier phase of pixel 0 past the H edge; per pixel;
                                          line length the tables were made for */
     int16_t sine[256];
@@ -200,7 +208,8 @@ void   cvbs_grid_fit(cvbs_t *d);
 void   cvbs_coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end);
 int    cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried);
 int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
-                    float *x);   /* x: LRAW scratch */
+                    int8_t *x);  /* x: LRAW scratch */
+int    cvbs_kth_s8(const int8_t *a, int n, int k);           /* k-th smallest of n <= 160; a readable to the next 16 */
 void   cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v);
 enum { VSYNC_GRID, VSYNC_BLANKING, VSYNC_RAW_BLANKING };
 int    cvbs_vsync_at_level(cvbs_t *d, const cvbs_view_t *v, int64_t lam0,
@@ -214,6 +223,7 @@ void   cvbs_set_std(cvbs_t *d, const cvbs_std_t *s);
 /* cvbs_line.c */
 void   cvbs_line_init(cvbs_t *d);
 void   cvbs_line_grid(cvbs_t *d);
+void   cvbs_carrier_row(double dth, float *c, float *s);     /* cos / sin (dth * (j - PXO)), j = 0 .. PX_N - 1 */
 void   cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc);
 void   cvbs_line_chroma_ref(cvbs_t *d, int64_t lam, cvbs_rowc_t *rc);
 void   cvbs_line_flag_ahead(cvbs_t *d, int64_t lam);

@@ -9,8 +9,8 @@
  *   with three threads on mask 6u).
  * - Rows: below N3_PARFOR_MIN_ROWS the caller runs alone (the futex wake costs more than it saves); from there on
  *   every core of the mask participates. With coherent QUAD and three cores, the workers claim small batches
- *   as they finish. Otherwise each gets a fixed slice. Until v0.6.3 two helpers needed >= 45 rows, so the
- *   30-row strips of an 8-strip NTSC field ran on two threads (ANALOG_RESEARCH §40.2).
+ *   as they finish, the caller at most a third of the rows. Otherwise each gets a fixed slice. Until v0.6.3 two
+ *   helpers needed >= 45 rows, so the 30-row strips of an 8-strip NTSC field ran on two threads (ANALOG_RESEARCH §40.2).
  * - The decoder gives the same bytes for any split (sdr/cvbs/test_cvbs_quality.c, parfor_reversed / parfor_tiny),
  *   so none of this changes a pixel.
  */
@@ -45,6 +45,13 @@ static inline void n3_parfor_slice(int rows, uint32_t nhelp, uint32_t t, int *y0
     const int n = (int)nhelp + 1;
     *y0 = (rows * (int)t) / n;
     *y1 = (rows * ((int)t + 1)) / n;
+}
+
+/* Shared rows: the most the caller takes. It also runs the serial parts and the deinterlacer, so a larger share puts it
+ * over its real-time budget (n3_rt_budget.h) and it drops to normal scheduling. The helpers have the room. */
+static inline int n3_parfor_caller_max(int rows)
+{
+    return rows / 3;
 }
 
 #endif /* N3_PARFOR_PLAN_H */

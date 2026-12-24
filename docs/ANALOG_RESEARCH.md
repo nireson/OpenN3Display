@@ -2786,11 +2786,12 @@ Two runs per version were planned; the second pair was not done.
 | Wait before decode, `chroma_smooth=1` | 18 to 23 ms | 12 to 15 ms | 8 to 22 ms |
 | Decode, `chroma_smooth=1` / `0` | 14.3 / 13.2 ms | 13.6 / 11.6 ms | 13 / 10 ms |
 | Frames a second, `1` / `0` | 56.7 / 60.1 | 57.7 / 59.3 | 57 / 59.6 |
-| Loss of real-time priority (`rtdrop`) | about every 30 s | **about every 5 s** | rare |
+| Loss of real-time priority (`rtdrop`) | every 8 to 13 s | **every 1.3 to 1.4 s** | every 5 to 18 s |
 
 - **No holes** in any recording, in DUAL after a live switch neither, so the DUAL losses of §41.6 belong to snow.
 - **`chroma_smooth=1` costs frames in every mode.** These goggles had it on; the shipped default is 0.
-- **Open: `rtdrop` is worse with the new files in QUAD**, also with `chroma_smooth=0`. A decode or I/Q thread uses up its real-time budget and runs at normal priority for a moment. It cost no data here. Which thread it is was not found. Next step: the new daemon without the flag file, and the counter per thread.
+- **`rtdrop` is worse with the new files in QUAD**, also with `chroma_smooth=0`. A thread uses up its real-time budget and runs at normal priority for a moment. It cost no data here. Cause and fix: §44. (Corrected: this section first said every 30 s and every 5 s. The figures above are counted from all `[perf]` lines, 128 fields each.)
+- **Fewer frames reach the screen than `fps=` says** (found later in the same logs, §44.2).
 - Decode in QUAD is still above the ceiling of about 10.5 ms a field.
 
 **Idea, not tested: the sync pulses sit on the edge of the receive filter.** In the weak recordings the carrier is 10 to 18 dB weaker at the sync frequency (about 5 MHz below the channel) than in the picture; at close range it was 1 to 3 dB. The decoder's `carrier_khz` had moved from about +200 to about -350 kHz between the two, which is towards the edge `[ASSUMPTION]`: that this causes the torn sync at low signal was not checked. It would hurt all modes. The test is `set-finetune -1` against `0`, in DUAL and QUAD, on a weak signal. If it helps, the automatic fine-tune (now a placeholder, `fine_tune=auto` means 0) is worth building.
@@ -2840,3 +2841,68 @@ With every fix off, the 649 stored cases of the golden corpus and the 11 picture
 ### 43.5 Rejected
 
 Weaker horizontal smoothing (its gain was mostly noise), more than 8 bits for four antennas, full colour correction as a default, a weaker pull on the antenna weights, a faster reaction to the colour burst.
+
+---
+
+## 44. Real-time drops, shown frames and decode cost (2026-12-23, PC only)
+
+**Nothing in this section ran on goggles.** Branch `test/quad-gain-video`. It starts from the logs of §41.10 (795 `[perf]` lines, `[LIVE]`) and two separate scheduler models that run the daemon's own budget code (`[MODEL]`). Work files: `C:\Development\OpenN3Display-quad-research-2026-12`, `realtime_2026-12-23` (not in git).
+
+### 44.1 Which thread loses real time
+
+- **The decode thread, in every mode** `[MODEL]`. Besides its share of the rows it does all serial steps and the deinterlacer. It needs about 66 % of a core in DUAL, just over its limit of 65 %, and 82 to 88 % in the new QUAD, because with shared rows (§41.7) it also claims rows the helpers would have taken.
+- **Not the I/Q thread.** Its backlog is 64 KB in lines with and without a drop `[LIVE]`. If it lost real time the model gives 220 KB or more.
+- **Why DUAL stays slow for seconds after a drop:** it still needs about 63 % then, so the 200 ms bucket drains at 2 % and takes 5 to 10 s.
+- Not proven until `rtd=` (§44.3) is read on goggles: the old logs have one counter for all threads.
+
+### 44.2 The screen gets fewer frames than `fps=` says
+
+`fps=` in `[perf]` counts decoded frames. `fps=` in the renderer's `shm3:` line counts shown ones. The last 18 to 21 `shm3:` lines of each session, some of them during recordings `[LIVE]`:
+
+| Sessions | Shown frames a second, median | `scale_us`, median |
+|---|---|---|
+| Shipped, ending in QUAD (P0, S1, S2, C2, WS1, WS2) | 52 to 55 | 5 to 13 ms |
+| New, ending in QUAD (N1, N2, C1, WN1, WN2) | 42 to 53 | 6 to 15 ms |
+| Ending in DUAL, in motion (MN1, MS1) | 39 to 51 | 12 to 16 ms |
+
+A healthy renderer shows 60 with `scale_us` near 2 ms. Its two scaling helpers run on Cores 1-2 at normal priority and wait behind the decode threads. **So ending the drops is not enough by itself:** a decode thread that never drops leaves the helpers less time. Less decode work is what helps.
+
+### 44.3 What changed
+
+| Change | State | Effect on the PC |
+|---|---|---|
+| Decode thread's limit 75 % / 120 ms (was 65 % / 200 ms) | on | Worst second 883 ms of real time in 3,000 random loads, rule: under 900. The 120 ms is needed: 75 % with 200 ms reaches 960 |
+| Decode thread takes at most a third of the shared rows (coherent QUAD) | on | Both together: no drops. Either one alone still drops in QUAD |
+| Cheaper decoder: despiker skips clean blocks, half-precision row renderer, integer H-sync measurement, vector carrier table | on | 23 to 38 % less work a field. **Same bytes** in 210 fields of emulated ARM with FP16 |
+| Cheaper detector (`exp_iq_dc`): most step fits end early | on | 11 to 14 % fewer cycles. Same bytes in 22.3 million samples. Not a proof: with DC steps every 60 to 300 samples it misses about 1 in 10,000 |
+| `[perf]` `rtd=` and `cpu%=`: decode thread, helper 1, helper 2, I/Q | on | - |
+| `exp_di_par`: deinterlacer on three threads | opt-in | Same bytes |
+| `exp_iq_lift`: lifts weak sync tips (§44.4) | opt-in, needs `exp_iq_dc` | Refused lines on weak recordings 20 to 16 % and 21 to 14 % |
+| `exp_old_rt`: the old limits | opt-in | For comparison only |
+
+All `exp_*` files go in `/data/local/tmp/odji/` and are read once at start. `iqdcfit` now counts full fits only and cannot be compared with older logs. `exp_di_par` must stay the only place that shares the deinterlacer rows: a second one inside the decoder would start a job while another is running.
+
+Second model, shown frames a second at three renderer costs (low / fitted / high), 12 runs of 40 s for each `[MODEL]`:
+
+| Decode work saved | Limits | QUAD, `chroma_smooth=0` | QUAD, `=1` | DUAL, `=1` | QUAD drops a minute, `0` / `1` |
+|---|---|---|---|---|---|
+| none | old | 57 / 54 / 51 | 54 / 50 / 48 | 57 / 57 / 55 | 28 / 29 |
+| none | new | 60 / 53 / 48 | **45 / 40 / 36** | 60 / 60 / 56 | 0 / 0 |
+| half of the estimate | new | 60 / 60 / 57 | 60 / 55 / 49 | 60 / 60 / 60 | 0 / 0 |
+| half of the estimate | new + `exp_di_par` | 60 / 60 / 60 | 60 / 60 / 55 | 60 / 60 / 60 | 0 / 0 |
+| all of the estimate | new | **60 / 60 / 60** | **60 / 60 / 59** | 60 / 60 / 60 | 0 / 0 |
+
+- **The new limits without the cheaper decoder would show fewer frames** with `chroma_smooth=1`. The two belong together.
+- **How much of the saving arrives on the goggles decides the result.** Live CPU use is nearly twice the modelled instruction count, so the saving can differ either way. If it is only half, `exp_di_par` is needed too.
+- `exp_helper_cores` `3 3` gives 52 to 60 in every case: it helps the old decoder with `chroma_smooth=1` and is worse with the new one.
+
+### 44.4 Why QUAD held sync less often on a weak signal
+
+- **The radio's 10 MHz channel filter cuts into the sync tips** `[OFFLINE]`. In the weak recordings the tips sat at -5.2 to -5.26 MHz, where the filter takes 13 to 17 dB off; in the strong ones at -4.75 to -4.88. All four antennas dip along the same curve, so it is not an echo.
+- **QUAD is not worse than DUAL on the same samples:** 9.0 and 11.3 % lost lines against 9.9 to 18.2 %. The live 87-95 against 95-97 % (§41.10) rests on four single readings a mode.
+- **`set-finetune -1` moves the tips into the flat part of the filter.** Model: 0 to 100 % of the lines at 10 to 19 dB, for at most 0.2 dB of picture. A transmitter that already sits high could lose detail in white areas. No new code; this is the first thing to test.
+- `exp_iq_lift` treats the same fault in software, but adds up to 13 % brightness error where an echo puts a dip into the picture. Only worth a test if the fine-tune helps and cannot be used.
+
+### 44.5 Rejected
+
+Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 75 % with the old 200 ms bucket, deinterlacer rows shared inside the decoder.
