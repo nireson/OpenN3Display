@@ -786,6 +786,25 @@ int main(void) { sigma = 2.0; amp[1] = 20; dci[1] = 30; make(2048L * 40);
     assert all(j["peak"] >= 60 and j["clip"] < 0.01 for j in out)      # the scale is found again in the same job
 
 
+@pytest.mark.parametrize("change", ["dci[2] = 30; dcq[2] = -30;", "nz[2] = 1;"])
+def test_a_chain_that_comes_back_does_not_use_what_was_known_before(tmp_path: Path, change: str) -> None:
+    """ANT2 is left out while its DC (weak carrier, DC far outside the circle) or its noise changes. The first job with it
+    again must have its DC right and its full weight."""
+    body = r"""
+int main(void) { for (int c = 0; c < 4; c++) amp[c] = 8; sigma = 0.7; nz[2] = @NOISE@; make(2048L * 220);
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
+    for (int j = 0; j < 220; j++) (void)quad_pi_probe(ring + 4096L * j, 2048u,
+        QUAD_PI_IQ | QUAD_PI_SLOW | (j ? 0u : QUAD_PI_COLD) | (j < 20 ? 0u : 0x40u));
+    @CHANGE@ make(2048L * 6);
+    for (int j = 0; j < 6; j++) job(2048L * j, 2048u, QUAD_PI_IQ);
+    return 0; }"""
+    dc = 30 if "dci" in change else 0
+    out = _run(tmp_path, body.replace("@NOISE@", "1" if dc else "8").replace("@CHANGE@", change))
+    for j in out:
+        assert abs(j["dc"][2] - dc) <= 1 and abs(j["dc"][6] + dc) <= 1, j
+        assert j["eff"] > 0.95, j
+
+
 def test_nothing_received_gives_no_weight_to_a_chain_left_out(tmp_path: Path) -> None:
     """Without a difference between the probes the weights stay as they start: equal on the chains in use only."""
     body = r"""
