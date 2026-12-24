@@ -101,7 +101,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 ### Recording (DVR)
 
 - **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip) or *AVI*.
-- **The Clips tile** replays the newest clips on the goggles in real time, and the app copies the last one to the PC.
+- **The Clips tile** replays the newest clips on the goggles, and the app copies the last one to the PC.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>
@@ -114,7 +114,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range or with PAL ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
-- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in several threads straight to NV12, in real time.
+- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in software: 1080p clips play at the right speed by leaving pictures out, so they are not smooth (new, not yet timed on the goggles).
 - **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
 - **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
 

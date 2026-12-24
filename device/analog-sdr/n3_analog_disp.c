@@ -2284,19 +2284,19 @@ int main(int argc, char **argv)
             n3_lcd_enable(0); /* a clip plays at the stock 60 Hz */
             if (n3_lcd_quiet()) { usleep(1000); continue; }
             const uint64_t now = now_us();
-            if (now < next_frame) {
-                const uint64_t wait = next_frame - now;
+            replay_log(&player, now, 0);
+            if (now < player.due) {
+                const uint64_t wait = player.due - now;
                 usleep(wait < 5000 ? (useconds_t)wait : 5000);
                 continue;
             }
-            /* Behind the clip's clock: decode, don't draw (issue #46, replay_pace in n3_play.h). */
-            const int show = replay_pace(now, &next_frame, replay_period, &replay_dropped);
+            /* Behind the clip's clock: don't draw, or go on at a later key picture (replay_pace in n3_play.h). */
+            const int show = replay_pace(&player, now);
             if (show && pending_slot < 0) pending_slot = next_surface(surf_seq++);
             ui_banner(&ui, "Playing a clip | Any key: live picture");
             const play_overlay banner = { play_ui_on_row, ui_compose, &ui };
-            unsigned delay = 0;
             const int got = replay_frame(&player, show, work_canvas, show ? ion_va[pending_slot] : NULL,
-                                         DISP_STRIDE, &banner, &delay);
+                                         DISP_STRIDE, &banner);
             if (!got) {
                 end_replay();
                 staged.gen = 0;
@@ -2306,8 +2306,6 @@ int main(int argc, char **argv)
                 blit_max = work_max = 0;
                 continue;
             }
-            next_frame += delay;
-            replay_period = delay;
             if (!show) continue;
             /* MP4 is already in the surface at 1920x1080 with the banner; AVI is 640x360. */
             if (got == 1) render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);

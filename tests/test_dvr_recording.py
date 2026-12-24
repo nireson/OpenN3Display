@@ -105,12 +105,61 @@ def test_format_label_names_one_format() -> None:
     assert '"MP4 CLEAN / AVI"' not in _source("n3_analog_disp.c")
 
 
+HALF = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "n3_scale_yuv.h"
+static uint8_t frame[480 * 1280], half[240 * 1280], a[1920 * 1620], b[1920 * 1620];
+int main(void)
+{
+    static cubic_geometry g[2];
+    static cubic_rows c[2];
+    for (int y = 0; y < 480; y++) for (int x = 0; x < 1280; x++) frame[y * 1280 + x] = (uint8_t)(20 + y * 210 / 480);
+    for (int y = 0; y < 240; y++) memcpy(half + y * 1280, frame + 2 * y * 1280, 1280);
+    for (int i = 0; i < 2; i++) { g[i].vlinear = 1; cubic_setup(&g[i], i ? 240 : 480, 1, i, 0); cubic_cache_reset(&c[i]); }
+    cubic_render_rows(&g[0], &c[0], frame, 1280, a, 1920, 0, 1080, NULL, NULL);
+    cubic_render_rows(&g[1], &c[1], half, 1280, b, 1920, 0, 1080, NULL, NULL);
+    for (int y = 4; y < 1076; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("luma row %d: %d %d\n", y, a[y * 1920 + 900], b[y * 1920 + 900]); return 1; }
+    for (int y = 1082; y < 1618; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("chroma row %d\n", y); return 1; }
+    return 0;
+}
+"""
+
+
+def test_half_the_lines_sit_where_the_whole_frame_has_them(tmp_path: Path) -> None:
+    """Behind, the recorder takes a frame's even lines as a field: the picture must not move up or down."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    (tmp_path / "half.c").write_text(HALF, encoding="utf-8")
+    subprocess.run([compiler, "-O2", "-I", str(SDR), str(tmp_path / "half.c"), "-o", str(tmp_path / "half.exe")],
+                   check=True, timeout=60)
+    run = subprocess.run([str(tmp_path / "half.exe")], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout
+
+
+def test_recorder_threads_share_the_rows_and_report() -> None:
+    """The owner's clip lost 16 % of its pictures, all while whole frames (Low Latency off) were recorded."""
+    avc = _source("n3_avc.h")
+    render, run = _function(avc, "avc_render"), _function(avc, "avc_run")
+    # no picture waits for the fixed share of the helper with the least CPU time (test_tail_workers.py: same bytes)
+    assert "render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);" in render
+    assert 'cap.raws.whole = access(DVR_DIR "no_avc_light", F_OK) == 0;' in run
+    assert run.index("avc_log(now, submitted);") < run.index("avc_raw_head(&cap.raws)")
+    line = _function(avc, "avc_log")
+    for field in ("taken=", "submitted=", "written=", "lost=", "full=", "late=", "half=", "queue=", "scale_us=", "cpu=",
+                  "enc_wait_ms=", "write_max_us="):
+        assert field in line, field
+    # still background work: no real-time class, never core 0
+    assert "SCHED_FIFO" not in avc and "setpriority(PRIO_PROCESS, 0, 8)" in run and "for (int i = 1; i <= 3; ++i)" in run
+
+
 def test_mp4_replay_keeps_real_time_speed() -> None:
     """Issue #46: 1080p60 MP4 clips replayed at ~20 fps (1/3 speed) on one A55 core."""
     play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")
     # Frame threads by name through an AVDictionary (no AVCodecContext offsets); without
     # av_dict_set the decoder still opens, single-threaded.
-    opened = _function(play, "h264_open")
+    opened = _function(play, "h264_start")
     assert '"av_dict_set"' in opened and '"av_dict_free"' in opened
     assert '"threads", REPLAY_DECODE_THREADS' in opened and '"thread_type", "frame"' in opened
     assert "threaded ? &opts : NULL" in opened
@@ -130,9 +179,21 @@ def test_mp4_replay_keeps_real_time_speed() -> None:
     assert "vst2q_u8" in _function(play, "play_uv_row")
     # The loop draws only pictures that are on time and leaves AVI on its 640x360 path.
     loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
-    pace = loop.index("replay_pace(now, &next_frame, replay_period, &replay_dropped)")
+    pace = loop.index("replay_pace(&player, now)")
     assert pace < loop.index("replay_frame(&player, show,") < loop.index("if (!show) continue;")
     assert "if (got == 1) render_nv12(work_canvas" in loop
     assert loop.index('ui_banner(&ui, "Playing a clip') < loop.index("replay_frame(")
     assert "usleep(5000); continue;" not in loop
-    assert "replay_dropped = replay_period = 0;" in _function(_source("n3_dvr.h"), "dvr_collect")
+    assert "player.due = now_us();" in _function(_source("n3_dvr.h"), "dvr_collect")
+    # Measured on every replay: a line every 2 s and one for the whole clip.
+    assert loop.index("replay_log(&player, now, 0);") < loop.index("if (now < player.due)")
+    end = _function(_source("n3_dvr.h"), "end_replay")
+    assert end.index("replay_log(&player, now_us(), 1);") < end.index("replay_close(&player);")
+
+
+def test_replay_decodes_without_deblocking_only_if_the_library_takes_it() -> None:
+    play = _source("n3_play.h")
+    start, opened = _function(play, "h264_start"), _function(play, "h264_open")
+    assert 'cheap = cheap && threaded && dict_set(&opts, "skip_loop_filter", "all", 0) >= 0;' in start
+    # Refused: a new decoder without the option.
+    assert opened.index("h264_start(1)") < opened.index("av.free_ctx(&av.ctx);") < opened.index("return h264_start(0);")
