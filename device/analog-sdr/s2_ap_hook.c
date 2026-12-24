@@ -145,7 +145,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define ODJI_IQ_STREAM_I8    1
 #define ODJI_IQ_STREAM_RAW   1   /* likewise (s2_usb3_ctl streamraw needs it): 1.1 KB of ITCM for 20 MHz with 2 or 4 antennas */
 #define ODJI_BENCH_CMDS      1   /* likewise: BENCH_TX and IQ_ARM_ONLY (s2_usb3_ctl bench, iqarm) and W32_BATCH, which never
-                                      * checked its length. In the N3 CP build it fits only with -DODJI_QUAD_PI */
+                                      * checked its length. Not with -DODJI_QUAD_OLD_WEIGHTS: that does not fit */
 #endif
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,4=15.36M,5=30.72M), a3=tap */
 #define CMD_RESTORE_DIGITAL  14u
@@ -2210,10 +2210,10 @@ static struct {
  * word 0 = [I0 Q0 I1 Q1] (RX0, RX1), word 1 = [I2 Q2 I3 Q3] (ANT2, ANT3). quad_pi_probe() reads it for both rates. */
 #include "s2_quad_pi.h"
 
-/* Which weights QUAD (mask 0x0f) runs with. 20 MHz always takes those of s2_quad_pi.h: in the model the weights below,
- * smoothed over ~17 ms, lost to one antenna at 20 MHz as soon as the antennas differed in strength. 10 MHz keeps the
- * weights below. The bench variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi) takes s2_quad_pi.h at 10 MHz too. */
-#ifdef ODJI_QUAD_PI
+/* Which weights QUAD (mask 0x0f) runs with: those of s2_quad_pi.h. The comparison build (-DODJI_QUAD_OLD_WEIGHTS,
+ * build_hooks.ps1 -OldQuad) keeps the weights of v0.6.2 and v0.6.3 below at 10 MHz: smoothed over ~17 ms, they do not
+ * follow a moving transmitter and do not turn a noisy antenna down. */
+#ifndef ODJI_QUAD_OLD_WEIGHTS
 #define QUAD_USES_PI(x2) 1
 #else
 #define QUAD_USES_PI(x2) (x2)
@@ -2244,7 +2244,7 @@ static __attribute__((noinline)) void mrc4_iq_weights(const uint32_t *src, uint3
     par[6] = g_mrc4.wr[1];
     par[7] = g_mrc4.wi[1];
 }
-#endif /* ODJI_QUAD_PI */
+#endif /* ODJI_QUAD_OLD_WEIGHTS */
 
 /* CP_OP_MRC4_IQ_15M and _30M parameters from seg[0][0] (s2_cp_offload.h): [0..3] = negated DC, [4..7] =
  * {Wr01, Wi01, Wr23, Wi23} in Q8, both as packed int16 lanes; [8..9] = the DC of a weighted pair, which only the
@@ -2489,7 +2489,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
             g_pi.w.nb = 0;
             g_pi.cold = 0u;     /* the reseed above asks for it */
-#ifndef ODJI_QUAD_PI
+#ifdef ODJI_QUAD_OLD_WEIGHTS
             g_mrc4.seeded = 0u;
 #endif
 #endif
@@ -2550,7 +2550,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     if (QUAD_USES_PI(x2)) {
                         init_mean_abs = quad_pi_probe(psrc, 256u, x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD);
                     }
-#ifndef ODJI_QUAD_PI
+#ifdef ODJI_QUAD_OLD_WEIGHTS
                     else init_mean_abs = quad_dc_probe(psrc, 256u, 1u);
 #endif
 #endif
@@ -2900,7 +2900,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                         qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed | (x2 ? QUAD_PI_X2 : 0u) |
                                             (iq_out ? QUAD_PI_IQ | ((flags >> 16) & QUAD_PI_SLOW) : 0u));
                     }
-#ifndef ODJI_QUAD_PI
+#ifdef ODJI_QUAD_OLD_WEIGHTS
                     else {
                         qma = quad_dc_probe(chunk_src, take, g_cp_need_reseed);
                         /* AGC gain steps move CH0 and CH1 together: keep smoothed MRC weights across gain steps. */

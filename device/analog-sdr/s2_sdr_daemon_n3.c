@@ -1423,15 +1423,15 @@ static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on th
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
 #define PATH_EXP_DI_PAR        ODJI_DIR "/exp_di_par"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
-/* exp_iq_dc: FM detector with DC tracking (n3_iq_dc.h) for the coherent I/Q of 10 MHz QUAD instead of n3_iq_demod.h.
- * Needs half-precision vectors. At 20 MHz this file changes nothing: the detector runs there whenever exp_bw5_mrc or
- * exp_bw5_4r is in use (IQ_DC_ACTIVE). */
-#define PATH_EXP_IQ_DC         ODJI_DIR "/exp_iq_dc"
+/* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
+ * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
+ * whenever exp_bw5_mrc or exp_bw5_4r is in use (IQ_DC_ACTIVE). */
+#define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
 static int g_di_par        = 0;
 static int g_old_rt        = 0;
-static int g_iq_dc         = 0;       /* exp_iq_dc is there and the CPU has FP16 */
-static int g_iq_dc_perf    = 0;       /* exp_iq_dc is there: [perf] shows the stage */
+static int g_iq_dc         = 0;       /* the CPU has FP16 and no_iq_dc is not there */
+static int g_iq_lift       = 0;       /* exp_iq_lift is there */
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
@@ -4038,7 +4038,7 @@ static void bb_ring_put(const u8 *src, u32 n)
  * marker bytes; the filter restarts after each run. */
 #define FM_FLG_IQ_OUT    (1u << 17)
 #define FM_FLG_A55_DC    (1u << 18)   /* n3_iq_dc.h runs here: the weights of s2_quad_pi.h (20 MHz on 2 or 4 antennas,
-                                       * and the bench hook at 10 MHz) then leave DC steps to it. Else not read. */
+                                       * and 10 MHz QUAD) then leave DC steps to it. Hooks up to v0.6.3 do not read it. */
 #include "n3_iq_dc.h"        /* detector with DC tracking, in place of n3_iq_demod_block */
 #define IQ_FILL_RUN      32u                       /* samples: shorter runs of (+127, -128) are signal */
 #define IQ_FM_TILE       16384u                    /* FM bytes per n3_iq_demod_block call (32 KiB of I/Q) */
@@ -4050,11 +4050,11 @@ static u32 g_iq_hold;                              /* (+127, -128) samples at th
                                                     * marker run or signal is decided by what follows */
 static u8  g_iq_odd, g_iq_odd_n;                   /* an I byte whose Q is in the next push */
 static u8  g_iq_fm[IQ_FM_TILE + N3_DC_HOLD_MAX] __attribute__((aligned(64)));
-/* exp_iq_lift, only with exp_iq_dc: FIR taps that lift weak sync tips at the edge of the radio's channel filter. Offline:
+/* exp_iq_lift, 10 MHz only: FIR taps that lift weak sync tips at the edge of the radio's 10 MHz filter. Offline:
  * fewer lost lines on weak recordings, up to 13 % more luma error where an echo puts a dip into the picture. */
 #define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"
 static n3_iqdc_t g_iq_dcs;
-/* For I/Q. 10 MHz I/Q is always QUAD: with exp_iq_dc. 20 MHz I/Q has the same 15.36 MSPS: always in a session that may
+/* For I/Q. 10 MHz I/Q is always QUAD: unless no_iq_dc. 20 MHz I/Q has the same 15.36 MSPS: always in a session that may
  * combine antennas (exp_bw5_mrc, exp_bw5_4r). There one DC a job of the hook lags every step of the radio's DC, and in
  * the model the picture of 2 or 4 antennas was then worse than that of one from 14 dB up. */
 #define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)
@@ -4394,11 +4394,13 @@ static int bb_read_epoch(int fd, u32 len, u32 flags, u32 timeout_ms, const struc
 {
     const int iq = (flags & FM_FLG_IQ_OUT) ? 1 : 0;
     const int dc = iq && IQ_DC_ACTIVE();
-    if (iq != g_stream_iq || dc != g_iq_dc_run) {
+    const u8 lift = dc && g_iq_lift && g_rf_bw == 4u;   /* 20 MHz cuts nothing there */
+    if (iq != g_stream_iq || dc != g_iq_dc_run || lift != g_iq_dcs.lift_on) {
         iq_demod_flush(0);   /* the last I/Q bytes reach the ring before the first FM byte */
         iq_tail_out();
         g_iq_restart = 1;
         g_iq_dc_run = dc;
+        g_iq_dcs.lift_on = lift;
         if (dc) out_str("[sdr] stream: int8 I/Q, FM detector with DC tracking\n");
         else out_str(iq ? "[sdr] stream: int8 I/Q, A55 IF filter + FM detector\n" : "[sdr] stream: int8 FM from the CP\n");
     }
@@ -5241,7 +5243,7 @@ static void demod_worker_main(void)
             field_poor = 0;
 
             if (++p_fields >= 128u) {
-                char pb[832], *pp = pb;   /* ~600 B typical, up to ~50 more with exp_iq_dc */
+                char pb[832], *pp = pb;   /* ~600 B typical, up to ~50 more with n3_iq_dc.h */
                 __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
@@ -5315,7 +5317,7 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " pk="); pp = buf_u64(pp, (u64)cur_pk);
                 pp = buf_str(pp, " fix="); pp = buf_u64(pp, (u64)g_fix_off);
                 /* Where the DC tracking detector may run: in use now, DC steps and step fits since the last line */
-                if (g_iq_dc_perf || (g_rf_bw == 5u && g_bw5_multi)) {
+                if (g_iq_dc || (g_rf_bw == 5u && g_bw5_multi)) {
                     static u32 s_steps, s_fits;
                     const u32 st = __atomic_load_n(&g_iq_dcs.steps, __ATOMIC_RELAXED);
                     const u32 ft = __atomic_load_n(&g_iq_dcs.fits, __ATOMIC_RELAXED);
@@ -5739,12 +5741,11 @@ int c_main(int argc, char **argv)
     g_di_par = path_exists(PATH_EXP_DI_PAR) ? 1 : 0;
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);
-    g_iq_dc_perf = path_exists(PATH_EXP_IQ_DC) ? 1 : 0;
     g_iq_dc_ok = cpu_has_fp16();
-    g_iq_dc = g_iq_dc_perf && g_iq_dc_ok;
+    g_iq_dc = g_iq_dc_ok && !path_exists(PATH_NO_IQ_DC);
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
-    if (g_iq_dc_perf) out_str(g_iq_dc ? "[sdr] " PATH_EXP_IQ_DC ": FM detector with DC tracking for 10 MHz QUAD\n"
-                                      : "[sdr] " PATH_EXP_IQ_DC ": ignored, no half-precision vectors\n");
+    if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
+                                     : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
     if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
     if (g_di_par) out_str("[sdr] " PATH_EXP_DI_PAR ": deinterlacer rows shared with the decode helpers\n");
     if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
@@ -5834,8 +5835,8 @@ int c_main(int argc, char **argv)
     shm_share_start();
     lock_hot_memory();
     log_use_ring(&g_log_usb);   /* in use once aux_worker_main runs (g_aux_ok) */
-    g_iq_dcs.lift_on = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);   /* before the I/Q thread starts */
-    if (g_iq_dcs.lift_on) out_str("[sdr] " PATH_EXP_IQ_LIFT ": weak sync tips lifted\n");
+    g_iq_lift = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);
+    if (g_iq_lift) out_str("[sdr] " PATH_EXP_IQ_LIFT ": weak sync tips lifted\n");
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
@@ -6776,7 +6777,7 @@ int c_main(int argc, char **argv)
                         u64 agc_now_us = now_us();
                         int agc_locked = n3_agc_locked(__atomic_load_n(&g_last_good_us, __ATOMIC_RELAXED), agc_now_us);
                         g_agc.old_rules = (g_fix_off & FIX_OFF_GAIN) != 0u;
-                        g_agc.int8 = !g_agc.old_rules && g_gain_v2 && sel_ant == ANT_QUAD; /* 8-bit samples: rest higher */
+                        g_agc.int8 = !g_agc.old_rules && g_gain_v2 && asel == 0x0fu; /* 8-bit samples (also DUAL at 20 MHz): rest higher */
                         s32 agc_idx = n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked);
                         if (agc_idx != g_rf_gain_idx) {
                             apply_rf_gain_idx(fd, agc_idx);

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The fast antenna weights of the AP hook (s2_quad_pi.h, sdr/n3_mrc4_pi.h): in the shipped hook at 20 MHz, in the bench
-variant (-DODJI_QUAD_PI) at 10 MHz too.
+"""The fast antenna weights of the AP hook (s2_quad_pi.h, sdr/n3_mrc4_pi.h), in the shipped hook at 10 and 20 MHz. The
+comparison build (-DODJI_QUAD_OLD_WEIGHTS) has those of v0.6.3 at 10 MHz.
 
 Host tests of the real headers on synthetic i8x4 rings, all OFFLINE. The host build
-traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. At 10 MHz
-the shipped hook must give what it gave before, and its source must give the shipped binary, byte for byte."""
+traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. The source must
+give the shipped binary, byte for byte."""
 
 from __future__ import annotations
 
@@ -560,8 +560,8 @@ int main(void) { amp[0] = amp[1] = 0; amp[2] = 9; amp[3] = 6; sigma = 1.6; nz[0]
     make(2048 * 80);
     int8_t *b = (int8_t *)ring;
     for (long k = 0; k < 2048 * 80; k++) for (int i = 0; i < 4; i++) b[8 * k + i] = @LSB@ ? (int8_t)-(rnd() < 0.5) : 0;
-    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
-    for (int j = 0; j < 80; j++) job(2048l * j, 2048u, QUAD_PI_IQ | (j == 0 || j == 30 ? QUAD_PI_COLD : 0u));
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD | QUAD_PI_X2);
+    for (int j = 0; j < 80; j++) job(2048l * j, 2048u, QUAD_PI_X2 | QUAD_PI_IQ | (j == 0 || j == 30 ? QUAD_PI_COLD : 0u));
     return 0; }"""
     for lsb in "01":
         out = _run(tmp_path, body.replace("@LSB@", lsb))
@@ -579,11 +579,32 @@ def test_faint_chains_are_still_rated_by_their_noise(tmp_path: Path) -> None:
     assert sum(j["share"][3] for j in tail) / len(tail) < 0.2      # 0.11; 0.35 with every faint chain taken as empty
 
 
+@pytest.mark.parametrize("carrier,noise,faint,floor", [
+    (0, 8, 2.2, 0.8), (0, 20, 2.2, 0.65), (8, 8, 2.2, 0.6), (12, 3, 2.2, 0.55),      # 0.00 to 0.15 with a limit of 24
+    (0, 8, 1.5, 0.65), (8, 8, 1.5, 0.35), (12, 3, 1.5, 0.52)])                       # 0.38, 0.24, 0.49 with one of 12
+def test_live_chains_are_not_empty_beside_a_loud_noisy_one(tmp_path: Path, carrier: int, noise: int, faint: float,
+                                                           floor: float) -> None:
+    """10 MHz. The gain follows the loud chain, so the three with the clean carrier sit at a few codes. Taken as empty
+    they would leave the sum to the noise. The floors are 0.05 to 0.1 under what the weights without the rule reach."""
+    got = []
+    for seed in (1, 7, 99):
+        out = _run(tmp_path, f"""int main(void) {{ rs = {seed}; amp[0] = {carrier}; amp[1] = amp[2] = amp[3] = {faint};
+            sigma = 0.4; nz[0] = {noise / 0.4}; stream(2048u, 200); return 0; }}""")
+        got += [_snr(j, [carrier, faint, faint, faint], [noise / 0.4, 1, 1, 1]) for j in out[80:]]
+    assert sum(got) / len(got) > floor, sum(got) / len(got)
+
+
+def test_the_empty_rule_is_for_20_mhz_only() -> None:
+    header = (SRC / "s2_quad_pi.h").read_text(encoding="utf-8")
+    assert "((mode & QUAD_PI_X2) && ma < QUAD_PI_EMPTY && ma * 4u < max_ma) ? 1 << 30" in header
+    assert header.count("QUAD_PI_EMPTY &&") == 1 and "#define QUAD_PI_EMPTY 12u" in header
+
+
 def test_a_new_stream_starts_from_equal_weights(tmp_path: Path) -> None:
     """The lines of the cold arm, from the hook: what the last stream left must not steer the first job of the next."""
     arm = _between(HOOK, "            g_cp_need_reseed = 1u;\n#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)\n",
-                   "#ifndef ODJI_QUAD_PI\n")
-    arm = arm[arm.index("TARGET_G3_1400)\n") + len("TARGET_G3_1400)\n"):arm.rindex("#ifndef")]
+                   "#ifdef ODJI_QUAD_OLD_WEIGHTS\n")
+    arm = arm[arm.index("TARGET_G3_1400)\n") + len("TARGET_G3_1400)\n"):arm.rindex("#ifdef")]
     out = _run(tmp_path, """int main(void) { sigma = 1.0; stream(2048u, 40); ph0[0] += 3.1; ph0[2] += 1.7;
 """ + arm + """        stream(2048u, 4); return 0; }""")
     assert out[40]["eff"] > 0.995, out[40]                          # 0.983 from the old weights
@@ -649,23 +670,24 @@ def _needs_14_2() -> None:
 def test_default_build_is_the_shipped_hook(tmp_path: Path) -> None:
     _needs_14_2()
     blob, syms = _link(tmp_path)
-    assert blob == PREBUILT.read_bytes()
+    assert blob == PREBUILT.read_bytes() and len(blob) <= AP_ITCM
     assert not [s for s in syms if s.startswith("__aeabi_") or s in ("memcpy", "memset")]
-    # both sets of weights: g_mrc4 for 10 MHz, g_pi for 20 MHz, at the address that the header gives for the PC
-    assert "g_mrc4" in syms and f"readmem {syms['g_pi']:x} 54 " in PROBE_H
-    assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
-
-
-def test_variant_fits_and_needs_no_helpers(tmp_path: Path) -> None:
-    _needs_14_2()
-    blob, syms = _link(tmp_path, "-DODJI_QUAD_PI")
-    assert len(blob) <= AP_ITCM
-    assert not [s for s in syms if s.startswith("__aeabi_") or s in ("memcpy", "memset")]
+    # one set of weights, for both bandwidths
     assert "odji_omc_hook" in syms and not [s for s in syms if s.startswith(("quad_dc_probe", "g_mrc4"))]
     # the address the header gives for the PC
     assert f"readmem {syms['g_pi']:x} 54 " in PROBE_H
     assert f"readmem {syms['g_pi'] + 0x78:x} 10 " in PROBE_H
     assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
+
+
+def test_the_package_has_the_hook_with_the_new_weights() -> None:
+    """Without the ARM compiler, as in CI: the size tells the two builds apart (24,557 B with the old weights)."""
+    assert len(PREBUILT.read_bytes()) == 23565
+
+
+def test_the_comparison_build_still_links(tmp_path: Path) -> None:
+    blob, syms = _link(tmp_path, "-DODJI_QUAD_OLD_WEIGHTS")
+    assert len(blob) <= AP_ITCM and "g_mrc4" in syms and "g_pi" in syms
 
 
 def test_20_mhz_slots_give_the_same_words(tmp_path: Path) -> None:
@@ -701,7 +723,7 @@ int main(void) { sigma = 0.5; make(2048 * 8);
     assert _run(tmp_path, body) == [{"fast": f, "at": 80} for f in (1, 1, 0, 1, 1)]
 
 
-def test_daemon_and_variant_mean_the_same_flag_bit() -> None:
+def test_daemon_and_hook_mean_the_same_flag_bit() -> None:
     daemon = (SRC / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
     bit = re.search(r"#define FM_FLG_A55_DC\s+\(1u << (\d+)\)", daemon)
     slow = re.search(r"#define QUAD_PI_SLOW (\d+)u", PROBE_H)
@@ -718,33 +740,34 @@ def test_daemon_and_variant_mean_the_same_flag_bit() -> None:
     assert body[:body.index("\n}\n")].count("flags >>") == 1
 
 
-def test_build_script_cannot_install_the_variant() -> None:
+def test_build_script_cannot_install_the_old_weights() -> None:
     ps = (SRC / "build_hooks.ps1").read_text(encoding="utf-8")
-    assert "[switch]$QuadPi" in ps
-    assert re.findall(r"Name = '(s2_ap_hook_quadpi\w*)'.*Extra = @\(([^)]*)\)", ps) == [
-        ("s2_ap_hook_quadpi", "'-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_PI'")]
-    assert "if ($QuadPi -and $Install) { throw" in ps
+    assert "[switch]$OldQuad" in ps and "Name = 's2_ap_hook'; " in ps.replace("    ", " ").replace(";  ", "; ")
+    assert ps.count("ODJI_QUAD_OLD_WEIGHTS'") == 1
+    assert re.findall(r"Name = '(s2_ap_hook_oldquad\w*)'.*Extra = @\(([^)]*)\)", ps) == [
+        ("s2_ap_hook_oldquad", "'-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_OLD_WEIGHTS'")]
+    assert "if ($OldQuad -and $Install) { throw" in ps
     assert "[ValidateSet('s2_ap_hook', 's2_cp_hook_n3')]" in ps
-    tail = ps[ps.index("if ($QuadPi) {\n        Write-Host"):]
+    tail = ps[ps.index("if ($OldQuad) {\n        Write-Host"):]
     assert tail.index("return") < tail.index("Copy-Item")
 
 
 def test_the_build_names_the_daemons_flag_file() -> None:
     daemon = (SRC / "s2_sdr_daemon_n3.c").read_text(encoding="utf-8")
     odji = re.search(r'#define ODJI_DIR\s+"([^"]+)"', daemon)
-    flag = re.search(r'#define PATH_EXP_IQ_DC\s+ODJI_DIR "([^"]+)"', daemon)
+    flag = re.search(r'#define PATH_NO_IQ_DC\s+ODJI_DIR "([^"]+)"', daemon)
     assert odji and flag
     path = odji[1] + flag[1]
     ps = (SRC / "build_hooks.ps1").read_text(encoding="utf-8")
-    said = ps[ps.index("if ($QuadPi) {\n        Write-Host"):]
+    said = ps[ps.index("if ($OldQuad) {\n        Write-Host"):]
     said = said[:said.index("return")]
-    assert path in said and "exp_iq_dc" in PROBE_H
+    assert path in said and "no_iq_dc" in PROBE_H
 
 
 def test_which_bandwidth_runs_which_weights() -> None:
-    """Shipped hook: fast weights at 20 MHz only. The bench variant takes them at 10 MHz too."""
+    """Shipped hook: the fast weights at both. The comparison build keeps the old ones at 10 MHz."""
     assert HOOK.count('#include "s2_quad_pi.h"') == 1
-    assert "#ifdef ODJI_QUAD_PI\n#define QUAD_USES_PI(x2) 1\n#else\n#define QUAD_USES_PI(x2) (x2)\n" in HOOK
+    assert "#ifndef ODJI_QUAD_OLD_WEIGHTS\n#define QUAD_USES_PI(x2) 1\n#else\n#define QUAD_USES_PI(x2) (x2)\n" in HOOK
     assert HOOK.count("if (QUAD_USES_PI(x2)) {") == 2
     assert len(re.findall(r"= quad_pi_probe\(|return quad_pi_probe\(", HOOK)) == 3
     for name in ("s2_sdr_daemon_n3.c", "s2_cp_hook_n3.c", "build_userspace.ps1"):

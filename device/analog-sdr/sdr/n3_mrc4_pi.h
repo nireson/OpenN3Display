@@ -3,9 +3,8 @@
  * n3_mrc4_pi.h - coherent 4-antenna weights that follow fading: one step of the power method per job, on
  * differences of nearby samples, and one common scale that fills the int8 I/Q the CP sends.
  *
- * The weights of every 20 MHz stream on 2 or 4 antennas (CP_OP_MRC4_IQ_30M), through s2_quad_pi.h. At 10 MHz only in the
- * bench variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi): the shipped hook uses n3_mrc4_iq.h there, with the same CP
- * kernel (CP_OP_MRC4_IQ_15M).
+ * The weights of every coherent I/Q stream, through s2_quad_pi.h: 10 MHz QUAD (CP_OP_MRC4_IQ_15M), and 20 MHz on 2 or 4
+ * antennas (CP_OP_MRC4_IQ_30M). Only the comparison build (build_hooks.ps1 -OldQuad) uses n3_mrc4_iq.h at 10 MHz.
  *
  *   d_k,c = z_c(probe 2k) - z_c(probe 2k + 1)     5 or 8 samples apart: the DC offset of the chain cancels
  *   y_k   = sum_c u_c d_k,c                       the combiner output for that difference

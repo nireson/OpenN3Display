@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""FM detector with DC tracking for the coherent QUAD I/Q (sdr/n3_iq_dc.h, /exp_iq_dc, off by default).
+"""FM detector with DC tracking for the coherent QUAD I/Q (sdr/n3_iq_dc.h, on by default, opt-out file no_iq_dc).
 
 The detector itself: sdr/test_n3_iq_dc.c, built twice (plain C, and the NEON path on a plain-C model of the
 intrinsics). The stage in the daemon: its I/Q code compiled verbatim, with the detector on and off, must give one
@@ -104,7 +104,7 @@ static u64 thread_cpu_us(void) { return 0; }
 static void rt_check(n3_rt_budget *b, int p) { (void)b; (void)p; }
 @STAGE@
 @SPSC@
-static int g_iq_dc; static u32 g_rf_bw = 4u, g_bw5_multi;
+static int g_iq_dc, g_iq_lift; static u32 g_rf_bw = 4u, g_bw5_multi;
 struct odji_req { u32 cmd; };
 static const u8 *g_src; static u32 g_fail_at; static u32 g_split;
 static u32 rng = 7u;
@@ -209,9 +209,9 @@ int main(void)
     n3_iq_demod_init(&g_iq_dem);
     n3_iqdc_init(&g_iq_dcs);
     if (pthread_create(&th, NULL, consumer, NULL)) return 1;
-    g_iq_thread_ok = 1; g_iq_dc = 1; g_split = 9000u;
+    g_iq_thread_ok = 1; g_iq_dc = 1; g_iq_lift = 1; g_split = 9000u;
     g_out = got; g_out_n = 0u;
-    u32 bad = 0u, pair_dc = 0u, fm_same = 1u, lost = 0u;
+    u32 bad = 0u, lift_bad = 0u, pair_dc = 0u, fm_same = 1u, lost = 0u;
     for (int r = 0; r < 40; r++) {
         const u32 a = g_out_n + iq_tail_len();
         g_src = iq + 2u * (rnd() % 1000u);
@@ -227,11 +227,12 @@ int main(void)
         const int rc = bb_read_epoch(0, 12000u, FLAGS_IQ, 0u, NULL);
         g_fail_at = 0u;
         pair_dc += kind == 1u && g_iq_dc_run;
+        lift_bad += g_iq_dcs.lift_on != (kind != 1u);        /* exp_iq_lift is there: 10 MHz I/Q only */
         if (kind == 3u) lost += rc != -1 || iq_tail_len() != 0u || g_out_n > a + 2000u || !g_iq_restart;
         else { iq_demod_flush(0); bad += g_out_n + iq_tail_len() != a + 6000u; }
         if (kind == 3u) g_out_n = 0u;
     }
-    printf("%u %u %u %u\n", bad, pair_dc, fm_same, lost);
+    printf("%u %u %u %u\n", bad + lift_bad, pair_dc, fm_same, lost);
     return 0;
 }
 '''
@@ -328,16 +329,16 @@ def test_overflow_keeps_the_timeline(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- wiring
 
 def test_flag_is_read_once_and_needs_fp16() -> None:
-    assert '#define PATH_EXP_IQ_DC         ODJI_DIR "/exp_iq_dc"' in DAEMON
-    assert DAEMON.count("path_exists(PATH_EXP_IQ_DC)") == 1
+    assert '#define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"' in DAEMON
+    assert DAEMON.count("path_exists(PATH_NO_IQ_DC)") == 1 and "exp_iq_dc" not in DAEMON
     main = _func("int c_main(int argc, char **argv)")
-    assert "g_iq_dc_ok = cpu_has_fp16();\n    g_iq_dc = g_iq_dc_perf && g_iq_dc_ok;" in main
-    assert main.index("path_exists(PATH_EXP_IQ_DC)") < main.index("spawn_worker_thread(")
+    assert "g_iq_dc_ok = cpu_has_fp16();\n    g_iq_dc = g_iq_dc_ok && !path_exists(PATH_NO_IQ_DC);" in main
+    assert main.index("path_exists(PATH_NO_IQ_DC)") < main.index("spawn_worker_thread(")
     assert re.search(r"^static int g_iq_dc\s+= 0;", DAEMON, re.M)
     assert len(re.findall(r"\bg_iq_dc = ", DAEMON)) == 1
     epoch = _func("static int bb_read_epoch(")
     assert "const int dc = iq && IQ_DC_ACTIVE();" in epoch
-    # at 20 MHz with every session that may combine antennas (the weights leave DC steps to it), whatever exp_iq_dc says;
+    # at 20 MHz with every session that may combine antennas (the weights leave DC steps to it), whatever no_iq_dc says;
     # g_bw5_multi stays 0 on a CPU without FP16
     assert "#define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)" in DAEMON
     assert "g_bw5_multi = !g_iq_dc_ok ? 0u : " in _func("static void pick_startup_bw(void)")
@@ -348,8 +349,12 @@ def test_flag_is_read_once_and_needs_fp16() -> None:
 def test_tip_lift_has_its_own_flag_and_is_off_by_default() -> None:
     assert '#define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"' in DAEMON
     main = _func("int c_main(int argc, char **argv)")
-    line = "g_iq_dcs.lift_on = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);"
+    line = "g_iq_lift = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);"
     assert main.index("n3_iqdc_init(&g_iq_dcs);") < main.index(line) < main.index("spawn_worker_thread(")
+    # set where the I/Q thread is idle, and never at 20 MHz: the filter that weakens the tips is that of 10 MHz
+    epoch = _func("static int bb_read_epoch(")
+    assert "const u8 lift = dc && g_iq_lift && g_rf_bw == 4u;" in epoch and "|| lift != g_iq_dcs.lift_on) {" in epoch
+    assert epoch.index("iq_tail_out();") < epoch.index("g_iq_dcs.lift_on = lift;")
     assert DAEMON.count("lift_on = ") == 1 and "st->lift_on = 0u;" in HEADER.split("n3_iqdc_init(n3_iqdc_t *st)")[1][:80]
 
 
@@ -369,6 +374,6 @@ def test_tail_goes_out_wherever_the_stream_ends() -> None:
 
 def test_perf_fields_only_where_the_stage_may_run() -> None:
     worker = _func("static void demod_worker_main(void)")
-    part = worker[worker.index("if (g_iq_dc_perf || (g_rf_bw == 5u && g_bw5_multi)) {"):]
+    part = worker[worker.index("if (g_iq_dc || (g_rf_bw == 5u && g_bw5_multi)) {"):]
     part = part[:part.index("\n                }\n")]
     assert re.findall(r'" (iqdc\w*)="', part) == ["iqdc", "iqdcst", "iqdcfit"] == re.findall(r'" (iqdc\w*)="', DAEMON)

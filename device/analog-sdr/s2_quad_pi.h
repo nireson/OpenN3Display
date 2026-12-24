@@ -1,25 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * s2_quad_pi.h - QUAD (mask 0x0f) probe, per-chain DC and weights of s2_ap_hook.c. Also built by tests/test_quad_pi.py.
- *   Shipped hook: at 20 MHz all of it (2 or 4 antennas). At 10 MHz only the probe, in mode 0, for the DC and the level;
- *     the weights there are those of sdr/n3_mrc4_iq.h.
- *   Bench variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi): all of it at both bandwidths.
+ *   Shipped hook: all of it, at 10 and 20 MHz.
+ *   Comparison build (-DODJI_QUAD_OLD_WEIGHTS, build_hooks.ps1 -OldQuad): at 10 MHz only the probe, in mode 0, for the DC
+ *     and the level; the weights there are those of sdr/n3_mrc4_iq.h.
  *
  * One set of 24 ring reads a job serves the gain loop, the DC and the weights (n3_mrc4_pi.h).
  *   Coherent I/Q: 12 pairs over the whole job. The CP subtracts a slow DC per chain, 1/16 a job, whose words move only
  *     when they are more than 1.25 codes off. That keeps a static offset out of the int8 range. The radio's fast DC
  *     steps stay in the output for the A55, which sees every sample.
- *   Mode 7 (I/Q flag clear) and 10 MHz of the shipped hook: probe places and fit of DUAL, and its DC words. In the bench
- *     variant a cold seed there goes by the rule below; the shipped hook starts the fit from 0.
+ *   Mode 7 (I/Q flag clear) and 10 MHz of the comparison build: probe places and fit of DUAL, and its DC words. In the
+ *     shipped hook a cold seed there goes by the rule below; the comparison build starts the fit from 0.
  *
  * Which DC the CP subtracts depends on the A55 detector behind it. The daemon says so in every request: FM flag bit 18
- * (FM_FLG_A55_DC), set only while sdr/n3_iq_dc.h runs: at 20 MHz whenever antennas are combined, at 10 MHz with the
- * file exp_iq_dc.
+ * (FM_FLG_A55_DC), set only while sdr/n3_iq_dc.h runs: whenever antennas are combined as I/Q. Not at 10 MHz with the
+ * opt-out file no_iq_dc, and never on a CPU without FP16.
  *   set:   slow DC as above.
  *   clear: fast DC, the words of this job's fit, as the shipped hook sends them. The shipped detector does not follow
  *          DC steps, and with slow DC it was worse than the shipped QUAD in about half of the model's cases. With the
  *          tracking detector fast DC put the worst lines more than 0.3 dB behind slow DC in 29 % of the cases.
- * The shipped hook reads bit 18 only at 20 MHz, and a daemon that does not know it leaves it clear: every pair works.
+ * Hooks up to v0.6.3 do not read bit 18, and a daemon that does not know it leaves it clear: every pair works.
  *
  * Cold seed (new stream, gain change): the fit starts from the mean of 24 probes spread over the job if that is more
  * than QUAD_PI_FAR from the DC in use, else from the DC in use. The shipped probe starts from 0 and takes 8 probes
@@ -43,6 +43,9 @@
  * As the smallest noise it would turn every live chain down to a few 1/128, and a last bit that toggles then took 25 to
  * 47 % of the weight (host model). So a chain under QUAD_PI_EMPTY and under a quarter of the loudest does not set the
  * noise floor: it goes in as very noisy. A live chain that far down has under a sixteenth of the power of the loudest.
+ * Only at 20 MHz, where DUAL leaves RX0 and RX1 empty: beside a loud chain of noise, live chains of 1.5 codes and less
+ * do better without the rule (host test). A last bit that toggles reads 8. Not higher than 12: at 24, live chains of up to 2.3 codes beside a loud chain of nothing
+ * but noise counted as empty, and the noise took all the weight (host test).
  *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
  *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
@@ -62,7 +65,7 @@
 #define QUAD_PI_BAND 20480    /* 1.25 codes, Q14 */
 #define QUAD_PI_FAR  6144     /* 6 x mean_abs = 3.8 carrier radii, Q10: a DC further off is found from the mean */
 #define QUAD_PI_TRIES 4u      /* jobs in a row without a fit after a cold seed before dcf_fit() takes the mean */
-#define QUAD_PI_EMPTY 24u     /* 1.5 codes, in the 1/16 codes of g_qdc.ma */
+#define QUAD_PI_EMPTY 12u     /* 0.75 codes, in the 1/16 codes of g_qdc.ma */
 
 static struct quad_pi {
     n3_mrc4_pi_t w;           /* +0x00; w.id is the word the PC reads */
@@ -157,7 +160,7 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         int32_t nz[4];
         for (uint32_t c = 0u; c < 4u; c++) {
             const uint32_t ma = g_qdc.ma[c];
-            nz[c] = (ma < QUAD_PI_EMPTY && ma * 4u < max_ma) ? 1 << 30 : pi->noise[c];
+            nz[c] = ((mode & QUAD_PI_X2) && ma < QUAD_PI_EMPTY && ma * 4u < max_ma) ? 1 << 30 : pi->noise[c];
         }
         n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, nz);
     }

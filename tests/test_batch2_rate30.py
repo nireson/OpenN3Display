@@ -804,6 +804,7 @@ def _quad_probe_harness(tmp_path: Path) -> Path:
                    + fn + QPROBE_MAIN, encoding="utf-8")
     exe = tmp_path / "qprobe.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                    "-DODJI_QUAD_OLD_WEIGHTS",   # quad_dc_probe exists only there
                     "-Wno-unused-function", "-I", str(ROOT), "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
                    check=True, timeout=90)
     return exe
@@ -1350,12 +1351,14 @@ int main(int argc, char **argv)
     unsigned n = 0;
     while (n < (1u << 16) && scanf("%x", &w[n]) == 1) n++;
     const uint32_t ns = (uint32_t)strtoul(argv[1], 0, 0);
-    /* argv[2]: the weights of 20 MHz (s2_quad_pi.h) on the ring's 2 slots per output, else those of 10 MHz */
-    const int x2 = argc > 2;
+    /* argv[2]: x2 = the shipped weights (s2_quad_pi.h) on the ring's 2 slots per output of 20 MHz, pi = on 1 slot as at
+     * 10 MHz; without it the old 10 MHz weights of the comparison build */
+    const int x2 = argc > 2 && argv[2][0] == 'x';
     uint32_t ma, *const dc = g_pi.w.par;
-    if (x2) {
-        (void)quad_pi_probe(w, 256u, QUAD_PI_COLD | QUAD_PI_X2);
-        ma = quad_pi_probe(w, ns / 2u, QUAD_PI_COLD | QUAD_PI_X2 | QUAD_PI_IQ | QUAD_PI_SLOW);
+    if (argc > 2) {
+        const uint32_t m = QUAD_PI_COLD | (x2 ? QUAD_PI_X2 : 0u);
+        (void)quad_pi_probe(w, 256u, m);
+        ma = quad_pi_probe(w, x2 ? ns / 2u : ns, m | QUAD_PI_IQ | QUAD_PI_SLOW);
         for (int i = 0; i < 2; i++) { g_mrc4.wr[i] = dc[4 + 2 * i]; g_mrc4.wi[i] = dc[5 + 2 * i]; }
     } else {
         ma = quad_dc_probe(w, ns, 1);
@@ -1390,6 +1393,7 @@ def _mrc_harness(tmp_path: Path) -> Path:
                    '#include "s2_cp_offload.h"\n#include "n3_mrc4_iq.h"\n' + fn + MRC_MAIN, encoding="utf-8")
     exe = tmp_path / "mrc.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                    "-DODJI_QUAD_OLD_WEIGHTS",   # both sets of weights
                     "-Wno-unused-function", "-I", str(ROOT), "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
                    check=True, timeout=90)
     return exe
@@ -1400,8 +1404,9 @@ def _mrc_lines(exe: Path, words: list[int], n_slots: int, *x2: str) -> list[str]
                           capture_output=True, text=True, check=True, timeout=60).stdout.split("\n")
 
 
-def _mrc_run(exe: Path, words: list[int], n_slots: int) -> tuple[list[int], int, int, bytes, list[int], list[int]]:
-    out = _mrc_lines(exe, words, n_slots)
+def _mrc_run(exe: Path, words: list[int], n_slots: int,
+             *how: str) -> tuple[list[int], int, int, bytes, list[int], list[int]]:
+    out = _mrc_lines(exe, words, n_slots, *how)
     f = out[0].split()
     return ([int(x, 16) for x in f[:8]], int(f[8]), int(f[9]), bytes.fromhex(out[1]),
             [int(x, 16) for x in out[2].split()], [int(x, 16) for x in out[3].split()])
@@ -1425,6 +1430,19 @@ def test_ap_mrc4_params_drive_the_cp_kernel(tmp_path: Path) -> None:
     assert got == ref
     found = [-lanes(params[0])[0], -lanes(params[1])[0]]
     assert abs(found[0] - dc[0][0]) <= 3 and abs(found[1] - dc[0][1]) <= 3
+
+
+def test_ap_shipped_weights_drive_the_10_mhz_kernel(tmp_path: Path) -> None:
+    """quad_pi_probe -> mrc4_iq_load -> op 8, what 10 MHz QUAD runs: byte-identical to n3_mrc4_combine_15m_ref."""
+    exe = _mrc_harness(tmp_path)
+    for case, seed in (("bench_dc", 11), ("dead_rx0_rx1", 14)):
+        words = i8x4_words(quad_signal(1024, *QUAD_CASES[case], seed))
+        params, seg_ma, n_seg, ref, w, ndc = _mrc_run(exe, words, 1024, "pi")
+        assert n_seg == 0 and seg_ma > 0 and params == [*ndc, *w] and any(w)
+        assert run_mrc4(words, 1024, params)[0] == ref
+        assert 80 <= max(abs(s8(b)) for b in ref) <= 127, case      # the weights fill int8
+        if case == "dead_rx0_rx1":
+            assert params[4:6] == [0, 0]
 
 
 def test_ap_mrc30_params_drive_the_cp_kernel(tmp_path: Path) -> None:

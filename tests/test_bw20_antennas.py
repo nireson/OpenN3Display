@@ -625,7 +625,7 @@ int main(void)
     ten = "0:0:0:1261568 2:1:0:1261568 5:4:0:1261568 6:f:60000:2523136 "
     ten_fast = "0:0:2:622592f 2:1:2:622592f 5:4:2:622592f 5:4:2:622592f "
     one = "0:0:20000:2523136 2:1:20000:2523136 0:0:20000:2523136 0:0:20000:2523136 "
-    # with an opt-in file the DC tracker of exp_iq_dc runs at 20 MHz too, on one antenna as on several
+    # with an opt-in file the DC tracker of 10 MHz QUAD runs at 20 MHz too, on one antenna as on several
     two = "0:0:60000:2523136 2:1:60000:2523136 5:f:60000:2523136 5:f:60000:2523136 "
     four = two[:two.rindex("5:f")] + "6:f:60000:2523136 "
     assert out[:6] == [ten, ten_fast] * 3                 # 10 MHz: the files change nothing, fast mode is 2:1

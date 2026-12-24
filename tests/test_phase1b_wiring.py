@@ -143,7 +143,7 @@ PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
                "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "rtd", "cpu%", "freezes", "freeze_max_ms",
                "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb", "gi", "pk", "fix",
-               "iqdc", "iqdcst", "iqdcfit"]   # bw5v2 only with the opt-in 20 MHz rules, iqdc* only with exp_iq_dc
+               "iqdc", "iqdcst", "iqdcfit"]   # bw5v2 only with the opt-in 20 MHz rules, iqdc* not with no_iq_dc at 10 MHz
 
 
 def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:

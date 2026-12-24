@@ -296,6 +296,9 @@ def test_daemon_uses_the_tested_agc_step() -> None:
     src = _read("s2_sdr_daemon_n3.c")
     assert '#include "n3_agc_step.h"' in src
     assert src.count("n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked)") == 1
+    # the higher resting level goes with the 8-bit stream (mask 0x0f), which DUAL at 20 MHz has too, not with the setting
+    assert src.count("g_agc.int8 = ") == 1
+    assert "g_agc.int8 = !g_agc.old_rules && g_gain_v2 && asel == 0x0fu;" in src
     assert "n3_agc_locked(__atomic_load_n(&g_last_good_us" in src
     # Every tune goes through the demodulator reset, which restarts the quick step-down.
     assert src.count("n3_agc_retune(&g_agc)") == 1

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * n3_iq_dc.h: FM discriminator for the coherent QUAD I/Q stream (int8 I/Q at 15.36 MSPS in, int8 FM out) that tracks
- * the DC offset left in the combined I/Q. Off by default (/exp_iq_dc). Checked offline only (models and recorded I/Q),
- * not on goggles.
+ * the DC offset left in the combined I/Q. On by default (opt-out: the file no_iq_dc) on CPUs with FP16. Live results:
+ * docs/ANALOG_RESEARCH.md 41.10 and 44.6.
  *
  * Why: the M7 hook takes one DC estimate per job of up to 2048 samples, while the radio's DC steps about twice per
  * millisecond. An FM carrier stays on a circle whose centre is the DC, so the centre can be measured from the samples:
