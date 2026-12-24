@@ -207,6 +207,14 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 
 In the renderer's log, `LCDPHASE` lines report each lock, return to 60 Hz and link reset. While Ultra runs, a `beam:` line every 2 s
 counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`) and gives the least time left before the scan.
+A `state:` line every 2 s, in every mode, names the mode, what it does (`doing=`: `runs`, `waits`, `no_picture`, `menu`, `held`, `pal`,
+`gave_up`), `lcd_locked=`, the antenna setting and the antennas in use. Its `vsync_wait_us=` is the mean time from the end of a field to the
+VSYNC that shows it `[MODEL]`; `lat_us` stops at the push and leaves that wait out. A change made in the menu is logged as `menu: name = value`.
+The Low Latency tile says the same as `doing=`; nothing is drawn outside the menu, because that stops Ultra's early rows. While the menu is
+open Ultra is "ready", not running. `[OFFLINE]` The `state:` and `menu:` lines and the tile's texts have not run on the goggles.
+
+The logs of the eight sessions before the last are in `/data/local/tmp/odji/old_logs/<number>/`, the highest number the newest, at most
+256 KB a file. The PC app's report takes them along. `[OFFLINE]`
 `exp_race` (`n3_vsync.h`) times its own pushes and waits while Low Latency Mode is on.
 
 ## Tried and dropped
