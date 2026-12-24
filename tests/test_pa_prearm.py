@@ -192,7 +192,7 @@ def test_daemon_rule_is_dual_at_10mhz_with_the_cap_and_the_flag(tmp_path: Path) 
         "#include <stdio.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n" + defines + "\n"
         "static int g_dual_fallback, g_video_mode = 0, g_quad_pa_fallback;\nstatic u32 g_rf_bw, g_hook_caps, g_cp_ready = 1u, g_bw5_multi, g_tune_quad4r;\nstatic volatile u32 g_pa_prearm;\n"
         "static int g_no_ant_iq, g_iq_dc = 1, g_ant_iq_off;\n"
-        + _function(DAEMON, "bw5_multi_on") + "\n" + _function(DAEMON, "bw5_ant") + "\n"
+        + _function(DAEMON, "bw5_multi_on") + "\nstatic int ant_iq_on(void) { return 0; }\n" + _function(DAEMON, "bw5_ant") + "\n"
         + _function(DAEMON, "ant_in_use") + "\n" + _function(DAEMON, "ant_iq_ok") + "\n" + _function(DAEMON, "pa_prearm_on") + r'''
 int main(void)
 {

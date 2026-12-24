@@ -94,13 +94,14 @@ typedef unsigned int u32;
 static int g_dual_fallback, g_video_mode, g_quad_pa_fallback;
 static u32 g_rf_bw, g_hook_caps, g_cp_ready, g_bw5_multi, g_tune_quad4r;
 '''
+TWO_CHAINS = "static int ant_iq_on(void) { return 0; }\n"      # DUAL and one antenna on their own paths
 
 
 def test_quad_and_dual_do_not_run_at_20_mhz_by_default(tmp_path: Path) -> None:
-    """20 MHz is one antenna (AUTO) with every hook that cannot combine there, and without an opt-in file
+    """20 MHz is one antenna (AUTO) with every hook that cannot combine there, and with no_bw5_multi
     (test_bw20_antennas.py has the rest)."""
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
-    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n"
+    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n" + TWO_CHAINS
     out = _run(tmp_path, ANT + defines + "\n" + use + r'''
 int main(void)
 {
@@ -694,7 +695,7 @@ int main(void)
 
 def test_quad_path_mode_fallback_runs_quad_as_dual(tmp_path: Path) -> None:
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
-    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n"
+    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n" + TWO_CHAINS
     out = _run(tmp_path, ANT + defines + "\n" + use + r'''
 int main(void)
 {

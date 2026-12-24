@@ -311,7 +311,7 @@ def test_route_changes_and_failed_reads_lose_nothing(tmp_path: Path, multi: int)
     main = MAIN_ROUTES.replace("g_iq_dc = 1;", f"g_iq_dc = 1; g_bw5_multi = {multi}u;", 1)
     bad, pair_dc, fm_same, lost = _stage(tmp_path, main)
     assert bad == 0 and lost == 0
-    assert pair_dc == (10 if multi else 0)        # on the 20 MHz pair stream only with exp_bw5_mrc / exp_bw5_4r
+    assert pair_dc == (10 if multi else 0)        # on the 20 MHz pair stream not with no_bw5_multi
     assert fm_same == 1
 
 
@@ -342,7 +342,7 @@ def test_flag_is_read_once_and_needs_fp16() -> None:
     # at 20 MHz with every session that may combine antennas (the weights leave DC steps to it), whatever no_iq_dc says;
     # g_bw5_multi stays 0 on a CPU without FP16
     assert "#define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)" in DAEMON
-    assert "g_bw5_multi = !g_iq_dc_ok ? 0u : " in _func("static void pick_startup_bw(void)")
+    assert "g_bw5_multi = g_iq_dc_ok && " in _func("static void pick_startup_bw(void)")
     assert main.index("g_iq_dc_ok = cpu_has_fp16();") < main.index("pick_startup_bw")
     assert len(re.findall(r"\bg_iq_dc_run = ", DAEMON)) == 1 and "g_iq_dc_run = dc;" in epoch
 

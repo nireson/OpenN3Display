@@ -828,14 +828,13 @@ static int g_radio_new = 1; /* 1 = no tune sent since the radio setup. 0: this d
 static int g_rf_hooked;     /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
 static const char *g_bw_note = "ok";   /* why 10 MHz runs although 20 MHz was picked (analog.status bw_note=) */
 
-/* 20 MHz on more than one antenna: off until a bench run with a transmitter has judged the picture. Read at each
- * fresh Analog start. Needs hooks that report ODJI_CAP_MRC4_30M; everything else runs one antenna at 20 MHz. */
-#define PATH_EXP_BW5_MRC ODJI_DIR "/exp_bw5_mrc"   /* DUAL and QUAD run on ANT2 + ANT3 */
-/* QUAD runs on all 4 chains. So does DUAL when it is picked later: every start begins with QUAD, and the first tune
- * fixes the chains. Two only when the radio is set up while DUAL is set; to test two, use exp_bw5_mrc. */
-#define PATH_EXP_BW5_4R  ODJI_DIR "/exp_bw5_4r"
-static u32 g_bw5_multi;     /* 0 one antenna, 1 up to two chains, 2 up to four */
-static int g_iq_dc_ok;      /* the CPU has FP16: sdr/n3_iq_dc.h can run. Several antennas at 20 MHz need it */
+/* 20 MHz on more than one antenna: whenever the hooks can (ODJI_CAP_MRC4_30M, as I/Q) and the CPU has FP16 for the
+ * detector of sdr/n3_iq_dc.h. The first tune then asks for all 4 chains whatever antenna is set, and QUAD, DUAL and one
+ * antenna differ only in the request. Opt-out for comparisons, read at each fresh Analog start: one antenna for every
+ * setting, on the older detector. */
+#define PATH_NO_BW5_MULTI ODJI_DIR "/no_bw5_multi"
+static u32 g_bw5_multi;     /* 1: this start may combine antennas at 20 MHz */
+static int g_iq_dc_ok;      /* the CPU has FP16: sdr/n3_iq_dc.h can run */
 /* Hooks with ODJI_CAP_MRC4_30M stream 20 MHz as I/Q only, so no_iq_mrc (which masks ODJI_CAP_IQ_MRC) keeps them at
  * 10 MHz. Older hooks still have their FM detector for 20 MHz. */
 static int bw5_hook_ok(void)
@@ -870,7 +869,8 @@ static void pick_startup_bw(void)
     if (g_bw_pick_due) return;
     const int request = bw5_request();
     g_bw_next = 0u;             /* used up: the menu keeps its choice in the conf */
-    g_bw5_multi = !g_iq_dc_ok ? 0u : path_exists(PATH_EXP_BW5_4R) ? 2u : path_exists(PATH_EXP_BW5_MRC) ? 1u : 0u;
+    const u32 multi = ODJI_CAP_MRC4_30M | ODJI_CAP_IQ_MRC;
+    g_bw5_multi = g_iq_dc_ok && (g_hook_caps & multi) == multi && !path_exists(PATH_NO_BW5_MULTI) ? 1u : 0u;
     if (!request) return;
     if (bw5_allowed(request) && !g_bw5_refused && bw5_hook_ok()) {
         s64 fd = sys_open(PATH_BW5_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -878,11 +878,10 @@ static void pick_startup_bw(void)
         g_rf_bw = 5u;
         out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5, picked in the menu)\n"
                              : "[sdr] RF bandwidth: 20 MHz (bw=5, bench flag)\n");
-        if (g_bw5_multi)
-            out_str(!(g_hook_caps & ODJI_CAP_MRC4_30M)
-                    ? "[sdr] exp_bw5_mrc/exp_bw5_4r: ignored, these radio hooks combine no antennas at 20 MHz\n"
-                    : g_bw5_multi == 2u ? "[sdr] " PATH_EXP_BW5_4R ": 20 MHz on up to four antennas\n"
-                                        : "[sdr] " PATH_EXP_BW5_MRC ": 20 MHz on up to two antennas\n");
+        out_str(g_bw5_multi ? "[sdr] 20 MHz on up to four antennas\n"
+                : (g_hook_caps & multi) != multi ? "[sdr] 20 MHz on one antenna (these radio hooks combine none there)\n"
+                : !g_iq_dc_ok ? "[sdr] 20 MHz on one antenna (no half-precision vectors)\n"
+                              : "[sdr] " PATH_NO_BW5_MULTI ": 20 MHz on one antenna\n");
     } else {
         g_bw_note = !bw5_hook_ok() ? "no_hook" : g_bw5_refused ? "refused" : "bench_guarded";
         out_str(!bw5_hook_ok()
@@ -1200,7 +1199,7 @@ static int n3_tune_and_clock(int fd, u32 nf)
     g_tune_quad4r = (ta1 & ODJI_TUNE_QUAD4R) ? 1u : 0u;
     g_radio_new = 0;
     g_bw5_say = g_rf_bw == 5u;
-    /* At 20 MHz with exp_bw5_mrc also for two chains, whatever antenna is set: a later switch to DUAL needs no tune. */
+    /* At 20 MHz also for a radio that stays on two chains: DUAL and QUAD combine them. */
     int pa_recheck = ((ta1 & ODJI_TUNE_QUAD4R) || bw5_multi_on()) && quad_path_align(fd) == PA_ALIGN_UNSET;
     if (ta1 & ODJI_TUNE_PA_PREARM) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
     /* to: this pass's channel, via: the neighbour hop. Pass 0 is the tune; any later pass is the one retune above. */
@@ -1434,7 +1433,7 @@ static volatile u32 g_tail_overlap = 1u;
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
  * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
- * whenever exp_bw5_mrc or exp_bw5_4r is in use (IQ_DC_ACTIVE). */
+ * always, except with no_bw5_multi (IQ_DC_ACTIVE). */
 #define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
 static int g_di_par        = 0;
@@ -2743,26 +2742,28 @@ static int g_dual_crashed = 0;
 #define ANT_DUAL    5u
 #define ANT_QUAD    6u
 #define ANT_DEFAULT ANT_QUAD
-/* 20 MHz combines antennas only with a hook that can (ODJI_CAP_MRC4_30M, as I/Q) and one of the opt-in files. */
+/* 20 MHz combines antennas with a hook that can (ODJI_CAP_MRC4_30M, as I/Q), unless no_bw5_multi. */
 static int bw5_multi_on(void)
 {
     const u32 need = ODJI_CAP_MRC4_30M | ODJI_CAP_IQ_MRC;
     return g_rf_bw == 5u && g_bw5_multi && (g_hook_caps & need) == need &&
            __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
 }
-/* What DUAL and QUAD run as at 20 MHz: the chains L1C has now, all of them (mask 0x0f streams every chain L1C runs,
- * and 0x0c is refused there), or AUTO when they cannot be combined. In aligned path modes that is 8 bytes a sample,
- * 245.76 MB/s, as with one antenna; 16 bytes (mixed modes) would lap the ring, and the hook refuses them. */
-static u32 bw5_ant(void)
+static int ant_iq_on(void);
+/* What DUAL and QUAD run as at 20 MHz. The mask there is always 0x0f, every chain L1C runs (0x0c is refused): DUAL is
+ * two antennas when RX0 and RX1 can be left out (ant_iq_on), or when L1C runs only two; else it is all four. AUTO when
+ * they cannot be combined. In aligned path modes that is 8 bytes a sample, 245.76 MB/s, as with one antenna; 16 bytes
+ * (mixed modes) would lap the ring, and the hook refuses them. */
+static u32 bw5_ant(u32 ant)
 {
     if (!bw5_multi_on() || g_dual_fallback || g_quad_pa_fallback) return 0u;
-    return g_tune_quad4r ? ANT_QUAD : ANT_DUAL;
+    return !g_tune_quad4r || (ant == ANT_DUAL && ant_iq_on()) ? ANT_DUAL : ANT_QUAD;
 }
 /* The setting as it can run now. DUAL becomes AUTO after its fallback; at 20 MHz bw5_ant() decides, and an older hook
  * refuses two antennas there (0xe0000006). QUAD runs at 10 MHz when the hook advertises ODJI_CAP_QUAD, else DUAL. */
 static u32 ant_in_use(u32 ant)
 {
-    if (ant >= ANT_DUAL && g_rf_bw == 5u) return bw5_ant();
+    if (ant >= ANT_DUAL && g_rf_bw == 5u) return bw5_ant(ant);
     if (ant == ANT_QUAD) {
         if (g_dual_fallback) return 0u;
         /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP.
@@ -2797,17 +2798,17 @@ static u32 ant_drop_mask(u32 chain)
     static const u8 run[5] = { 0x4u, 0x8u, 0x1u, 0x2u, 0xcu };   /* ANT2, ANT3, RX0, RX1, DUAL */
     return chain < 5u ? 0x0fu & ~(u32)run[chain] : 0u;
 }
-/* QUAD at 10 MHz asks for L1C's 4 RX chains, and so does every setting that runs on QUAD's path (ant_iq_ok). Once L1C is in 4R during a 10 MHz session, keep 4R latched on:
- * live-verified on N3 that tearing down 4R -> 2R on a mid-session retune halts L1C (0xc001 stops). Keeping 4R
+/* QUAD at 10 MHz asks for L1C's 4 RX chains, and so does every setting that runs on QUAD's path (ant_iq_ok). Once L1C
+ * is in 4R during a 10 MHz session, keep 4R latched on: live-verified on N3 that tearing down 4R -> 2R on a mid-session retune halts L1C (0xc001 stops). Keeping 4R
  * latched keeps the AP hook's g_l1c_4r ring at 0x73280000..0x73309fff (above L1C's 4R buffers 0x73200000..0x73277fff),
  * so QUAD, DUAL and AUTO all run with zero SHARERAM overlap and instant switching.
- * At 20 MHz the first tune after a radio setup fixes the number of chains (4 only for QUAD with exp_bw5_4r), and no
+ * At 20 MHz the first tune after a radio setup fixes the number of chains (4 when they can be combined), and no
  * later tune changes it in either direction: 4R -> 2R is known to stop L1C, 2R -> 4R at 20 MHz was never tried. */
 static u32 quad4r_wanted(void)
 {
     if (g_rf_bw == 5u) {
         if (!g_radio_new) return g_tune_quad4r;
-        return bw5_multi_on() && g_bw5_multi == 2u && g_ant_set == ANT_QUAD && !g_dual_fallback ? 1u : 0u;
+        return bw5_multi_on() && !g_dual_fallback ? 1u : 0u;
     }
     if (g_rf_bw != 4u || !(g_hook_caps & ODJI_CAP_QUAD)) return 0u;
     return (g_tune_quad4r || ant_in_use(g_ant_set) == ANT_QUAD || ant_iq_ok()) ? 1u : 0u;
@@ -2828,7 +2829,7 @@ static const char *bw_note(void)
     if (g_rf_bw != 5u) return g_bw_note;
     if (g_bw5_drop) return "refused";                    /* 10 MHz follows with the reset */
     if (g_ant_set < ANT_DUAL) return "ok";
-    const u32 run = bw5_ant();
+    const u32 run = bw5_ant(g_ant_set);
     if (run == g_ant_set) return "ok";
     if (run == 0u) return bw5_multi_on() ? "ant_refused" : "one_antenna";
     return run == ANT_QUAD ? "four_antennas" : "two_antennas";
@@ -2865,7 +2866,7 @@ static int quad_pa_holds(int fd, u32 ant, const u32 w[PA_WORDS], u32 from, u32 t
     }
     return 1;
 }
-/* Before CMD_TUNE_5G for a QUAD4R tune, or a 20 MHz tune with exp_bw5_mrc: align the chains L1C runs (pa_chains) to
+/* Before CMD_TUNE_5G for a QUAD4R tune, or any 20 MHz tune that may combine antennas: align the chains L1C runs (pa_chains) to
  * path mode 2 if they landed on mixed modes (2 vs 3) at radio boot. Plans all mode-3 chains before writing any; rolls
  * back on readback mismatch.
  * Returns 1 when chains moved, PA_ALIGN_UNSET when the table holds no modes yet (n3_tune_and_clock checks
@@ -3576,7 +3577,7 @@ static int probe_hook_live(int *fdp)
                     : "[sdr] " PATH_NO_IQ_MRC ": QUAD on the CP FM detector (10 MHz), 20 MHz one antenna, lag-2 FM\n");
         } else if (g_hook_caps & ODJI_CAP_IQ_MRC) {
             out_str((g_hook_caps & ODJI_CAP_IQ_PAIR)
-                    ? "[sdr] I/Q on the A55: 10 MHz QUAD coherent MRC, 20 MHz one antenna pair-averaged\n"
+                    ? "[sdr] I/Q on the A55: coherent MRC at 10 and 20 MHz, one antenna at 20 MHz pair-averaged\n"
                     : "[sdr] I/Q on the A55: 10 MHz QUAD coherent MRC (hook without 20 MHz I/Q: lag-2 FM)\n");
         }
         g_gain_v2 = (g_hook_caps & ODJI_CAP_GAIN_V2) && !path_exists(PATH_NO_GAIN_V2);
@@ -4119,9 +4120,10 @@ static u8  g_iq_fm[IQ_FM_TILE + N3_DC_HOLD_MAX] __attribute__((aligned(64)));
  * fewer lost lines on weak recordings, up to 13 % more luma error where an echo puts a dip into the picture. */
 #define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"
 static n3_iqdc_t g_iq_dcs;
-/* For I/Q. 10 MHz I/Q is QUAD, or fewer antennas on its path (ant_iq_ok): unless no_iq_dc. 20 MHz I/Q has the same 15.36 MSPS: always in a session that may
- * combine antennas (exp_bw5_mrc, exp_bw5_4r). There one DC a job of the hook lags every step of the radio's DC, and in
- * the model the picture of 2 or 4 antennas was then worse than that of one from 14 dB up. */
+/* For I/Q. 10 MHz I/Q is QUAD, or fewer antennas on its path (ant_iq_ok): unless no_iq_dc. 20 MHz I/Q has the same
+ * 15.36 MSPS: always in a session that may combine antennas (g_bw5_multi), on one antenna too. There one DC a job of
+ * the hook lags every step of the radio's DC, and in the model the picture of 2 or 4 antennas was then worse than that
+ * of one from 14 dB up. */
 #define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)
 static int g_iq_dc_run;                            /* this epoch's I/Q goes through g_iq_dcs (bb_read_epoch) */
 

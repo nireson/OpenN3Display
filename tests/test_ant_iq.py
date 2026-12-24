@@ -71,6 +71,34 @@ int main(void)
     assert out[7] == out[8] and out[9] == out[10] and out[11] == out[12]
 
 
+def test_requests_at_20_mhz(tmp_path: Path) -> None:
+    """The same as at 10 MHz on the 20 MHz ring. An older hook: one antenna on op 9, DUAL on all four."""
+    out = _requests(tmp_path, rf'''
+int main(void)
+{{
+    fd = 3; hook_alive = 1; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
+    g_rf_bw = 5u; g_bw5_v2 = g_gapfill = g_bigreq = 1; g_tune_quad4r = 1u; g_bw5_multi = 1u;
+    g_hook_caps = {NEW}; show(); printf("%s\n", bw_note()); g_ant_set = ANT_DUAL; printf("%s\n", bw_note());
+    g_hook_caps = {OLD}; show(); g_ant_set = ANT_DUAL; printf("%s\n", bw_note()); g_hook_caps = {NEW};
+    g_no_ant_iq = 1; show(); g_no_ant_iq = 0;
+    g_dual_fallback = 1; show(); g_dual_fallback = 0;                   /* refused: one antenna for every setting */
+    g_bw5_multi = 0u; g_tune_quad4r = 0u; show();                       /* no_bw5_multi */
+    return 0;
+}}''')
+    new, old = out[0].split("|")[:-1], out[3].split("|")[:-1]
+    assert out[1:3] == ["ok", "ok"] and out[4] == "four_antennas"
+    left_out = [0xB, 0xB, 0x7, 0xE, 0xD, 0x3, 0x0]
+    assert new[6] == old[6]
+    quad = int(new[6].split()[1], 16)
+    for now, drop in zip(new, left_out):
+        assert now.split()[0].split(":")[1:] == ["f", "60000", "2523136"] and int(now.split()[1], 16) == quad | drop << 20, now
+    assert [r.split()[-1] for r in new] == ["ANT2", "ANT2", "ANT3", "RX0", "RX1", "DUAL2+3", "QUAD4R"]
+    assert [r.split()[0] for r in old[:5]] == ["0:0:60000:2523136"] + [f"{i}:{i - 1}:60000:2523136" for i in range(1, 5)]
+    assert old[5].split()[0] == "6:f:60000:2523136" and old[5].split()[1:] == old[6].split()[1:]
+    assert out[5] == out[3]
+    assert all(r.split(":")[1] in "0123" and int(r.split()[1], 16) >> 20 == 0 for r in (out[6] + out[7]).split("|")[:-1])
+
+
 START = r'''
 static void begin(u32 ant)
 {
@@ -119,6 +147,25 @@ int main(void)
 }''')
     assert out == ("start 4:f:b start 4:f:7 start 4:f:3 start 4:f:0 dual 4:f:3 auto 4:f:b ant3 4:f:7 rx0 4:f:e quad 4:f:0 "
                    "tunes=0 refusals=0 resets=4 live_bw=0 under_ui=0 torn=0 added=0 mask0c=0")
+
+
+def test_a_first_tune_with_dual_at_20_mhz_runs_four_chains_and_two_antennas(tmp_path: Path) -> None:
+    out = _run(tmp_path, _sessions() + r'''
+int main(void)
+{
+    begin(ANT_QUAD);
+    fd = -1; hook_alive = 0; cur_mode = 0; g_radio_new = 1; g_tune_quad4r = 0u;
+    new_radio(ANT_DUAL, 1); new_caps = 0x3ffu; conf_bw = 5; set_mode_analog(); run_s(20); now(bw_note());
+    const int t = tunes;
+    command("set-antenna auto"); run_s(2); now("auto"); command("set-antenna quad"); run_s(2); now("quad");
+    printf("tunes=%d ", tunes - t);
+    /* the ring is refused with one antenna set: two retunes, then that antenna alone, still at 20 MHz */
+    command("set-antenna ant3"); run_s(2); refuse_multi = -1; run_s(30); now("ant3");
+    printf("bw=%d resets=%d ends=%d", shown_bw, resets, ends); bad_things();
+    return 0;
+}''')
+    assert out == ("ok 4:f:3 auto 4:f:b quad 4:f:0 tunes=0 ant3 4:1:0 bw=5 resets=2 ends=0 "
+                   "live_bw=0 under_ui=0 torn=0 added=0 mask0c=0")
 
 
 def test_a_refused_ring_goes_back_to_the_old_path_without_a_reset(tmp_path: Path) -> None:
