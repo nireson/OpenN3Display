@@ -3224,3 +3224,30 @@ Which weights run shows as in §41.2: `readmem 611809bc 4` is not 0 at 10 MHz wi
 Full suite: **1,590 passed**, none skipped. Five faults put back on purpose (old limit, rule taken out, old gain condition, lift at 20 MHz, inverted file) are each caught. A second review (three reviewers and a checker) found no fault in the code that runs. Its strongest check: over 90,000 random jobs at 10 MHz the hook's weights, DC words and state are identical to those of the hook of the live tests (`7e00544` with `-DODJI_QUAD_PI`), whose machine code for the weight step is the same. Four gaps in tests and comments were closed; since then a test without the ARM compiler also notices an old hook or daemon in the package.
 
 ---
+
+---
+
+## 46. Low Latency Mode (pull request 57) joined with the repaired QUAD (2026-12-24)
+
+PC only: nothing of this has run on goggles. Branch `test/release-candidate`. The mode itself: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+
+| Place | What was kept |
+|---|---|
+| Decoder (`cvbs_render.inc`, `cvbs_line.c`) | Our `hx` lines. They do what the `half_px` of the pull request does, for the current line as well |
+| NTSC strips 64/64/64/48, six in Low Latency | From the pull request. With `old_way` all 11 hash cases equal its table, and all 3,273 lines of `tools/audit/golden/expected_sdr.txt` too; PAL equals §44 |
+| `iq_cut_at_need` with the look-ahead of `n3_iq_dc.h` | Unchanged. The loop cuts again when the detector held the awaited sample back. No wait ran out and no byte changed, NTSC and PAL, detector on and off (`test_iq_need_cut.py`, now on Windows too) |
+| Quad runs as Dual in Low Latency | Only at 10 MHz. At 20 MHz Dual is the same request as Quad, so there the change would only have given it a wrong name |
+| `exp_di_par` with `cfg.rows_done` | The last rows are copied by the thread that finished them: a second parallel job inside the first would have locked up |
+| Row cap of the decoder's own thread (§41) | Not used in the last strip of Low Latency: its threads take single rows until none are left, so a late helper costs less time. Matters only at 20 MHz with several antennas |
+| LCD watcher | Changed: with the mode Off it writes nothing, and the link's interrupt stays off while the link fails |
+| Ultra after a change from an NTSC to a PAL drone | Changed: only NTSC fields wait at row 560 for the early start. PAL ones did too, for up to 45 s, and were shown later |
+
+`test_iq_need_cut.py` and `test_tail_workers.py` ran in no CI job; the Linux job runs them now.
+
+Not changed, to know: the low-battery beep (from the lower of DJI's percentage and one estimated from the voltage) is on in every mode, has no switch, and can sound while the HUD still shows a healthy number. In Low Latency the recording dot is hidden with the status line.
+
+### 46.1 Tests
+
+Windows, 2026-12-24: **1,611 passed, 4 skipped** (they need Linux). Checked with the fault put back on purpose: the interrupt on again with a failing link, the watcher at work with the mode Off, PAL rows waiting for Ultra. The simulated display of `test_n3_lcd.c` ran here without its two tests of thread priorities; two of the three skipped thread tests ran once through an adapter and passed, the third depends on short sleeps and fails about one time in four on Windows, with the code of pull request 57 alone as well.
+
+**Never run on goggles:** this combination. Files: `s2_ap_hook.bin` `32a1d897`, `s2_cp_hook_n3.bin` `540be1be`, `s2_sdr_daemon` `ed0984fe`, `n3_analog_disp` `fe72f1b9`.

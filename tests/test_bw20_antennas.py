@@ -304,6 +304,7 @@ static int g_usb_2k_framing, g_spec_disabled, g_dual_fallback, g_dual_crashed, g
 static int g_rf_gain_idx = 12, g_dvr_want, g_cv_inited;
 static volatile u32 g_pa_prearm;
 static u32 g_rf_bw = 4u;
+static int g_low_latency;
 @CODE@
 
 static int probe_hook_live(int *fdp)
@@ -611,8 +612,9 @@ int main(void)
 {
     static const u32 set[] = { 0u, 2u, ANT_DUAL, ANT_QUAD };
     fd = 3; hook_alive = 1; caps = 0x1ffu; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
+    for (int low = 0; low < 2; low++)
     for (u32 bw = 4u; bw < 6u; bw++) for (u32 files = 0u; files < 3u; files++) for (int fast = 0; fast < 2; fast++) {
-        g_rf_bw = bw; g_bw5_multi = files; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
+        g_low_latency = low; g_rf_bw = bw; g_bw5_multi = files; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
         for (int i = 0; i < 4; i++) {
             g_ant_set = cur_ant = set[i]; g_radio_new = 1; g_tune_quad4r = 0u;
             g_tune_quad4r = quad4r_wanted(); g_radio_new = 0; g_quad_pa_checked = 1;
@@ -630,7 +632,11 @@ int main(void)
     four = two[:two.rindex("5:f")] + "6:f:60000:2523136 "
     assert out[:6] == [ten, ten_fast] * 3                 # 10 MHz: the files change nothing, fast mode is 2:1
     # 20 MHz: never the 2:1 decimator, which the hook refuses there, and never mask 0x0c
-    assert out[6:] == [one, one, two, two, four, four]
+    assert out[6:12] == [one, one, two, two, four, four]
+    # Low Latency Mode: Quad is Dual at 10 MHz, down to the last bit of the request; at 20 MHz nothing changes
+    dual = "5:4:0:1261568 "
+    assert out[12:18] == [ten[:ten.rindex("6:f")] + dual, ten_fast] * 3
+    assert out[18:] == out[6:12]
 
 
 def test_black_and_white_at_20_mhz_is_the_full_picture_without_colour(tmp_path: Path) -> None:
@@ -771,6 +777,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t 
 static u32 g_rf_bw = 5u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
 static int g_rf_hooked = 1;
 static char g_dvr_clip_path[128], g_scan_mask_hex[24] = "ffffffffffffffffffffff";
+static volatile u32 g_st_on_time;
 static s32 read_soc_temp_c(void) { return -100; }
 static const char *note = "ok";
 static size_t longest; static char status[2048];

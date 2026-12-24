@@ -17,6 +17,15 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 
 ---
 
+### Display registers (Low Latency Mode only)
+
+Low Latency Mode Standard and Ultra change the LCD timing through `/dev/mem` (`device/analog-sdr/n3_lcd_regs.h`): one page of the display controller (`0xf3480000`) and one of the panel's link (`0xf3502000`). Nothing else is mapped.
+
+- Only words the driver itself writes for a known timing, only between two pictures, and only if the link's version word and the whole current timing are ones measured on the N3. Otherwise the driver makes the change.
+- Volatile: 60 Hz comes back when the mode or Analog ends, and always with a power cycle.
+- With the mode Off: one read-only look at the start of Analog, no writes.
+- Measured on one N3. Details and what can go wrong: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+
 ## Atomic `/vendor` Push Protocol & Built-In Safety Guards
 
 OpenN3Display enforces five automated safety guards before any `/vendor` write:

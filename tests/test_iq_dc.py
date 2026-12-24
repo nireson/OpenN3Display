@@ -90,6 +90,7 @@ typedef long long s64;
 #include "n3_iq_demod.h"
 #include "n3_rt_budget.h"
 static u8 *g_out; static volatile u32 g_out_n;
+static volatile u64 g_bb_wr, g_bb_wake_target = ~0ULL;   /* no decoder waits: iq_cut_at_need cuts nothing */
 static void bb_ring_put(const u8 *src, u32 n) { for (u32 k = 0; k < n; k++) g_out[g_out_n++] = src[k]; }
 static void out_str(const char *s) { (void)s; }
 /* futex stand-ins: a wait returns once the word moved (the real one may also return early) */
