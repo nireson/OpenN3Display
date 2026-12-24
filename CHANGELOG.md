@@ -18,6 +18,7 @@ All notable changes to **OpenN3Display** are documented in this file.
   - **Weak-signal CVBS sync holdover (PR #40):** Preserves horizontal/vertical sync tracking through brief signal fades without false snow flashes.
 - **Analog DVR: 1080p60 MP4 replay at 1.0× real time (GitHub issue #46, `n3_play.h`, `n3_dvr.h`).**
   - Requests 3 H.264 frame decode threads across Cores 1–3, decodes YUV420P directly into NV12 via NEON (`play_to_nv12`), and adds `replay_pace()` frame pacing so 1080p60 clips play at real time instead of ~0.33× slow motion. Live-verified on N3 (`Replay H.264 decoder: 3 frame threads (rc=0)`, `50.2 fps` decode on 12 Mbps 1080p60, `2.5×` faster).
+  - *Correction (2026-12-24):* the 1.0× speed was never timed. 50.2 pictures/s are fewer than the 59.94 in a clip, and v0.6.3 can play slower than real time.
 - **Persistence, DVR, PC app & tooling hardening:**
   - **OpenDJI preflight check (PR #44):** Validates bundled/installed OpenDJI files before guided installation and reports missing or damaged packages cleanly.
   - **Head-tracking harness (PR #18):** Added head-tracking integration harness.

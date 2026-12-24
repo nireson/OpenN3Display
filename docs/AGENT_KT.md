@@ -262,10 +262,10 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 
 Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7). Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
 
-1. **#46 1080p MP4 replay** (`n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`) — **LIVE-VERIFIED on N3 (2026-12-21)**
+1. **#46 1080p MP4 replay** (`n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`) — decoder threads **LIVE-VERIFIED on N3 (2026-12-21)**, speed **not**
    - [x] The renderer log shows `Replay H.264 decoder: 3 frame threads (rc=0)`, not `1 thread, no av_dict_set`.
    - [x] Decoded frames go through the NEON YUV420P → NV12 copy (`play_to_nv12`) (`120/120` frames of real 12 Mbps 1080p60 hardware-encoded `N3_0001.MP4` decoded in `2392.1 ms` = `50.2 fps`, `19.93 ms/frame`, `2.5×` speedup over ~20 fps single-thread).
-   - [x] With `replay_pace()` dropping ~1 in 6 frames, 1080p60 clips play at real time (1.0×).
+   - [ ] **Speed.** The 1.0× noted here before was never timed: 19.93 ms a picture is more than the 16.68 ms there are, and the owner saw slow motion on 2026-12-24. The replay now goes on at a due key picture when it is 250 ms late and decodes without the deblocking filter. `[OFFLINE]` speed 0.998 on the owner's clip at 20, 26 and 31 ms a picture, not smooth. To check: `Replay total:` in `analog_disp.log` with `speed` ≥ 0.98 and `restarts=0`, and the length of a clip against a stopwatch.
 2. **#25 recovery and boot-loop guards** (`n3_menu_supervisor.sh`, `device.py` `PERSIST_SCRIPT`, `n3_analog_launcher.sh`) — **LIVE-VERIFIED on N3 (2026-12-22)**
    - [x] Menu UI that fails to bind `0x1c00` within 10 s: verified live (`BEFORE_0x1c00=0` → `Warning: menu UI did not bind 0x1c00 in 10 s; falling back to stock UI` → `AFTER_0x1c00=1`, `init.svc.dji_glasses=running`).
    - [x] `early_boots` boot-loop guard: verified live across cold reboot (boot 381 with `early_boots=3` logged `rearm_delayed_boot_381 early_boots=3` and `on_boot_skipped_boot_381 early_boots=3`, kept stock UI running + ADB active, and cleared `early_boots=0` after 60 s).

@@ -8,13 +8,28 @@
 #define REPLAY_AVI_MAX 54000u /* 15 min on the 60 fps AVI grid */
 #define REPLAY_HOLD (-2)       /* AVI placeholder: keep the previous picture for *delay */
 #define REPLAY_MAX_DELAY 3000000u
+#define REPLAY_HELD 8u         /* pictures inside the decoder: 2 with 3 frame threads */
+#define REPLAY_TIMES 400u      /* decode times in steps of 0.25 ms, the last step holds all longer ones */
+typedef struct {
+    unsigned decoded, drawn, skipped, jumps, restarts;
+    uint64_t clip_us, wall_from, draw_us, stall_us, lag_max;
+    uint16_t decode[REPLAY_TIMES];
+} replay_stats;
 typedef struct {
     FILE *f;
     unsigned frames, index, fps, timescale;
     uint8_t *meta, *sizes, *timing;
+    uint8_t *sync, *kind; /* MP4: key picture numbers, or without that table what each picture is (0: not looked yet) */
+    unsigned keys;
     uint8_t config[528];
     unsigned config_size;
-    unsigned period; /* MP4: delay of the last packet read, used for the pictures the decoder drains at the end */
+    /* The clip's clock (replay_pace) */
+    uint64_t due;    /* when the next picture is to be shown */
+    unsigned period; /* how long the last picture is shown */
+    unsigned held[REPLAY_HELD], nheld; /* MP4: the same for the pictures inside the decoder, oldest first */
+    int dropped;               /* the last picture was not drawn */
+    unsigned cost, draw, mean; /* running means: decoding a picture, drawing one, showing one (us) */
+    replay_stats all, part; /* the whole replay; since the last log line */
 } replay;
 static unsigned read_be(const uint8_t *p) {
     return ((unsigned)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
@@ -82,6 +97,10 @@ static int replay_open(replay *r, FILE *f) {
             if (n != 20 || read_be(p + 12) != 1)
                 return 0;
             data = read_be(p + 16);
+        } else if (!memcmp(p + 4, "stss", 4)) {
+            if (n < 16 || (r->keys = read_be(p + 12)) > MP4_MAX || n != 16 + 4 * r->keys)
+                return 0;
+            r->sync = p + 16;
         } else if (!memcmp(p + 4, "stsd", 4)) {
             if (n < 120 || memcmp(p + 20, "avc1", 4) || memcmp(p + 106, "avcC", 4))
                 return 0;
@@ -103,8 +122,16 @@ static int replay_open(replay *r, FILE *f) {
         }
         p += n;
     }
+    if (!r->sync)
+        r->kind = calloc(r->frames ? r->frames : 1, 1);
     return r->frames && times == r->frames && r->config_size && data >= 36 &&
            !fseek(f, (long)data, SEEK_SET);
+}
+/* How long MP4 picture i is shown, 0 if its entry is bad. A long capture gap (scan, retune, radio
+ * recovery) is real time in the clip; the player waits at most 3 s on it. */
+static unsigned replay_us(const replay *r, unsigned i) {
+    uint64_t ticks = read_be(r->timing + i * 8 + 4), us = ticks * 1000000u / r->timescale;
+    return !ticks ? 0 : us > REPLAY_MAX_DELAY ? REPLAY_MAX_DELAY : us ? (unsigned)us : 1;
 }
 static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
     if (r->index >= r->frames)
@@ -126,13 +153,9 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
         return n;
     }
     unsigned n = read_be(r->sizes + i * 4), skip = i ? 0 : r->config_size;
-    uint64_t ticks = read_be(r->timing + i * 8 + 4);
-    if (!ticks || n < 5 || skip > cap || n > cap - skip)
+    *delay = replay_us(r, i);
+    if (!*delay || n < 5 || skip > cap || n > cap - skip)
         return -1;
-    /* A long capture gap (scan, retune, radio recovery) is real time in the clip; the
-     * player waits at most 3 s on it. */
-    uint64_t us = ticks * 1000000u / r->timescale;
-    *delay = us > REPLAY_MAX_DELAY ? REPLAY_MAX_DELAY : us ? (unsigned)us : 1;
     memcpy(dst, r->config, skip);
     dst += skip;
     if (fread(dst, 1, n, r->f) != n)
@@ -149,21 +172,177 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
     return n + skip;
 }
 /* ---- Real-time pacing (issue #46) ----
- * A picture more than one frame period behind the clip's clock is decoded but not drawn,
- * so the clip keeps 1.0x speed. At least every (REPLAY_MAX_DROPS + 1)th picture is drawn,
- * and more than REPLAY_RESYNC_US behind (an SD stall) the clock restarts from now.
- * The caller only asks once now >= *due. */
-#define REPLAY_MAX_DROPS 3u
+ * The clip's clock never waits for the decoder. Being late does not matter by itself, so a replay
+ * that falls behind loses as few pictures as it can:
+ *  1. If it is enough to draw every second picture, a late one is decoded but not drawn.
+ *  2. If it is not, every decoded picture is drawn, and once the replay is REPLAY_BEHIND_US late it
+ *     goes on at the newest key picture that is due. What lies between is not decoded. The decoder
+ *     is not flushed: to it this is a stream cut at a key picture, and the pictures it still holds
+ *     come out as usual. The last one before the cut stays for the time that was left out.
+ *  3. The clock restarts only for the time the SD card kept a read waiting (replay_frame), and in a
+ *     clip more than REPLAY_RESYNC_US late that has no key picture to go to (AVI).
+ * The caller only asks once now >= due. */
+#define REPLAY_BEHIND_US 250000u
 #define REPLAY_RESYNC_US 1000000u
-static int replay_pace(uint64_t now, uint64_t *due, unsigned period, unsigned *dropped) {
-    if (now - *due > REPLAY_RESYNC_US)
-        *due = now;
-    if (!period || now - *due <= period || *dropped >= REPLAY_MAX_DROPS) {
-        *dropped = 0;
-        return 1;
+#define REPLAY_STALL_US 500000u /* a read that takes longer is a stall of the card */
+
+/* Clip time of the next packet: behind the pictures the decoder still holds. */
+static uint64_t replay_read_at(const replay *r) {
+    uint64_t t = r->due;
+    for (unsigned i = 0; i < r->nheld; i++)
+        t += r->held[i];
+    return t;
+}
+static void replay_hold(replay *r, unsigned us) {
+    if (r->nheld == REPLAY_HELD) { /* the decoder swallowed a picture: keep the time */
+        r->held[0] += r->held[1];
+        memmove(r->held + 1, r->held + 2, (REPLAY_HELD - 2) * sizeof *r->held);
+        r->nheld--;
     }
-    ++*dropped;
-    return 0;
+    r->held[r->nheld++] = us;
+}
+/* Capped, so that a gap in the clip does not count as slow pictures. */
+static void replay_mean(unsigned *mean, uint64_t us) {
+    if (us > 50000)
+        us = 50000;
+    *mean = *mean ? (*mean * 15u + (unsigned)us) / 16u : (unsigned)us;
+}
+static unsigned replay_release(replay *r) {
+    if (!r->nheld)
+        return r->period ? r->period : 16667;
+    unsigned us = r->held[0];
+    memmove(r->held, r->held + 1, --r->nheld * sizeof *r->held);
+    return us;
+}
+static void replay_advance(replay *r, uint64_t us) {
+    r->due += us;
+    r->all.clip_us += us;
+    r->part.clip_us += us;
+}
+/* Is picture i a key picture? at: its place in the file, read only without a sync table. */
+static int replay_is_key(replay *r, unsigned i, long at) {
+    if (r->sync) {
+        unsigned lo = 0, hi = r->keys;
+        while (lo < hi) {
+            unsigned mid = (lo + hi) / 2;
+            if (read_be(r->sync + mid * 4) < i + 1)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo < r->keys && read_be(r->sync + lo * 4) == i + 1;
+    }
+    if (!r->kind)
+        return 0;
+    if (!r->kind[i]) {
+        uint8_t h[5];
+        long left = (long)read_be(r->sizes + i * 4);
+        r->kind[i] = 1;
+        while (left >= 5 && !fseek(r->f, at, SEEK_SET) && fread(h, 1, 5, r->f) == 5) {
+            const unsigned len = read_be(h), type = h[4] & 31;
+            if (type == 5)
+                r->kind[i] = 2;
+            if (type == 5 || type == 1 || !len || (long)len > left - 4)
+                break;
+            at += 4 + (long)len;
+            left -= 4 + (long)len;
+        }
+    }
+    return r->kind[i] == 2;
+}
+/* Rule 2 above: move to the newest key picture that is due. */
+static void replay_catch_up(replay *r, uint64_t now) {
+    if (!r->sizes || now < r->due + REPLAY_BEHIND_US)
+        return;
+    const uint64_t from = replay_read_at(r);
+    const long here = ftell(r->f);
+    uint64_t t = from, key_t = from;
+    long at = here, key_at = here;
+    unsigned key = r->index;
+    for (unsigned i = r->index; here >= 0 && i < r->frames && t <= now; i++) {
+        if (i > r->index && replay_is_key(r, i, at)) {
+            key = i;
+            key_t = t;
+            key_at = at;
+        }
+        at += (long)read_be(r->sizes + i * 4);
+        t += replay_us(r, i);
+    }
+    if (here >= 0 && !r->sync) /* replay_is_key moved it */
+        (void)fseek(r->f, here, SEEK_SET);
+    if (key == r->index || fseek(r->f, key_at, SEEK_SET))
+        return;
+    r->all.jumps++;
+    r->part.jumps++;
+    r->all.skipped += key - r->index;
+    r->part.skipped += key - r->index;
+    r->index = key;
+    if (r->nheld)
+        r->held[r->nheld - 1] += (unsigned)(key_t - from);
+    else
+        replay_advance(r, key_t - from);
+}
+static void replay_restart(replay *r, uint64_t due) {
+    r->due = due;
+    r->all.restarts++;
+    r->part.restarts++;
+}
+/* Before each picture. 1: draw it. */
+static int replay_pace(replay *r, uint64_t now) {
+    if (!r->all.decoded)
+        return 1;
+    replay_catch_up(r, now);
+    const uint64_t lag = now > r->due ? now - r->due : 0;
+    if (lag > r->all.lag_max)
+        r->all.lag_max = lag;
+    if (lag > r->part.lag_max)
+        r->part.lag_max = lag;
+    if (now > replay_read_at(r) + REPLAY_RESYNC_US)
+        replay_restart(r, now);
+    else if (r->period && lag > r->period && !r->dropped && r->cost + r->draw / 2 < r->mean) {
+        r->dropped = 1;
+        return 0;
+    }
+    r->dropped = 0;
+    return 1;
+}
+/* After each picture: decoding took decode_us, and it is shown for delay from r->due. */
+static void replay_count(replay *r, unsigned decode_us, unsigned delay) {
+    replay_stats *s[2] = {&r->all, &r->part};
+    const unsigned step = decode_us / 250u < REPLAY_TIMES ? decode_us / 250u : REPLAY_TIMES - 1;
+    for (int i = 0; i < 2; i++) {
+        s[i]->decoded++;
+        if (s[i]->decode[step] < UINT16_MAX)
+            s[i]->decode[step]++;
+    }
+    replay_mean(&r->cost, decode_us);
+    r->period = delay;
+    replay_advance(r, delay);
+}
+static unsigned replay_decode_us(const replay_stats *s, unsigned percent) {
+    unsigned n = 0, k = 0, i = 0;
+    for (unsigned j = 0; j < REPLAY_TIMES; j++)
+        n += s->decode[j];
+    for (; i < REPLAY_TIMES && n; i++)
+        if ((k += s->decode[i]) * 100u >= n * percent)
+            break;
+    return n ? i * 250u + 125u : 0;
+}
+#define REPLAY_LOG_US 2000000u
+/* Every 2 s, and for the whole replay at its end. speed: clip time over wall time. */
+static void replay_log(replay *r, uint64_t now, int end) {
+    const replay_stats *s = end ? &r->all : &r->part;
+    const uint64_t wall = now - s->wall_from;
+    if (!s->wall_from || !s->decoded || !wall || (!end && wall < REPLAY_LOG_US))
+        return;
+    fprintf(stderr,
+            "Replay%s: clip_ms=%llu wall_ms=%llu speed=%.3f decode_us=%u/%u draw_us=%u decoded=%u drawn=%u "
+            "undrawn=%u skipped=%u jumps=%u restarts=%u stall_ms=%u lag_max_ms=%u frame=%u/%u\n",
+            end ? " total" : "", (unsigned long long)(s->clip_us / 1000u), (unsigned long long)(wall / 1000u),
+            (double)s->clip_us / (double)wall, replay_decode_us(s, 50), replay_decode_us(s, 95),
+            s->drawn ? (unsigned)(s->draw_us / s->drawn) : 0u, s->decoded, s->drawn, s->decoded - s->drawn, s->skipped,
+            s->jumps, s->restarts, (unsigned)(s->stall_us / 1000u), (unsigned)(s->lag_max / 1000u), r->index, r->frames);
+    r->part = (replay_stats){.wall_from = now};
 }
 
 /* ---- Decoded 4:2:0 planes straight into an NV12 surface of the same size ----
@@ -216,7 +395,7 @@ static int play_to_nv12(uint8_t *const plane[3], const int stride[3], unsigned w
     }
     return 1;
 }
-#ifndef N3_REPLAY_TEST
+#if !defined(N3_REPLAY_TEST) || defined(N3_REPLAY_FAKE_DECODER) /* the test brings its own h264_open */
 /* ABI used by the N3 system libavcodec. AVPacket +0x18 is data, +0x2c is size. */
 typedef struct {
     uint8_t *data[8];
@@ -240,8 +419,11 @@ static void replay_close(replay *r) {
     if (r->f)
         fclose(r->f);
     free(r->meta);
+    free(r->kind);
     *r = (replay){0};
 }
+static int h264_open(void);
+#ifndef N3_REPLAY_TEST
 /* AVDictionary helpers live in libavutil; a dlsym on libavcodec's handle also searches
  * its dependencies. Without them the decoder opens single-threaded as before. */
 static void *av_util_sym(const char *name) {
@@ -258,7 +440,11 @@ static void *av_util_sym(const char *name) {
 /* A single A55 decodes 1080p60 H.264 at ~20 fps (issue #46): ask for frame threads.
  * Options go through an AVDictionary by name, so no AVCodecContext offset is needed. */
 #define REPLAY_DECODE_THREADS "3"
-static int h264_open(void) {
+/* cheap: without the deblocking filter. Our encoder uses it, and leaving it out took 21-24 % off the
+ * decoding time on a PC (not yet measured on the goggles). In 20 s of a clip the luma stayed at 39 dB PSNR
+ * or better, and the error ends at the next key picture (0.5 s). The N3's libavcodec has the option and
+ * the value in the same AVOption table as "threads". */
+static int h264_start(int cheap) {
     if (!av.lib)
         av.lib = dlopen("libavcodec.so", RTLD_NOW);
     if (!av.lib)
@@ -284,6 +470,7 @@ static int h264_open(void) {
     void *opts = NULL;
     int threaded = dict_set && dict_free && dict_set(&opts, "threads", REPLAY_DECODE_THREADS, 0) >= 0 &&
                    dict_set(&opts, "thread_type", "frame", 0) >= 0;
+    cheap = cheap && threaded && dict_set(&opts, "skip_loop_filter", "all", 0) >= 0;
     if (!threaded && dict_free)
         dict_free(&opts);
     /* The display thread is pinned to core 3 and the decoder's threads, started in
@@ -302,29 +489,51 @@ static int h264_open(void) {
         (void)sched_setaffinity(0, sizeof pinned, &pinned);
     if (dict_free)
         dict_free(&opts); /* avcodec_open2 leaves the options it did not take */
-    fprintf(stderr, "Replay H.264 decoder: %s (rc=%d)\n",
-            threaded ? REPLAY_DECODE_THREADS " frame threads" : "1 thread, no av_dict_set", rc);
+    fprintf(stderr, "Replay H.264 decoder: %s%s (rc=%d)\n",
+            threaded ? REPLAY_DECODE_THREADS " frame threads" : "1 thread, no av_dict_set",
+            cheap ? ", no deblocking" : "", rc);
     return !rc;
 }
-/* Decode the next picture. AVI (640x360 MJPEG): into canvas, returns 1. MP4 (1920x1080
- * H.264): straight into the NV12 surface nv12 with the overlay on top, returns 2; with
+static int h264_open(void) {
+    if (h264_start(1))
+        return 1;
+    if (av.frame)
+        av.free_frame(&av.frame);
+    if (av.ctx)
+        av.free_ctx(&av.ctx);
+    return h264_start(0);
+}
+#endif
+/* Decode the next picture and set r->due to the end of it. AVI (640x360 MJPEG): into canvas, returns 1.
+ * MP4 (1920x1080 H.264): straight into the NV12 surface nv12 with the overlay on top, returns 2; with
  * show == 0 the picture is decoded (later ones refer to it) but not drawn. 0: end or error.
  * Frame threads hand pictures back a few packets late (got == 0 at first); at the end of
- * the clip empty packets drain them, each shown for the period of the last packet read. */
+ * the clip empty packets drain them. Each is shown for its own time (r->held). */
 static int replay_frame(replay *r, int show, uint32_t *canvas, uint8_t *nv12, unsigned nv12_stride,
-                        const play_overlay *ov, unsigned *delay) {
+                        const play_overlay *ov) {
     static uint8_t data[2097152 + 64];
-    if (r->fps) {
-        int len = replay_next(r, data, sizeof data - 64, delay);
-        if (len == REPLAY_HOLD)
-            return 1;
-        return len > 0 && mjd_decode(data, len, canvas, 640, 360) == 0;
-    }
-    if (!av.ctx && !h264_open())
+    unsigned delay = 0;
+    const int first = !r->all.decoded;
+    if (!r->fps && !av.ctx && !h264_open())
         return 0;
-    frame_prefix *v = av.frame;
+    uint64_t start = now_us();
     for (int got = 0; !got;) {
-        int len = replay_next(r, data, sizeof data - 64, delay);
+        const uint64_t read = now_us();
+        int len = replay_next(r, data, sizeof data - 64, &delay);
+        const uint64_t waited = now_us() - read;
+        if (len)
+            replay_mean(&r->mean, delay);
+        if (waited > REPLAY_STALL_US && !first) {
+            replay_restart(r, r->due + waited);
+            start += waited;
+            r->all.stall_us += waited;
+            r->part.stall_us += waited;
+        }
+        if (r->fps) {
+            if (len != REPLAY_HOLD && (len <= 0 || mjd_decode(data, len, canvas, 640, 360)))
+                return 0;
+            break;
+        }
         if (len < 0)
             return 0;
         struct {
@@ -339,18 +548,35 @@ static int replay_frame(replay *r, int show, uint32_t *canvas, uint8_t *nv12, un
             memset(data + len, 0, 64);
             pkt.data = data;
             pkt.size = len;
-            r->period = *delay;
-        } else {
-            *delay = r->period ? r->period : 16667;
+            replay_hold(r, delay);
         }
-        if (av.decode(av.ctx, v, &got, &pkt) < 0 || (!len && !got))
+        if (av.decode(av.ctx, av.frame, &got, &pkt) < 0 || (!len && !got))
+            return 0;
+        if (got)
+            delay = replay_release(r);
+    }
+    const uint64_t decoded = now_us();
+    if (first) /* the clock starts with the first picture, not with the opening of the decoder */
+        r->due = r->all.wall_from = r->part.wall_from = decoded;
+    replay_count(r, first ? 0 : (unsigned)(decoded - start), delay);
+    if (!r->fps) {
+        const frame_prefix *v = av.frame;
+        if (v->w != 1920 || v->h != 1080 || (v->format != 0 && v->format != 12))
+            return 0;
+        for (int j = 0; j < 3; j++)
+            if (!v->data[j] || v->stride[j] < (j ? 960 : 1920) || v->stride[j] > 8192)
+                return 0;
+        if (show && !play_to_nv12(v->data, v->stride, 1920, 1080, nv12, nv12_stride, ov))
             return 0;
     }
-    if (v->w != 1920 || v->h != 1080 || (v->format != 0 && v->format != 12))
-        return 0;
-    for (int j = 0; j < 3; j++)
-        if (!v->data[j] || v->stride[j] < (j ? 960 : 1920) || v->stride[j] > 8192)
-            return 0;
-    return !show || play_to_nv12(v->data, v->stride, 1920, 1080, nv12, nv12_stride, ov) ? 2 : 0;
+    if (show) {
+        const uint64_t took = now_us() - decoded;
+        replay_mean(&r->draw, took);
+        r->all.drawn++;
+        r->part.drawn++;
+        r->all.draw_us += took;
+        r->part.draw_us += took;
+    }
+    return r->fps ? 1 : 2;
 }
 #endif

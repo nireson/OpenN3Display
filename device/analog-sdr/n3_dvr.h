@@ -14,9 +14,8 @@
 #define GUARD_HANDOFF DVR_DIR "guard_handoff"
 static pid_t worker;
 static int fallback, playing, avi_active, avi_error, avi_was, user_stop, term_sent;
-static uint64_t started, guard_check, next_frame, watchdog_at, term_at;
+static uint64_t started, guard_check, watchdog_at, term_at;
 static unsigned seen_segment;
-static unsigned replay_dropped, replay_period; /* replay_pace() state (n3_play.h) */
 static replay player;
 static struct {
     char path[160];
@@ -248,6 +247,7 @@ static int display_thread_sched(int live) {
 }
 static void end_replay(void) {
     fprintf(stderr, "Replay ended at frame %u\n", player.index);
+    replay_log(&player, now_us(), 1);
     replay_close(&player);
     playing = 0;
     if (display_thread_sched(1))
@@ -381,8 +381,7 @@ static void dvr_collect(input_ctl_t *ic) {
             fprintf(stderr, "Replay %s frames=%u\n", clips[selected].path, player.frames);
             playing = 1;
             (void)display_thread_sched(0);
-            next_frame = now_us();
-            replay_dropped = replay_period = 0;
+            player.due = now_us();
             ic->menu.page = MP_CLOSED;
         } else {
             end_replay();

@@ -110,7 +110,7 @@ def test_mp4_replay_keeps_real_time_speed() -> None:
     play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")
     # Frame threads by name through an AVDictionary (no AVCodecContext offsets); without
     # av_dict_set the decoder still opens, single-threaded.
-    opened = _function(play, "h264_open")
+    opened = _function(play, "h264_start")
     assert '"av_dict_set"' in opened and '"av_dict_free"' in opened
     assert '"threads", REPLAY_DECODE_THREADS' in opened and '"thread_type", "frame"' in opened
     assert "threaded ? &opts : NULL" in opened
@@ -130,9 +130,21 @@ def test_mp4_replay_keeps_real_time_speed() -> None:
     assert "vst2q_u8" in _function(play, "play_uv_row")
     # The loop draws only pictures that are on time and leaves AVI on its 640x360 path.
     loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
-    pace = loop.index("replay_pace(now, &next_frame, replay_period, &replay_dropped)")
+    pace = loop.index("replay_pace(&player, now)")
     assert pace < loop.index("replay_frame(&player, show,") < loop.index("if (!show) continue;")
     assert "if (got == 1) render_nv12(work_canvas" in loop
     assert loop.index('ui_banner(&ui, "Playing a clip') < loop.index("replay_frame(")
     assert "usleep(5000); continue;" not in loop
-    assert "replay_dropped = replay_period = 0;" in _function(_source("n3_dvr.h"), "dvr_collect")
+    assert "player.due = now_us();" in _function(_source("n3_dvr.h"), "dvr_collect")
+    # Measured on every replay: a line every 2 s and one for the whole clip.
+    assert loop.index("replay_log(&player, now, 0);") < loop.index("if (now < player.due)")
+    end = _function(_source("n3_dvr.h"), "end_replay")
+    assert end.index("replay_log(&player, now_us(), 1);") < end.index("replay_close(&player);")
+
+
+def test_replay_decodes_without_deblocking_only_if_the_library_takes_it() -> None:
+    play = _source("n3_play.h")
+    start, opened = _function(play, "h264_start"), _function(play, "h264_open")
+    assert 'cheap = cheap && threaded && dict_set(&opts, "skip_loop_filter", "all", 0) >= 0;' in start
+    # Refused: a new decoder without the option.
+    assert opened.index("h264_start(1)") < opened.index("av.free_ctx(&av.ctx);") < opened.index("return h264_start(0);")

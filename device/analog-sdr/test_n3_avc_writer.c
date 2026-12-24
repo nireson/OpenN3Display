@@ -230,7 +230,7 @@ static unsigned clip_frames(const char *name) {
     static uint8_t dst[70000];
     while (replay_next(&r, dst, sizeof dst, &delay) > 0) got++;
     assert(got == n);
-    free(r.meta);
+    free(r.meta), free(r.kind);
     fclose(f);
     return n;
 }

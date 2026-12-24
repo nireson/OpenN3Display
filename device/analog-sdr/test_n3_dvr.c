@@ -578,7 +578,7 @@ static void reset(void) {
     /* n3_dvr.h state, as at renderer start */
     worker = 0;
     fallback = playing = avi_active = avi_error = avi_was = user_stop = term_sent = 0;
-    started = guard_check = next_frame = watchdog_at = term_at = 0;
+    started = guard_check = watchdog_at = term_at = 0;
     seen_segment = 0;
     clip_count = selected = 0;
     memset(&player, 0, sizeof player);
