@@ -1163,6 +1163,7 @@ static void *ui_reader_main(void *arg)
         r.sync = status_sync(text);
         r.has_offset = status_offset(text, &r.offset_khz);
         if (!status_ant(text, r.ant_active)) r.ant_active[0] = 0;
+        if (!status_bw(text, &r.wide_radio, r.bw_note)) r.wide_radio = access(BW5_ACTIVE_PATH, F_OK) == 0;
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
                                               st.st_mtim.tv_nsec != scan.st_mtim.tv_nsec)) {
@@ -1171,7 +1172,6 @@ static void *ui_reader_main(void *arg)
             r.n_hits = scan_hits(text, r.hits);
             r.scans++;
         }
-        r.wide_radio = access(BW5_ACTIVE_PATH, F_OK) == 0;
         /* The age of the first voltage line is unknown, so the second read comes soon. */
         if (now_us() >= log_at) {
             size_t n = read_tail(SYSTEM_LOG_PATH, text, sizeof text);
@@ -1697,16 +1697,15 @@ static void input_poll(input_ctl_t *ic)
 /* What to draw now. frame_age: how long ago the last picture came. */
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const ant[ANT_MODES] = { "Auto", "2", "3", "Dual", "Quad" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" };
     static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
     static const char *names[3];
-    /* Bandwidth: the one running now, or the one picked for the next start */
-    const int wide_now = ic->read.wide_radio, wide_next = ic->rf_bw == 5;
-    const char *const rf_bw = wide_next == wide_now ? (wide_now ? "20 MHz" : "10 MHz")
-                            : wide_next ? "20 MHz next start" : "10 MHz next start";
+    /* Bandwidth: the one running now, the one picked for the next start, or that 20 MHz did not run */
+    const int wide_now = ic->read.wide_radio;
+    const menu_rf_note_t rf_note = menu_rf_note(ic->read.bw_note);
     const char *notice = dvr_notice_text();
     const int scanning = shm->mode == 2u && frame_age < SCAN_STEP_US, searching = scanning || ic->chan.n_tries;
     if (ic->chan.n_tries)
@@ -1722,7 +1721,8 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     const int picture = hud.bars > 0 && !hud.gone && !hud.card && !searching;
     if (!picture) ic->trend.n = 0;
     const int trend = picture ? hud_trend_step(&ic->trend, shm->signal_db, now) : 0;
-    const int waves = menu_ant_label(ic->ant_mode, ic->read.ant_active, ant_label);
+    const int waves = menu_ant_label(menu_ant_expected(ic->ant_mode, ic->read.ant_active, rf_note),
+                                     ic->read.ant_active, ant_label);
     snprintf(left_key, sizeof left_key, "%s|%d|%d|%d", ic->chan.name, ic->ant_mode, wide_now, waves);
     const int left_shown = hud_left_shown(&ic->left, left_key, ic->menu.page != MP_CLOSED, hud.bars <= 1, now);
     /* The clips page: up to 3 names; without any, why (recording, reading the SD), or none yet. */
@@ -1754,12 +1754,12 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
             [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
             [SET_DECODER] = ic->preset ? "Hybrid" : "Quality", [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
-            [SET_ANTENNA] = ant[ic->ant_mode], [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
+            [SET_ANTENNA] = menu_ant_value(ic->ant_mode, rf_note), [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
             [SET_SHARPNESS] = sharp[ic->sharpness], [SET_DESPIKE] = ic->despike ? "On" : "Off",
             [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
             [SET_CHROMA_SMOOTH] = ic->chroma_smooth ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
-            [SET_RF_BW] = rf_bw,
+            [SET_RF_BW] = menu_bw_value(wide_now, ic->rf_bw == 5, rf_note),
         },
         .anim_ms = (unsigned)(now / 1000u),
     };

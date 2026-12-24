@@ -655,6 +655,46 @@ static void suite_readings(void)
         CHECK(menu_ant_label(map[i].set, map[i].active, label) == map[i].waves && !strcmp(label, map[i].label));
     }
 
+    /* bw= and bw_note= of the status: what runs, and why it is not what was picked */
+    static const struct { const char *status; int ok, wide; const char *note; } rf[] = {
+        { "version=1\nbw=20\nbw_note=ok\nfps=60\n", 1, 1, "ok" },
+        { "version=1\nbw=10\nbw_note=refused\n", 1, 0, "refused" },
+        { "version=1\nbw=20\nbw_note=four_antennas\n", 1, 1, "four_antennas" },
+        { "version=1\nbw=20\n", 1, 1, "" },
+        { "version=1\nbw=10\nbw_note=a_word_that_is_too_long\n", 1, 0, "" },   /* not cut, dropped */
+        { "version=1\nbw=10\nbw_note=refus", 1, 0, "" },                       /* half a line */
+        { "version=1\nfps=60\n", 0, 7, "" }, { "version=1\nbw=2\n", 0, 7, "" }, { "rf_bw=20\n", 0, 7, "" }, { "", 0, 7, "" },
+    };
+    for (unsigned i = 0; i < sizeof rf / sizeof rf[0]; i++) {
+        char note[16] = "x";
+        int wide = 7;
+        CHECK(status_bw(rf[i].status, &wide, note) == rf[i].ok && wide == rf[i].wide && !strcmp(note, rf[i].note));
+    }
+    /* The Bandwidth tile, for (runs, picked, note). Only a choice that is still open is called "next start". */
+    static const struct { int now, next; const char *note, *value; } bw[] = {
+        { 0, 0, "ok", "10 MHz" }, { 1, 1, "ok", "20 MHz" }, { 0, 1, "ok", "20 MHz next start" }, { 1, 0, "ok", "10 MHz next start" },
+        { 0, 1, "refused", "10 MHz, 20 failed" }, { 1, 1, "refused", "20 MHz failed" }, { 0, 0, "refused", "10 MHz" },
+        { 1, 0, "refused", "10 MHz next start" }, { 0, 1, "no_hook", "10 MHz only" }, { 0, 0, "no_hook", "10 MHz" },
+        { 0, 0, "bench_guarded", "10 MHz" }, { 1, 1, "one_antenna", "20 MHz" }, { 1, 1, "two_antennas", "20 MHz" }, { 0, 0, "", "10 MHz" },
+    };
+    for (unsigned i = 0; i < sizeof bw / sizeof bw[0]; i++)
+        CHECK(!strcmp(menu_bw_value(bw[i].now, bw[i].next, menu_rf_note(bw[i].note)), bw[i].value));
+    /* The Antenna tile: the setting, and how many run when that is another number. */
+    static const struct { int set; const char *note, *value; int corner; } an[] = {
+        { ANT_QUAD, "ok", "Quad", ANT_QUAD }, { ANT_QUAD, "one_antenna", "Quad, 1 now", ANT_AUTO },
+        { ANT_QUAD, "ant_refused", "Quad, 1 now", ANT_AUTO }, { ANT_QUAD, "two_antennas", "Quad, 2 now", ANT_DUAL },
+        { ANT_QUAD, "refused", "Quad", ANT_QUAD }, { ANT_DUAL, "ok", "Dual", ANT_DUAL },
+        { ANT_DUAL, "one_antenna", "Dual, 1 now", ANT_AUTO }, { ANT_DUAL, "four_antennas", "Dual, 4 now", ANT_QUAD },
+        { ANT_DUAL, "two_antennas", "Dual", ANT_DUAL },         /* the status of a moment ago, when Quad was set */
+        { ANT_AUTO, "one_antenna", "Auto", ANT_AUTO }, { ANT_2, "one_antenna", "2", ANT_2 }, { ANT_3, "two_antennas", "3", ANT_3 },
+    };
+    for (unsigned i = 0; i < sizeof an / sizeof an[0]; i++) {
+        const menu_rf_note_t note = menu_rf_note(an[i].note);
+        CHECK(!strcmp(menu_ant_value(an[i].set, note), an[i].value));
+        CHECK(menu_ant_expected(an[i].set, "", note) == an[i].corner);      /* before the first ant_active= */
+        CHECK(menu_ant_expected(an[i].set, "ANT2", note) == an[i].set);     /* then ant_active= decides */
+    }
+
     char name[4] = "";
     tuned_channel c = { 9, 9 };
     CHECK(status_tuned("link=1\ntuned_band=0\ntuned_ch=1\nfps=60\n", name, &c));
@@ -1254,11 +1294,12 @@ static void draw_help(void)
 {
     overlay_rect r[3] = { { 0 } };
     static const char *const onoff[] = { "On", "Off", NULL };
-    static const char *const values[SET_COUNT][5] = {
-        [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
+    static const char *const values[SET_COUNT][10] = {
+        [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
         [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
         [SET_DECODER] = { "Hybrid", "Quality" }, [SET_VSIGN] = { "+1", "-1" },
-        [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start" },
+        [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
+                        "10 MHz only" },
         [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
     };
     static const menu_page_t pages[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
@@ -1270,7 +1311,7 @@ static void draw_help(void)
                 g_m.col = col;
                 const int kind = menu_tile(pages[p], row, col);
                 const char *const *list_of = kind < SET_COUNT && values[kind][0] ? values[kind] : onoff;
-                for (int i = 0; i < 5 && list_of[i]; i++) {
+                for (int i = 0; i < 10 && list_of[i]; i++) {
                     if (kind < SET_COUNT) v.value[kind] = list_of[i];
                     const char *help = pages[p] == MP_MORE && kind == TILE_BACK ? "Back to the first page"
                                      : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "", 0);
@@ -1295,7 +1336,13 @@ static void draw_help(void)
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual", 0), "Joins antennas 2 and 3"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "Stronger colour, one antenna"));
+    /* true with one, two or four antennas at 20 MHz */
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "Stronger colour, good signal"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed", 0), "20 MHz did not work this time"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only", 0), "20 MHz is not available here"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now", 0), "At 20 MHz one antenna runs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 2 now", 0), "At 20 MHz antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual, 4 now", 0), "At 20 MHz all 4 antennas run"));
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Best on a weak signal"));
     CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
     CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));

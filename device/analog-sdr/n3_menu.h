@@ -20,8 +20,9 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
- * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and on one antenna
- * at 20 MHz; the setting itself is kept, so 10 MHz brings QUAD back (s2_sdr_daemon_n3.c ant_in_use). */
+ * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support. At 20 MHz one antenna
+ * runs unless the hooks can combine and exp_bw5_mrc or exp_bw5_4r is there; the setting itself is kept, so 10 MHz
+ * brings QUAD back (s2_sdr_daemon_n3.c ant_in_use). */
 enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
@@ -140,6 +141,45 @@ static int menu_ant_label(int setting, const char *active, char out[8])
     if (run < 0) run = setting;
     snprintf(out, 8, "%s", name[run]);
     return waves[run];
+}
+
+/* What the receiver's bw_note= says (s2_sdr_daemon_n3.c bw_note). */
+typedef enum { RFN_OK, RFN_REFUSED, RFN_NO_HOOK, RFN_ONE, RFN_TWO, RFN_FOUR } menu_rf_note_t;
+static menu_rf_note_t menu_rf_note(const char *word)
+{
+    if (!strcmp(word, "refused")) return RFN_REFUSED;
+    if (!strcmp(word, "no_hook")) return RFN_NO_HOOK;
+    if (!strcmp(word, "one_antenna") || !strcmp(word, "ant_refused")) return RFN_ONE;
+    if (!strcmp(word, "two_antennas")) return RFN_TWO;
+    if (!strcmp(word, "four_antennas")) return RFN_FOUR;
+    return RFN_OK;   /* also "bench_guarded": the bench flag is no choice of the menu */
+}
+
+/* The Bandwidth tile: what runs now, and what the next start does when that differs. After 20 MHz was picked and did
+ * not run, it says so: "next start" would promise the same start for ever. */
+static const char *menu_bw_value(int wide_now, int wide_next, menu_rf_note_t note)
+{
+    if (wide_next && note == RFN_REFUSED) return wide_now ? "20 MHz failed" : "10 MHz, 20 failed";
+    if (wide_next && !wide_now && note == RFN_NO_HOOK) return "10 MHz only";
+    if (wide_next == wide_now) return wide_now ? "20 MHz" : "10 MHz";
+    return wide_next ? "20 MHz next start" : "10 MHz next start";
+}
+
+/* The Antenna tile: the setting, and at 20 MHz how many antennas run when that is another number. */
+static const char *menu_ant_value(int setting, menu_rf_note_t note)
+{
+    static const char *const name[ANT_MODES] = { "Auto", "2", "3", "Dual", "Quad" };
+    if (setting < 0 || setting >= ANT_MODES) setting = ANT_DEFAULT;
+    if (setting == ANT_DUAL) return note == RFN_ONE ? "Dual, 1 now" : note == RFN_FOUR ? "Dual, 4 now" : "Dual";
+    if (setting == ANT_QUAD) return note == RFN_ONE ? "Quad, 1 now" : note == RFN_TWO ? "Quad, 2 now" : "Quad";
+    return name[setting];
+}
+
+/* The setting for menu_ant_label(): with no ant_active= yet, the corner names what is going to run. */
+static int menu_ant_expected(int setting, const char *active, menu_rf_note_t note)
+{
+    if ((setting != ANT_DUAL && setting != ANT_QUAD) || (active && active[0])) return setting;
+    return note == RFN_ONE ? ANT_AUTO : note == RFN_TWO ? ANT_DUAL : note == RFN_FOUR ? ANT_QUAD : setting;
 }
 
 static void menu_open(n3_menu *m, menu_page_t page)

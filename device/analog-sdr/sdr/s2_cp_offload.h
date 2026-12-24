@@ -33,19 +33,24 @@
 #define CP_OP_DEMOD_15M     2u  /* Full 15.36 MSPS [1,1]/2 IF + 360-MRC + 42.3dB LUT + Click Blank */
 #define CP_OP_DEMOD_7M_BW   3u  /* 7.68 MSPS 2:1 anti-aliased B/W 360-MRC + Click Blank            */
 #define CP_OP_RESET_STATE   4u  /* Reset CP continuous discriminator / IF / DC state               */
-#define CP_OP_DEMOD_30M     5u  /* 30.72 MSPS 1-antenna ring, lag-2 discriminator to 15.36 MSPS.
-                                 * n_samps counts 15.36 MSPS outputs (16 ring bytes each)          */
+#define CP_OP_DEMOD_30M     5u  /* gone: the lag-2 discriminator at 20 MHz. A CP hook that reports 'C30Q' has no
+                                 * op 5 and op 7; 20 MHz is I/Q only (ops 9 and 10)                 */
 #define CP_OP_DEMOD_QUAD    6u  /* 15.36 MSPS 4-antenna i8x4 (8 B/sample) differential MRC         */
-#define CP_OP_DEMOD_30M_QUAD 7u /* reserved: the AP refuses QUAD at bw=5 (L1C runs 2 chains there)  */
 #define CP_OP_MRC4_IQ_15M   8u  /* 15.36 MSPS 4-ant i8x4 -> coherent MRC -> 15.36 MSPS int8 I/Q (2 B/samp) */
 #define CP_OP_IQ_30M_PAIR   9u  /* 30.72 MSPS 1-antenna int16 ring (8 B a slot, word 0 = I | Q << 16) -> DC
                                  * per AP chord-fit segment, [1,1]/2 pair average -> 15.36 MSPS int8 I/Q
                                  * (2 B a sample). n_samps counts outputs (16 ring bytes each); CP mode 8 */
-#define CP_OP_MRC4_IQ_30M   CP_OP_IQ_30M_PAIR   /* old name; 4-antenna QUAD does not run at 20 MHz */
+#define CP_OP_MRC4_IQ_30M   10u /* 30.72 MSPS i8x4 ring (8 B a slot, 2 or 4 live chains) -> pair sum + coherent MRC
+                                 * -> 15.36 MSPS int8 I/Q (2 B a sample). n_samps counts outputs (16 ring bytes
+                                 * each, even). seg[] words 0..7 as op 8 {dc_w, w_ri}, then 8 = kI, 9 = kQ, the DC
+                                 * of a weighted pair (n3_mrc4_dc30) */
 
 /* Feature words: the CP hook sets bench[CP_CAPS*_WORD] before cp_ready. */
 #define CP_CAPS_WORD        7u
-#define CP_CAPS_30M         0x4d303343u   /* 'C30M' - CP_OP_DEMOD_30M present */
+#define CP_CAPS_30M         0x51303343u   /* 'C30Q' - 20 MHz ops 9 (one antenna) and 10 (2 or 4 antennas) present, op 5
+                                           * gone. Hooks up to v0.6.2 say 'C30M' (0x4d303343: ops 5 and 9). The words
+                                           * differ on purpose: an AP and a CP hook of different age do not agree on the
+                                           * 20 MHz ops, so such a pair reports no ODJI_CAP_BW5 and runs at 10 MHz */
 #define CP_CAPS2_WORD       6u
 #define CP_CAPS_QUAD        0x44415551u   /* 'QUAD' - CP_OP_DEMOD_QUAD (i8x4, 8 B/sample) present */
 #define CP_CAPS3_WORD       5u
@@ -64,11 +69,16 @@
                                            * coherent 4-ant MRC (and 20 MHz with ODJI_CAP_IQ_PAIR) */
 #define ODJI_CAP_IQ_PAIR    (1u << 7)     /* set with ODJI_CAP_IQ_MRC: FM flag 0x20000 also runs one antenna at
                                            * 20 MHz (CP_OP_IQ_30M_PAIR). Hooks with only bit 6 refuse that */
+#define ODJI_CAP_MRC4_30M    (1u << 8)     /* 20 MHz with mask 0x0f and FM flag 0x20000: coherent MRC of 2 or 4 antennas on
+                                           * 8 B i8x4 slots (CP_OP_MRC4_IQ_30M), and ODJI_TUNE_QUAD4R at bw=5. Such a hook
+                                           * runs 20 MHz as I/Q only: an FM request there answers 0xe0000006 */
 
 /* CMD_TUNE_5G a1 flags (older hooks ignore a1; the host sends a flag only to a hook that reports its cap). */
 #define ODJI_TUNE_PA_PREARM (1u << 0)     /* exp_pa_prearm: path_align_arm() before the tune (DUAL, 10 MHz) */
-#define ODJI_TUNE_QUAD4R    (1u << 1)     /* QUAD at 10 MHz: 4R request word 0x7124fff4 = 1 for this tune (else 0);
-                                           * L1C maps all 4 RX chains at the switch (n3_lk_load.h stub) */
+#define ODJI_TUNE_QUAD4R    (1u << 1)     /* QUAD: 4R request word 0x7124fff4 = 1 for this tune (else 0); L1C maps all
+                                           * 4 RX chains at the switch (n3_lk_load.h stub). At bw=5 only a hook with
+                                           * ODJI_CAP_MRC4_30M does it (its ring moves above L1C's buffers); older hooks
+                                           * ignore the flag there */
 
 /* Job flags (bitmask) */
 #define CP_FLG_DUAL_MRC     (1u << 0)  /* 2-antenna instantaneous 360-deg coherent MRC (ANT2+ANT3) */

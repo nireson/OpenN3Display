@@ -100,7 +100,7 @@ static u64 thread_cpu_us(void) { return 0; }
 static void rt_check(n3_rt_budget *b, int p) { (void)b; (void)p; }
 @STAGE@
 @SPSC@
-static int g_iq_dc; static u32 g_rf_bw = 4u;
+static int g_iq_dc; static u32 g_rf_bw = 4u, g_bw5_multi;
 struct odji_req { u32 cmd; };
 static const u8 *g_src; static u32 g_fail_at; static u32 g_split;
 static u32 rng = 7u;
@@ -300,10 +300,12 @@ def test_one_byte_per_sample_with_markers_in_place_for_any_split(tmp_path: Path)
     assert aligned == 1                           # same delay as the old detector
 
 
-def test_route_changes_and_failed_reads_lose_nothing(tmp_path: Path) -> None:
-    bad, pair_dc, fm_same, lost = _stage(tmp_path, MAIN_ROUTES)
+@pytest.mark.parametrize("multi", [0, 1])
+def test_route_changes_and_failed_reads_lose_nothing(tmp_path: Path, multi: int) -> None:
+    main = MAIN_ROUTES.replace("g_iq_dc = 1;", f"g_iq_dc = 1; g_bw5_multi = {multi}u;", 1)
+    bad, pair_dc, fm_same, lost = _stage(tmp_path, main)
     assert bad == 0 and lost == 0
-    assert pair_dc == 0                           # never on the 20 MHz pair stream
+    assert pair_dc == (10 if multi else 0)        # on the 20 MHz pair stream only with exp_bw5_mrc / exp_bw5_4r
     assert fm_same == 1
 
 
@@ -325,13 +327,17 @@ def test_flag_is_read_once_and_needs_fp16() -> None:
     assert '#define PATH_EXP_IQ_DC         ODJI_DIR "/exp_iq_dc"' in DAEMON
     assert DAEMON.count("path_exists(PATH_EXP_IQ_DC)") == 1
     main = _func("int c_main(int argc, char **argv)")
-    assert "g_iq_dc = g_iq_dc_perf && cpu_has_fp16();" in main
+    assert "g_iq_dc_ok = cpu_has_fp16();\n    g_iq_dc = g_iq_dc_perf && g_iq_dc_ok;" in main
     assert main.index("path_exists(PATH_EXP_IQ_DC)") < main.index("spawn_worker_thread(")
     assert re.search(r"^static int g_iq_dc\s+= 0;", DAEMON, re.M)
     assert len(re.findall(r"\bg_iq_dc = ", DAEMON)) == 1
     epoch = _func("static int bb_read_epoch(")
     assert "const int dc = iq && IQ_DC_ACTIVE();" in epoch
-    assert "#define IQ_DC_ACTIVE()  (g_iq_dc && g_rf_bw == 4u)" in DAEMON
+    # at 20 MHz with every session that may combine antennas (the weights leave DC steps to it), whatever exp_iq_dc says;
+    # g_bw5_multi stays 0 on a CPU without FP16
+    assert "#define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)" in DAEMON
+    assert "g_bw5_multi = !g_iq_dc_ok ? 0u : " in _func("static void pick_startup_bw(void)")
+    assert main.index("g_iq_dc_ok = cpu_has_fp16();") < main.index("pick_startup_bw")
     assert len(re.findall(r"\bg_iq_dc_run = ", DAEMON)) == 1 and "g_iq_dc_run = dc;" in epoch
 
 
@@ -349,8 +355,8 @@ def test_tail_goes_out_wherever_the_stream_ends() -> None:
     assert DAEMON.count("__ATOMIC_RELAXED) + (g_dump_buf ? iq_tail_len() : 0u), rsp") == 2
 
 
-def test_perf_fields_only_with_the_flag() -> None:
+def test_perf_fields_only_where_the_stage_may_run() -> None:
     worker = _func("static void demod_worker_main(void)")
-    part = worker[worker.index("if (g_iq_dc_perf) {"):]
+    part = worker[worker.index("if (g_iq_dc_perf || (g_rf_bw == 5u && g_bw5_multi)) {"):]
     part = part[:part.index("\n                }\n")]
     assert re.findall(r'" (iqdc\w*)="', part) == ["iqdc", "iqdcst", "iqdcfit"] == re.findall(r'" (iqdc\w*)="', DAEMON)

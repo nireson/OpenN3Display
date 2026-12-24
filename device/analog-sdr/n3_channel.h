@@ -40,7 +40,8 @@ typedef struct {
     int n_hits;                   /* channels that stood out in the last scan */
     scan_hit hits[SCAN_HITS];
     int goggles_mv;               /* 0: unknown */
-    int wide_radio;               /* the receiver runs at 20 MHz (bw5_active) */
+    int wide_radio;               /* the receiver runs at 20 MHz (bw= of the status, else bw5_active) */
+    char bw_note[16];             /* bw_note= of the status, menu_rf_note(); "ok": what was picked runs */
     int goggles_pct;              /* DJI's battery percentage; -1: unknown */
     char ant_active[12];          /* ant_active= of the status: QUAD4R, DUAL2+3, ANT2...; "": unknown */
 } ui_readings;

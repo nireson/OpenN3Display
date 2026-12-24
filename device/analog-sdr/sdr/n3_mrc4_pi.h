@@ -3,8 +3,9 @@
  * n3_mrc4_pi.h - coherent 4-antenna weights that follow fading: one step of the power method per job, on
  * differences of nearby samples, and one common scale that fills the int8 I/Q the CP sends.
  *
- * Only in the opt-in AP hook variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi) and its host tests. The shipped hook
- * uses n3_mrc4_iq.h. The CP kernel (CP_OP_MRC4_IQ_15M) is the same for both.
+ * The weights of every 20 MHz stream on 2 or 4 antennas (CP_OP_MRC4_IQ_30M), through s2_quad_pi.h. At 10 MHz only in the
+ * bench variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi): the shipped hook uses n3_mrc4_iq.h there, with the same CP
+ * kernel (CP_OP_MRC4_IQ_15M).
  *
  *   d_k,c = z_c(probe 2k) - z_c(probe 2k + 1)     5 or 8 samples apart: the DC offset of the chain cancels
  *   y_k   = sum_c u_c d_k,c                       the combiner output for that difference
@@ -102,6 +103,22 @@ N3_PI_FN void n3_pi_put(uint32_t *par, const uint32_t v[4], int32_t g)
         w[0] = (int16_t)(((int16_t)v[c] * g) >> 8);
         w[2] = (int16_t)((((int32_t)v[c] >> 16) * g) >> 8);
     }
+}
+
+/* DC of a weighted 30.72 MSPS pair for CP_OP_MRC4_IQ_30M. p[0..7] = {dI01, dQ01, dI23, dQ23, Wr01, Wi01, Wr23, Wi23},
+ * the DC negated, in codes; k[0] = 2 * sum(dI * Wr - dQ * Wi), k[1] = 2 * sum(dI * Wi + dQ * Wr), so that
+ * (sum of W * (raw pair) + k) >> 9 is n3_mrc4_combine_30m_ref(). |d| <= 256, |W| <= 1024: far inside int32. */
+static inline void n3_mrc4_dc30(volatile uint32_t *k, const uint32_t p[8])
+{
+    int32_t ki = 0, kn = 0, kq = 0;
+    for (uint32_t i = 0u; i < 4u; i += 2u) {
+        ki = n3_pi_add(ki, p[i], p[i + 4u]);
+        kn = n3_pi_add(kn, p[i + 1u], p[i + 5u]);
+        kq = n3_pi_add(kq, p[i], p[i + 5u]);
+        kq = n3_pi_add(kq, p[i + 1u], p[i + 4u]);
+    }
+    k[0] = (uint32_t)((ki - kn) * 2);
+    k[1] = (uint32_t)(kq * 2);
 }
 
 /* z[c][k]: the probes of chain c, int16 I | Q << 16 at 16x the ring's int8. Probes 2k and 2k + 1 are a pair.

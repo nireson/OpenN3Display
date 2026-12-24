@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The opt-in AP hook variant with fast QUAD weights (-DODJI_QUAD_PI, s2_quad_pi.h, sdr/n3_mrc4_pi.h).
+"""The fast antenna weights of the AP hook (s2_quad_pi.h, sdr/n3_mrc4_pi.h): in the shipped hook at 20 MHz, in the bench
+variant (-DODJI_QUAD_PI) at 10 MHz too.
 
 Host tests of the real headers on synthetic i8x4 rings, all OFFLINE. The host build
-traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. The shipped hook must
-not change: without the switch the source still gives the shipped binary, byte for byte."""
+traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. At 10 MHz
+the shipped hook must give what it gave before, and its source must give the shipped binary, byte for byte."""
 
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ HARNESS = r"""
 #include "n3_mrc4_iq.h"
 @SHIPPED@
 #include "s2_quad_pi.h"
+@SHIPPED_10@
 #define PI2 6.283185307179586
 #define NMAX (2048 * 400)
 static uint32_t ring[NMAX * 2];
@@ -115,9 +117,54 @@ def _between(src: str, start: str, end: str) -> str:
     return src[a:src.index(end, a) + len(end)]
 
 
-# The shipped quad_dc_probe() with its state, cut from the hook source.
-SHIPPED = (_between(HOOK, "static struct {\n    int32_t  dc_q10[8];", "} g_qdc;\n") +
-           _between(HOOK, "static __attribute__((noinline)) void quad_dc_probe(", "\n}\n"))
+# The 10 MHz QUAD probe as it was up to v0.6.2, frozen here: what the shared probe has to give at 10 MHz, bit for bit.
+OLD_PROBE = r"""
+static void old_dc_probe(const uint32_t *src, uint32_t n_samps,
+                         int cold_seed, uint32_t out_dc[4], uint32_t *out_ma)
+{
+    uint32_t z[4][24];
+    uint32_t n = dcf_count(n_samps, 80u);
+    if (n > 24u) n = 24u;
+    if (cold_seed) {
+        uint32_t *zp = (uint32_t *)&g_qdc;
+        for (uint32_t i = 0u; i < sizeof(g_qdc) / 4u; i++) zp[i] = 0u;
+    }
+    const uint32_t *p = src;
+    uint32_t step = DCF_SHORT * 2u;
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t ww[2];
+#if defined(__ARM_FEATURE_DSP)
+        __asm__("ldrd %0, %1, [%2]" : "=r"(ww[0]), "=r"(ww[1]) : "r"(p), "m"(*(const uint32_t (*)[2])p));
+#else
+        ww[0] = p[0]; ww[1] = p[1];
+#endif
+        const int8_t *b = (const int8_t *)ww;
+        for (uint32_t c = 0u; c < 4u; c++) {
+            z[c][k] = ((uint32_t)(uint16_t)(b[2u * c] * 16)) | ((uint32_t)(uint16_t)(b[2u * c + 1u] * 16) << 16);
+        }
+        p += step;
+        step = (80u * 2u) - step;
+    }
+    int32_t dc[8];
+    uint32_t max_ma = 0u;
+    for (uint32_t c = 0u; c < 4u; c++) {
+        const uint32_t d = dcf_fit(z[c], n, &g_qdc.dc_q10[2u * c], &g_qdc.dc_q10[2u * c + 1u],
+                                   &g_qdc.ma[c], &g_qdc.idle[c]);
+        dc[2u * c]      = ((int16_t)(d & 0xffffu) + 8) >> 4;
+        dc[2u * c + 1u] = (((int32_t)d >> 16) + 8) >> 4;
+        if (g_qdc.ma[c] > max_ma) max_ma = g_qdc.ma[c];
+    }
+    for (uint32_t w = 0u; w < 4u; w++) {
+        const uint32_t c = 4u * (w >> 1) + (w & 1u);
+        out_dc[w] = (uint32_t)(uint16_t)(-dc[c]) | ((uint32_t)(uint16_t)(-dc[c + 2u]) << 16);
+    }
+    *out_ma = max_ma;
+}
+"""
+
+# Its state, and the shipped hook's 10 MHz probe, both cut from the hook source.
+SHIPPED = _between(HOOK, "static struct {\n    int32_t  dc_q10[8];", "} g_qdc;\n") + OLD_PROBE
+SHIPPED_10 = _between(HOOK, "static __attribute__((noinline)) uint32_t quad_dc_probe(", "\n}\n")
 
 
 def _run(tmp_path: Path, body: str, *flags: str) -> list[dict]:
@@ -126,7 +173,7 @@ def _run(tmp_path: Path, body: str, *flags: str) -> list[dict]:
         pytest.skip("no host C compiler")
     c = tmp_path / "t.c"
     exe = tmp_path / "t.exe"
-    c.write_text(HARNESS.replace("@SHIPPED@", SHIPPED).replace("@BODY@", body), encoding="utf-8")
+    c.write_text(HARNESS.replace("@SHIPPED@", SHIPPED).replace("@SHIPPED_10@", SHIPPED_10).replace("@BODY@", body), encoding="utf-8")
     subprocess.run([gcc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-attributes", "-Werror",
                     "-fsanitize=signed-integer-overflow,shift,bounds,integer-divide-by-zero",
                     "-fsanitize-undefined-trap-on-error", *flags, "-I", str(SRC), "-I", str(SRC / "sdr"), str(c), "-o", str(exe),
@@ -379,7 +426,7 @@ def test_the_shipped_seed_finds_no_dc_and_the_variant_does(tmp_path: Path) -> No
     out = _run(tmp_path, r"""
 int main(void) { for (int c = 0; c < 4; c++) amp[c] = 20; dcq[1] = -73; make(4096);
     uint32_t dc[4], ma;
-    quad_dc_probe(ring, 256u, 1, dc, &ma);
+    old_dc_probe(ring, 256u, 1, dc, &ma);
     printf("{\"dc\":%d,\"ma\":%u}\n", -((int32_t)dc[1] >> 16), ma);
     ma = quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     printf("{\"dc\":%d,\"ma\":%u}\n", -((int32_t)g_pi.w.par[1] >> 16), ma);
@@ -469,12 +516,77 @@ int main(void) { long pos = 0; int bad = 0, jobs = 0;
         const uint32_t mine = quad_pi_probe(ring + 2 * pos, n, 0u);
         const __typeof__(g_qdc) after = g_qdc;
         g_qdc = before;
-        quad_dc_probe(ring + 2 * pos, n, 0, dc, &ma);
+        old_dc_probe(ring + 2 * pos, n, 0, dc, &ma);
         bad += ma != mine || memcmp(dc, g_pi.w.par, 16) || memcmp(&after, &g_qdc, sizeof g_qdc);
         jobs++; pos += n;
     }
     printf("{\"bad\":%d,\"jobs\":%d}\n", bad, jobs); return 0; }""")
     assert out[0]["bad"] == 0 and out[0]["jobs"] > 150
+
+
+def test_the_shipped_hook_probes_10_mhz_as_before(tmp_path: Path) -> None:
+    """quad_dc_probe() of the shipped hook runs on the shared probe now. Same DC words, same level for the gain loop and
+    same state as the frozen old probe for any job length, with cold seeds in between, whatever a 20 MHz stream left in
+    g_pi, and also right after the 256-sample seed."""
+    out = _run(tmp_path, r"""
+int main(void) { long pos = 0; int bad = 0, jobs = 0, colds = 0, found = 0;
+    amp[0] = 9; amp[1] = 70; hz[1] = 90; dci[2] = 20; dcq[1] = -30; sigma = 4.0; make(300000);
+    job(0, 2048u, QUAD_PI_IQ | QUAD_PI_COLD);                    /* leftovers of a stream with the fast weights */
+    while (pos < 290000) {
+        const uint32_t cold = jobs == 0 || jobs % 17 == 5, n = cold ? 256u : jobs % 3 ? 2048u : 4u + 4u * (uint32_t)(rnd() * 511);
+        uint32_t dc[4], ma;
+        const __typeof__(g_qdc) before = g_qdc;
+        const uint32_t mine = quad_dc_probe(ring + 2 * pos, n, cold);
+        const __typeof__(g_qdc) after = g_qdc;
+        g_qdc = before;
+        old_dc_probe(ring + 2 * pos, n, (int)cold, dc, &ma);
+        bad += ma != mine || memcmp(dc, g_pi.w.par, 16) || memcmp(&after, &g_qdc, sizeof g_qdc);
+        found += labs((long)((int32_t)dc[1] >> 16) - 30) < 8; colds += cold; jobs++; pos += n;
+    }
+    printf("{\"bad\":%d,\"jobs\":%d,\"colds\":%d,\"found\":%d}\n", bad, jobs, colds, found); return 0; }""")[-1]
+    assert out["bad"] == 0 and out["jobs"] > 150 and out["colds"] > 8 and out["found"] > 100
+    # and the weights of 10 MHz stay those of sdr/n3_mrc4_iq.h, behind that DC
+    assert re.search(r"else \{\s+qma = quad_dc_probe\(chunk_src, take, g_cp_need_reseed\);[^}]*"
+                     r"if \(iq_out\) mrc4_iq_weights\(chunk_src, take, qdc, 0\);\s+\}", HOOK)
+    assert "else init_mean_abs = quad_dc_probe(psrc, 256u, 1u);" in HOOK
+
+
+def test_an_empty_chain_does_not_set_the_noise_floor(tmp_path: Path) -> None:
+    """DUAL at 20 MHz: RX0 and RX1 are empty. With zeros there or a last bit that toggles, the two live chains keep the
+    weights, also after a gain step down."""
+    body = r"""
+static double drop(int c, double t) { (void)c; return t < 0.004 ? 1.0 : 0.5; }
+int main(void) { amp[0] = amp[1] = 0; amp[2] = 9; amp[3] = 6; sigma = 1.6; nz[0] = nz[1] = 0; env = drop;
+    make(2048 * 80);
+    int8_t *b = (int8_t *)ring;
+    for (long k = 0; k < 2048 * 80; k++) for (int i = 0; i < 4; i++) b[8 * k + i] = @LSB@ ? (int8_t)-(rnd() < 0.5) : 0;
+    (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
+    for (int j = 0; j < 80; j++) job(2048l * j, 2048u, QUAD_PI_IQ | (j == 0 || j == 30 ? QUAD_PI_COLD : 0u));
+    return 0; }"""
+    for lsb in "01":
+        out = _run(tmp_path, body.replace("@LSB@", lsb))
+        tail = out[10:30] + out[45:]
+        assert sum(j["share"][0] + j["share"][1] for j in tail) / len(tail) < 0.01, lsb      # 0.000; 0.06 without the rule
+        assert sum(j["eff"] for j in tail) / len(tail) > 0.9, lsb
+
+
+def test_faint_chains_are_still_rated_by_their_noise(tmp_path: Path) -> None:
+    """All four under 1.5 codes: none of them is empty, and the noisy one is turned down as at any other level."""
+    out = _run(tmp_path, """int main(void) { amp[0] = amp[1] = amp[2] = 1.3; amp[3] = 0.3; sigma = 0.3; nz[3] = 5;
+        stream(2048u, 200); return 0; }""")
+    tail = out[60:]
+    assert max(j["ma"] for j in tail) < 24
+    assert sum(j["share"][3] for j in tail) / len(tail) < 0.2      # 0.11; 0.35 with every faint chain taken as empty
+
+
+def test_a_new_stream_starts_from_equal_weights(tmp_path: Path) -> None:
+    """The lines of the cold arm, from the hook: what the last stream left must not steer the first job of the next."""
+    arm = _between(HOOK, "            g_cp_need_reseed = 1u;\n#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)\n",
+                   "#ifndef ODJI_QUAD_PI\n")
+    arm = arm[arm.index("TARGET_G3_1400)\n") + len("TARGET_G3_1400)\n"):arm.rindex("#ifndef")]
+    out = _run(tmp_path, """int main(void) { sigma = 1.0; stream(2048u, 40); ph0[0] += 3.1; ph0[2] += 1.7;
+""" + arm + """        stream(2048u, 4); return 0; }""")
+    assert out[40]["eff"] > 0.995, out[40]                          # 0.983 from the old weights
 
 
 def test_gain_loop_input_has_the_shipped_scale(tmp_path: Path) -> None:
@@ -483,7 +595,7 @@ def test_gain_loop_input_has_the_shipped_scale(tmp_path: Path) -> None:
 int main(void) { amp[2] = 75; dci[2] = 12; sigma = 2.0; make(2048 * 60);
     double a = 0, b = 0, c = 0;
     uint32_t dc[4], ma;
-    for (int j = 0; j < 60; j++) { quad_dc_probe(ring + 4096 * j, 2048u, j == 0, dc, &ma); if (j > 9) a += ma; }
+    for (int j = 0; j < 60; j++) { old_dc_probe(ring + 4096 * j, 2048u, j == 0, dc, &ma); if (j > 9) a += ma; }
     for (int j = 0; j < 60; j++) { ma = quad_pi_probe(ring + 4096 * j, 2048u, QUAD_PI_IQ | (j == 0)); if (j > 9) b += ma; }
     for (int j = 0; j < 60; j++) { ma = quad_pi_probe(ring + 4096 * j, 2048u, j == 0); if (j > 9) c += ma; }
     printf("{\"iq\":%.4f,\"m7\":%.4f}\n", b / a, c / a); return 0; }""")
@@ -538,7 +650,10 @@ def test_default_build_is_the_shipped_hook(tmp_path: Path) -> None:
     _needs_14_2()
     blob, syms = _link(tmp_path)
     assert blob == PREBUILT.read_bytes()
-    assert "g_pi" not in syms and "g_mrc4" in syms
+    assert not [s for s in syms if s.startswith("__aeabi_") or s in ("memcpy", "memset")]
+    # both sets of weights: g_mrc4 for 10 MHz, g_pi for 20 MHz, at the address that the header gives for the PC
+    assert "g_mrc4" in syms and f"readmem {syms['g_pi']:x} 54 " in PROBE_H
+    assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
 
 
 def test_variant_fits_and_needs_no_helpers(tmp_path: Path) -> None:
@@ -551,6 +666,28 @@ def test_variant_fits_and_needs_no_helpers(tmp_path: Path) -> None:
     assert f"readmem {syms['g_pi']:x} 54 " in PROBE_H
     assert f"readmem {syms['g_pi'] + 0x78:x} 10 " in PROBE_H
     assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
+
+
+def test_20_mhz_slots_give_the_same_words(tmp_path: Path) -> None:
+    """QUAD_PI_X2: the probes of a 30.72 MSPS ring span the same time as at 15.36. A ring with every slot twice, read
+    with the flag, must give the DC words, weights and level of the plain ring, job after job."""
+    body = r"""
+static uint32_t wide[2048 * 16];
+int main(void) { sigma = 2.0; dci[0] = -3; dcq[0] = 3; dcq[1] = -40; make(2048 * 4);
+    for (long k = 0; k < 2048 * 8; k++) { wide[2 * k] = ring[2 * (k >> 1)]; wide[2 * k + 1] = ring[2 * (k >> 1) + 1]; }
+    const uint32_t len[4] = { 256u, 2048u, 1024u, 4096u };
+    uint32_t w[2][4][8], ma[2][4];
+    for (uint32_t x = 0u; x < 2u; x++) {
+        memset(&g_pi, 0, sizeof g_pi); memset(&g_qdc, 0, sizeof g_qdc);
+        for (int j = 0; j < 4; j++) {
+            ma[x][j] = quad_pi_probe(x ? wide : ring, len[j], (j ? QUAD_PI_IQ | QUAD_PI_SLOW : QUAD_PI_COLD) | (x ? QUAD_PI_X2 : 0u));
+            memcpy(w[x][j], g_pi.w.par, 32); }
+    }
+    int same = 1;
+    for (int j = 0; j < 4; j++) same &= !memcmp(w[0][j], w[1][j], 32) && ma[0][j] == ma[1][j];
+    printf("{\"same\":%d,\"ma\":%u}\n", same, ma[0][3]); return 0; }"""
+    out = _run(tmp_path, body)
+    assert out[0]["same"] == 1 and out[0]["ma"] > 200
 
 
 def test_dc_follows_what_the_daemon_says_in_every_job(tmp_path: Path) -> None:
@@ -573,13 +710,12 @@ def test_daemon_and_variant_mean_the_same_flag_bit() -> None:
     # request and detector follow the same condition, and only for I/Q
     assert "if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;" in daemon
     assert "const int dc = iq && IQ_DC_ACTIVE();" in daemon
-    # free in the shipped hook: every other use of the word is one of these masks
-    shipped = re.sub(r"#ifdef ODJI_QUAD_PI.*?(?:#else|#endif)", "", HOOK, flags=re.S)
-    body = shipped[shipped.index("const int wait_win      = (flags & 1u)"):]
+    # nothing else reads that bit: every other use of the word is one of these masks
+    body = HOOK[HOOK.index("const int wait_win      = (flags & 1u)"):]
     used = set(re.findall(r"flags & (\w+)", body[:body.index("\n}\n")]))
     assert used == {"1u", "2u", "8u", "16u", "64u", "4096u", "8192u", "16384u", "BW5V2_FM_FLAG", "FM_FLG_IQ_OUT",
                     "N3_FAST_REQUEST"} & used and "FM_FLG_IQ_OUT" in used
-    assert "flags >>" not in body[:body.index("\n}\n")]
+    assert body[:body.index("\n}\n")].count("flags >>") == 1
 
 
 def test_build_script_cannot_install_the_variant() -> None:
@@ -605,9 +741,12 @@ def test_the_build_names_the_daemons_flag_file() -> None:
     assert path in said and "exp_iq_dc" in PROBE_H
 
 
-def test_variant_code_sits_behind_its_switch() -> None:
+def test_which_bandwidth_runs_which_weights() -> None:
+    """Shipped hook: fast weights at 20 MHz only. The bench variant takes them at 10 MHz too."""
     assert HOOK.count('#include "s2_quad_pi.h"') == 1
-    assert "#ifdef ODJI_QUAD_PI" in HOOK[HOOK.index('#include "s2_quad_pi.h"') - 240:HOOK.index('#include "s2_quad_pi.h"')]
+    assert "#ifdef ODJI_QUAD_PI\n#define QUAD_USES_PI(x2) 1\n#else\n#define QUAD_USES_PI(x2) (x2)\n" in HOOK
+    assert HOOK.count("if (QUAD_USES_PI(x2)) {") == 2
+    assert len(re.findall(r"= quad_pi_probe\(|return quad_pi_probe\(", HOOK)) == 3
     for name in ("s2_sdr_daemon_n3.c", "s2_cp_hook_n3.c", "build_userspace.ps1"):
         text = (SRC / name).read_text(encoding="utf-8")
         assert "QUAD_PI" not in text and "n3_mrc4_pi" not in text

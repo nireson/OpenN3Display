@@ -386,12 +386,18 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
     case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
     case SET_ANTENNA:
+        if (strstr(v, "1 now")) return "At 20 MHz one antenna runs";
+        if (strstr(v, "2 now")) return "At 20 MHz antennas 2 and 3";
+        if (strstr(v, "4 now")) return "At 20 MHz all 4 antennas run";
         return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
              : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
     case SET_DECODER: return UI_IS("Quality") ? "The older decoder, to compare" : "The newer decoder, the normal one";
     case SET_AUTOLEVEL: return UI_IS("On") ? "Evens out dark or bright scenes" : "The picture as the camera sends it";
     case SET_VSIGN: return "Try -1 if NTSC colours look wrong";
-    case SET_RF_BW: return !strncmp(v, "20", 2) ? "Stronger colour, one antenna" : "Best on a weak signal";
+    case SET_RF_BW:
+        if (strstr(v, "failed")) return "20 MHz did not work this time";
+        if (UI_IS("10 MHz only")) return "20 MHz is not available here";
+        return !strncmp(v, "20", 2) ? "Stronger colour, good signal" : "Best on a weak signal";
     default: return NULL;
     }
 #undef UI_IS

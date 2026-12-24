@@ -36,7 +36,7 @@ def test_constants_match_headers(sim) -> None:
     hook = (SDR / "s2_ap_hook.c").read_text(encoding="utf-8")
     assert "#define RING_SHORT_CHUNK 4096u" in snap and sim.RING_SHORT_CHUNK == 4096
     assert "#define IQ_BW5_MAX         0x0008a000u" in hook and sim.RING_LEN == 0x8A000
-    assert sim.SNAP_V1 == 253952 and sim.SNAP_V2 == 311296 and sim.YIELD_GUARD == 188416
+    assert sim.SNAP_V1 == 253952 and sim.SNAP_V2 == 434176 and sim.YIELD_GUARD == 188416
     for name, val in (("BW5V2_YIELD_LOW", sim.YIELD_LOW), ("BW5V2_YIELD_EARLY", sim.YIELD_EARLY),
                       ("BW5V2_TICK_B", 245760), ("BW5V2_YIELD_EVERY", 25), ("BW5V2_FM_FLAG", 0x10000)):
         m = re.search(rf"#define {name}\s+(0x[0-9a-f]+|\d+)u", v2)
@@ -110,8 +110,14 @@ def test_opt_in_wiring() -> None:
     # rule 5: a wait for a TX slot sends the v2 loop back to the poll and snap before it reads
     wait = hook[hook.index("while ((tx_slot_seq - g_tx_rd) >= TX_RING_SLOTS) {"):]
     wait = wait[:wait.index("uint32_t slot = tx_slot_seq & TX_RING_MASK;")]
-    assert "if (bw5v2 && tw != 0u) continue;" in wait
-    assert wait.index("if (g_tx_err || tw > 1500u) break;") < wait.index("if (bw5v2 && tw != 0u) continue;")
+    assert wait.index("if (g_tx_err || ++tx_wait > 1500u) break;") < wait.index("if (bw5v2) { v2_due = 1; break; }") \
+        < wait.index("VTASK_DELAY(1);") < wait.index("if (g_tx_err || tx_wait > 1500u) break;") \
+        < wait.index("if (v2_due) continue;") < wait.index("tx_wait = 0u;")
+    # the 1,500-tick limit counts over all passes: tx_wait lives outside the loop and is cleared by a free slot alone
+    loop = hook[hook.rindex("void run_iq_field_fm("):]
+    loop = loop[:loop.index("\n}\n")]
+    assert loop.count("tx_wait    = 0u;") == 1 and loop.count("tx_wait = 0u;") == 1
+    assert loop.index("tx_wait    = 0u;") < loop.index("while (produced < total_out_bytes")
 
 
 def test_ap_linker_guard() -> None:

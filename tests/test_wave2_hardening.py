@@ -111,6 +111,10 @@ BW_PICK = r"""
 #include <unistd.h>
 typedef int64_t s64; typedef int32_t s32; typedef uint32_t u32;
 #define ODJI_CAP_BW5 (1u << 0)
+#define ODJI_CAP_IQ_MRC (1u << 6)
+#define ODJI_CAP_MRC4_30M (1u << 8)
+#define PATH_EXP_BW5_MRC "exp_bw5_mrc"
+#define PATH_EXP_BW5_4R "exp_bw5_4r"
 #define PATH_BW5_EXPERIMENTAL "bw5_experimental"
 #define PATH_BW5_ACTIVE "bw5_active"
 #define PATH_GUARD_ACK "analog-ack"
@@ -142,7 +146,7 @@ static void run(const char *name)
 }
 int main(void)
 {
-    g_hook_caps = ODJI_CAP_BW5;
+    g_hook_caps = ODJI_CAP_BW5; g_rf_hooked = 1;       /* each run(): a start after a radio setup */
     put(PATH_MENU_CONF, NULL); put(PATH_BW5_EXPERIMENTAL, NULL); put(PATH_GUARD_ACK, NULL);
     run("none");
     put(PATH_MENU_CONF, "conf_v=2\nband=A\nrf_bw=5\n");
@@ -168,7 +172,19 @@ int main(void)
     printf("[%s] ", said);
     g_hook_caps = ODJI_CAP_BW5; g_bw5_refused = 1;
     run("refused");
-    printf("[%s]", said);
+    printf("[%s]\n", said);
+    /* hooks that combine antennas at 20 MHz have it as I/Q only: with no_iq_mrc they stay at 10 MHz */
+    g_bw5_refused = 0; g_hook_caps = ODJI_CAP_BW5 | ODJI_CAP_MRC4_30M;
+    run("new hook, no_iq_mrc");
+    printf("[%s] ", said);
+    g_hook_caps |= ODJI_CAP_IQ_MRC;
+    run("new hook");
+    /* several antennas: with a file, and only where the detector with DC tracking can run (FP16) */
+    put(PATH_EXP_BW5_4R, "");
+    run("4r file, no FP16"); printf("multi=%u ", g_bw5_multi);
+    g_iq_dc_ok = 1;
+    run("4r file"); printf("multi=%u", g_bw5_multi);
+    put(PATH_EXP_BW5_4R, NULL);
     put(PATH_MENU_CONF, NULL); put(PATH_GUARD_ACK, NULL); put(PATH_BW5_ACTIVE, NULL);
     return 0;
 }
@@ -183,10 +199,11 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
     funcs = "\n".join(_c_func(daemon, sig) for sig in (
         "static s32 parse_dec(const char *s)", "static int path_exists(const char *p)",
         "static u32 menu_conf_rf_bw(void)"))
-    globals_ = "\n".join(re.search(rf"^static (?:int|u32) {g};.*$", daemon, re.M)[0]
-                          for g in ("g_hook_caps", "g_bw5_refused", "g_bw_next"))
+    globals_ = "\n".join(re.search(rf"^static (?:int |u32 |){g}(?: = [^;]+)?;", daemon, re.M)[0]
+                          for g in ("g_hook_caps", "g_bw5_refused", "g_bw_next", "g_bw5_drop", "g_bw5_tries", "g_bw_pick_due",
+                                    "g_radio_new", "g_rf_hooked", "g_bw5_multi", r"const char \*g_bw_note", "g_iq_dc_ok"))
     funcs += "\n" + globals_ + "\n" + "\n".join(_c_func(daemon, sig) for sig in (
-        "static int bw5_request(void)", "static int bw5_allowed(int request)", "static void pick_startup_bw(void)"))
+        "static int bw5_hook_ok(void)", "static int bw5_request(void)", "static int bw5_allowed(int request)", "static void pick_startup_bw(void)"))
     starts = re.search(r"^static int starts_with\(.*$", daemon, re.M)[0]
     version = re.search(r"^#define MENU_CONF_VERSION .*$", daemon, re.M)[0]
     src = tmp_path / "bw.c"
@@ -198,7 +215,9 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
     out = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30).stdout
     assert out == ("none=4 menu=5a menu+guard=5a old=4 v1=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
                    "nocap=4 [[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n] "
-                   "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]")
+                   "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]\n"
+                   "new hook, no_iq_mrc=4 [[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q "
+                   "only)\n] new hook=5a 4r file, no FP16=5a multi=0 4r file=5a multi=2")
 
 
 def test_hook_rehold_only_after_confirmed_switch_and_settle() -> None:
@@ -755,7 +774,7 @@ def test_guarded_reset_handoff() -> None:
     bound = rf[:rf.index("g_guard_reset_us = 0ULL;\n    const char *script")]
     # Under a bound UI: never reset; ask for the handoff first, end the session only after the wait.
     assert bound.index("touch_file(PATH_GUARD_RESET)") < bound.index('touch_file(ODJI_DIR "/disp_stop")')
-    assert "GUARD_RESET_WAIT_US" in bound and "return -1;" in bound
+    assert "GUARD_RESET_WAIT_US" in bound and bound.count("return RF_SWITCH_REFUSED;") == 2 and "return -1;" not in bound
     launcher = _read("n3_analog_launcher.sh")
     watch = _func(launcher, "guard_reset_watch")
     assert (watch.index('[ -e "$RUN_DIR/guard_reset" ]') < watch.index('"$RUN_DIR/guard_handoff"')

@@ -833,9 +833,9 @@ lk_stage_shell() {
             fi
             # Install 60B 4R 5.8 GHz wakeup stub (0x73068040..0x7306807b) + L1C2 trampoline (0x7305b41e->0x73068041):
             # wakes all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1) on 5.8 GHz only while the AP hook's request word
-            # 0x7124fff4 (L1C DTCM 0x2004fff4, set by CMD_TUNE_5G for QUAD at 10 MHz) is not 0. With it at 0 L1C stays
-            # stock 2R, so its RXDFE buffers stay below the capture rings. Same words as LK_QUAD_BODY in n3_lk_load.h.
-            # Opt-out: /data/local/tmp/odji/no_quad4r.
+            # 0x7124fff4 (L1C DTCM 0x2004fff4, set by CMD_TUNE_5G for QUAD at 10 MHz, and at 20 MHz with exp_bw5_4r)
+            # is not 0. With it at 0 L1C stays stock 2R, so its RXDFE buffers stay below the capture rings. Same words
+            # as LK_QUAD_BODY in n3_lk_load.h. Opt-out: /data/local/tmp/odji/no_quad4r.
             if [ ! -f /data/local/tmp/odji/no_quad4r ]; then
                 pre_qstub="$(lk_send_cmd "dw 0x73068040 1" 250000)"
                 if ! printf '%s' "$pre_qstub" | grep -qi "00000000"; then

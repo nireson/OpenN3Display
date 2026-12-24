@@ -2,6 +2,7 @@
 
 > **Branch:** `overnight/analog-limits-2026-12-20` (branched from `origin/main` `2fa8927`, v0.5.0)
 > **Hardware touched:** **NONE** (strictly offline; zero `adb`, `fastboot`, `s2_usb3_ctl`, or `die_probe` commands run).
+> **Files removed since:** `tests/test_bw5_avg7_prototype.py`, `device/analog-sdr/sdr/test_n3_lag2.c`, `tools/overnight/lag2_variants.c` and `tools/overnight/cp_mode7_avg.inc` (2026-12-23, see git history).
 > **Evidence labels:** Every figure below is tagged **[measured-offline]**, **[modelled]**, **[from-docs]**, or **[unverified]**.
 
 ---

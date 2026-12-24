@@ -1,21 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * s2_quad_pi.h - QUAD probe, per-chain DC and weights of the opt-in AP hook variant (-DODJI_QUAD_PI). Included by
- * s2_ap_hook.c in place of mrc4_iq_weights(); replaces quad_dc_probe() too. Also built by tests/test_quad_pi.py.
+ * s2_quad_pi.h - QUAD (mask 0x0f) probe, per-chain DC and weights of s2_ap_hook.c. Also built by tests/test_quad_pi.py.
+ *   Shipped hook: at 20 MHz all of it (2 or 4 antennas). At 10 MHz only the probe, in mode 0, for the DC and the level;
+ *     the weights there are those of sdr/n3_mrc4_iq.h.
+ *   Bench variant (-DODJI_QUAD_PI, build_hooks.ps1 -QuadPi): all of it at both bandwidths.
  *
  * One set of 24 ring reads a job serves the gain loop, the DC and the weights (n3_mrc4_pi.h).
  *   Coherent I/Q: 12 pairs over the whole job. The CP subtracts a slow DC per chain, 1/16 a job, whose words move only
  *     when they are more than 1.25 codes off. That keeps a static offset out of the int8 range. The radio's fast DC
  *     steps stay in the output for the A55, which sees every sample.
- *   Mode 7 (I/Q flag clear): probes, fit and DC words of the shipped hook, except after a cold seed.
+ *   Mode 7 (I/Q flag clear) and 10 MHz of the shipped hook: probe places and fit of DUAL, and its DC words. In the bench
+ *     variant a cold seed there goes by the rule below; the shipped hook starts the fit from 0.
  *
  * Which DC the CP subtracts depends on the A55 detector behind it. The daemon says so in every request: FM flag bit 18
- * (FM_FLG_A55_DC), set only while sdr/n3_iq_dc.h runs (file exp_iq_dc).
+ * (FM_FLG_A55_DC), set only while sdr/n3_iq_dc.h runs: at 20 MHz whenever antennas are combined, at 10 MHz with the
+ * file exp_iq_dc.
  *   set:   slow DC as above.
  *   clear: fast DC, the words of this job's fit, as the shipped hook sends them. The shipped detector does not follow
  *          DC steps, and with slow DC it was worse than the shipped QUAD in about half of the model's cases. With the
  *          tracking detector fast DC put the worst lines more than 0.3 dB behind slow DC in 29 % of the cases.
- * The shipped hook does not read bit 18, and a daemon that does not know it leaves it clear: every pair works.
+ * The shipped hook reads bit 18 only at 20 MHz, and a daemon that does not know it leaves it clear: every pair works.
  *
  * Cold seed (new stream, gain change): the fit starts from the mean of 24 probes spread over the job if that is more
  * than QUAD_PI_FAR from the DC in use, else from the DC in use. The shipped probe starts from 0 and takes 8 probes
@@ -35,10 +39,16 @@
  * difference a job and falls by 1/32, so a chain with interference that comes and goes stays marked. It starts at 2^15
  * for all: without that the first 1 to 7 jobs of a stream gave up to a third of the signal away (host tests).
  *
+ * Empty chains (DUAL at 20 MHz runs with RX0 and RX1 at 0): a chain without a carrier has next to no noise of its own.
+ * As the smallest noise it would turn every live chain down to a few 1/128, and a last bit that toggles then took 25 to
+ * 47 % of the weight (host model). So a chain under QUAD_PI_EMPTY and under a quarter of the loudest does not set the
+ * noise floor: it goes in as very noisy. A live chain that far down has under a sixteenth of the power of the loudest.
+ *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
  *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
- *                          last word is fast_dc (1 = fast DC in the last job). The shipped hook keeps the power of chain 0 (g_mrc4)
- *                          at that address, which never gets that large.
+ *                          last word is fast_dc (1 = fast DC in the last job). In the shipped hook the weights and noise there are
+ *                          live only at 20 MHz. Hooks up to v0.6.2 keep the power of chain 0 (g_mrc4) at that
+ *                          address, which never gets that large.
  *   readmem 611809e8 10    (16 bytes) noise of RX0, RX1, ANT2, ANT3; all alike within 2x = no chain is turned down.
  */
 #ifndef S2_QUAD_PI_H
@@ -48,9 +58,11 @@
 #define QUAD_PI_COLD 1u       /* mode bits of quad_pi_probe() */
 #define QUAD_PI_IQ   2u       /* coherent I/Q; clear: mode 7 */
 #define QUAD_PI_SLOW 4u       /* with QUAD_PI_IQ: the A55 follows the DC (FM_FLG_A55_DC >> 16) */
+#define QUAD_PI_X2   8u       /* 30.72 MSPS slots, two per output: strides doubled, the pairs span the same time */
 #define QUAD_PI_BAND 20480    /* 1.25 codes, Q14 */
 #define QUAD_PI_FAR  6144     /* 6 x mean_abs = 3.8 carrier radii, Q10: a DC further off is found from the mean */
 #define QUAD_PI_TRIES 4u      /* jobs in a row without a fit after a cold seed before dcf_fit() takes the mean */
+#define QUAD_PI_EMPTY 24u     /* 1.5 codes, in the 1/16 codes of g_qdc.ma */
 
 static struct quad_pi {
     n3_mrc4_pi_t w;           /* +0x00; w.id is the word the PC reads */
@@ -82,6 +94,7 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         if (n > N3_PI_PROBES) n = N3_PI_PROBES;
     }
     uint32_t span = DCF_SHORT;
+    if (mode & QUAD_PI_X2) { pitch *= 2u; spans *= 2u; span *= 2u; }   /* output samples -> ring slots */
     for (uint32_t k = 0u; k < n; k++) {
         uint32_t ww[2];
 #if defined(__ARM_FEATURE_DSP)
@@ -140,7 +153,14 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
     }
     pi->w.id = N3_PI_ID;
     n3_pi_put(pi->w.par, pi->w.dc, -16);              /* 1/16 code -> negated codes */
-    if (n && (mode & QUAD_PI_IQ)) n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, pi->noise);
+    if (n && (mode & QUAD_PI_IQ)) {
+        int32_t nz[4];
+        for (uint32_t c = 0u; c < 4u; c++) {
+            const uint32_t ma = g_qdc.ma[c];
+            nz[c] = (ma < QUAD_PI_EMPTY && ma * 4u < max_ma) ? 1 << 30 : pi->noise[c];
+        }
+        n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, nz);
+    }
     return max_ma;
 }
 #endif /* S2_QUAD_PI_H */

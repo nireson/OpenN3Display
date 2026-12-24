@@ -5,7 +5,7 @@ holdover design, N3 bench history and opt-in synchronization diagnostics.
 
 This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
-> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (v0.6.2, 2026-12-21) is receive-only analog at 60.0 fps on the N3, with both radio hooks, MP4 recording, the tile menu, the DC tracker, the in-band gain, coherent 4-antenna `QUAD4R` as the default antenna setting at 10 MHz and 20 MHz (`AUTO`, one antenna) as a menu option. Newest results: §37 to §39. What on `dev` still waits for the goggles is listed in §39.7 and in [AGENT_KT.md](AGENT_KT.md) §7.
+> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (v0.6.2, 2026-12-21) is receive-only analog at 60.0 fps on the N3, with both radio hooks, MP4 recording, the tile menu, the DC tracker, the in-band gain, coherent 4-antenna `QUAD4R` as the default antenna setting at 10 MHz and 20 MHz (`AUTO`, one antenna) as a menu option. Newest results: §37 to §42 (§42: repairs at 20 MHz and several antennas there, PC only so far). What on `dev` still waits for the goggles is listed in §39.7 and in [AGENT_KT.md](AGENT_KT.md) §7.
 
 ---
 
@@ -1096,7 +1096,7 @@ Same session as §25.4.
 - **Empty channels (§24.2).** No false picture in 16 s each on R1, R8, F1, E1 and A4. Back on A1 the picture returned after 1.7-2.0 s.
 - **Lines on time.** During the session the share of strips with too few sync edges rose from 0 to about 12 %, with the picture at 60 fps. Alternating starts of about 55 s gave 11.8, 12.7 and 15.4 % with the old daemon and 11.8 and 11.6 % with the new one, so the new lock is not the cause. By the sixth start the VTX signal was gone. A weak VTX battery fits both, but was not checked.
 - **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
-- **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
+- **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal. **(Corrected, §42.2: the logs show 20 MHz refused before every picture, so this compared 10 MHz with 10 MHz.)**
 - **Still open:** lock on a weak signal.
 
 ## 27. Dashed lines across the picture (2026-12-15)
@@ -1814,7 +1814,7 @@ The old loop averaged each pair of samples and then ran the normal filter and di
 
 So the target of 95 % depends on `pld` working here as it does for analog-n3. Their number may come from a benchmark without the radio writing to the same memory at that moment. One reading of `last_cycles` settles it (§34.5).
 
-**Quality, on synthetic FM video** (`sdr/test_n3_lag2.c`, 30.72 MSPS, with sync and colour burst):
+**Quality, on synthetic FM video** (`sdr/test_n3_lag2.c`, removed 2026-12-23, see git history; 30.72 MSPS, with sync and colour burst):
 
 | | New (every second sample) | Old (average and filter) | 10 MHz path |
 |---|---|---|---|
@@ -2408,19 +2408,19 @@ All runs on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B2 (`5752 MH
    - **(Superseded by 37.6: the bytes are i8x4, read wrongly as int16.)** **16-bit 4-chain ring format discovery (`cfg=0x00103100`):** While `s2_usb3_ctl streamraw` uses `cfg=0x00130101` (`i8x4`, 8 B/sample), the streaming hook's `cfg=0x00103100` delivers **full 16-bit 4-antenna I/Q (`[z_rx0, z_rx1, z_ant2, z_ant3]`, 16 B/sample = `245.76 MB/s` at 15.36 MSPS, 3.40 ms ring depth)** with standard `(I,Q)` ordering on all 4 chains.
    - **CP hook (`s2_cp_hook_n3.c`, `6,880 / 6,912 B` ITCM, 32 B free):** adds `CP_OP_DEMOD_QUAD` (Mode 7, 10 MHz full 16-bit 4-antenna `16 B/sample`) using `pld [r0, #256]` + `ldmia r0!, {r3, r4, r9, r10}` + 4× `shsub16` DC removal + 4-chain `smuad`/`smusdx`/`smlad`/`smlsdx` differential MRC + 11-inst `g_lut64` atan2 + click blanking; verified bit-for-bit against Python reference in `tests/test_batch2_rate30.py`. Advertised via `CP_CAPS2_WORD = CP_CAPS_QUAD` (`'QUAD'`) and `ODJI_CAP_QUAD` (`1u << 5`).
    - **AP hook (`s2_ap_hook.c`, `24,489 / 24,576 B` ITCM, 87 B free):** computes 4-chain 16-bit DC (`qdc[0..3]`) + `qma` via `quad_dc_probe()`, sets `dup2=1` (16 B/sample), and uses the cycle-accurate `rate_ring_lapped()` warm-resume check (`(bw5 || quad_mrc)`) so the 3.40 ms ring never false-laps across epoch boundaries.
-   - **Daemon & OSD (`s2_sdr_daemon_n3.c`, `n3_menu.h`, `n3_analog_disp.c`):** adds `QUAD` (`set-antenna quad`, HUD `QUAD4R`, default remains `DUAL`), with graceful fallback (`QUAD -> DUAL` without `ODJI_CAP_QUAD`, `QUAD -> AUTO` at 20 MHz `bw=5` since `16 B/sample × 30.72 MSPS = 491.52 MB/s` exceeds the bw5 ring/DMA budget and fails with `0xe0000006`).
+   - **Daemon & OSD (`s2_sdr_daemon_n3.c`, `n3_menu.h`, `n3_analog_disp.c`):** adds `QUAD` (`set-antenna quad`, HUD `QUAD4R`, default remains `DUAL`), with graceful fallback (`QUAD -> DUAL` without `ODJI_CAP_QUAD`, `QUAD -> AUTO` at 20 MHz `bw=5` since `16 B/sample × 30.72 MSPS = 491.52 MB/s` exceeds the bw5 ring/DMA budget and fails with `0xe0000006`; that sum is for 16 B slots only, §42.2).
 4. **Live goggles verification (2026-12-19, B2 5752 MHz, `exp_pa_prearm`, `weak_adapt=1`, `chroma_smooth=1`, 4R stub active):**
    - **10 MHz `DUAL` (`ANT2+ANT3`):** `59.9–60.0 fps`, `hsync=100%`, `clr=1`, `burst%=45–46%`, `rssi=-29..-32 dB`, `dec_us=9.36–9.49 ms`, `slips=0`, `holes=0` (steady state), `ovr=0`, `lat_us=4.6–4.9 / 6.7–7.8 ms`.
    - **10 MHz `QUAD4R` (all 4 antennas, full 16-bit MRC):** **`59.9–60.0 fps`**, **`hsync=100%`**, **`err=640,0,0,0,0,0,0,0`** (0 timing errors), **`clr=1`**, **`burst%=29%`**, **`rssi=-20 dB`** (+9 to +12 dB combined power over `DUAL`), **`dec_us=9.37 ms`**, **`slips=0`**, **`holes=0` (0 new holes)**, **`ovr=0`**, **`clk=0`**, **`lat_us=4.9 / 8.4 ms`**.
    - **10 MHz `ANT2` (single antenna):** `59.9 fps`, `hsync=100%`, `rssi=-32..-33 dB`, `dec_us=9.1 ms`, `lat_us=4.7 / 7.0–7.5 ms`.
    - **20 MHz `bw5_v2` `ANT2` (with 4R stub active):** `60.0 fps`, `hsync=100%`, `holes=0`, `ovr=0`, `rtdrop=0`, `dec_us=8.6 ms`, `lat_us=4.6 / 6.4 ms`.
-   - **20 MHz `QUAD4R` (`bw=5` + `0x0f`):** confirmed not decodable (`0xe0000006` at 491.52 MB/s); daemon automatically falls back to single-antenna at 20 MHz while keeping full 4-antenna `QUAD4R` at 10 MHz.
+   - **20 MHz `QUAD4R` (`bw=5` + `0x0f`):** refused in 6 of 6 tries with `0xe0000006`; the rate was not logged, 491.52 MB/s is a sum (§42.2); daemon automatically falls back to single-antenna at 20 MHz while keeping full 4-antenna `QUAD4R` at 10 MHz.
 
 ### 37.6 v0.6.0 travelling lines and QUAD4R gain collapse: two root causes and the fix (2026-12-20)
 
 **Measured on the bench goggles (N3, 01.00.0900), before this change:**
 
-1. **Travelling lines in every mode (QUAD, DUAL, AUTO, 20 MHz) came from the unconditional 4R stub.** With `num_rx_ant=4`, L1C's stock RXDFE buffers (redirected to `0x73200000` by the zero-seize stub) grow from `0x73200000..0x7323bfff` (240 KiB) to `0x73200000..0x73277fff` (480 KiB) at 10 MHz, and to `0x73200000..0x732effff` at 20 MHz. A live SHARERAM capture at 10 MHz showed 4 KiB blocks of `0x73240000..0x7324ffff` overwritten (`rms=23..26`), inside the 10 MHz ring (`0x73240000..0x7330bfff`), while `0x73280000..0x7328ffff` was clean (`rms=406..456`, no overwrites). With `no_quad4r` the lines were gone in DUAL and at 20 MHz.
+1. **Travelling lines in every mode (QUAD, DUAL, AUTO, 20 MHz) came from the unconditional 4R stub.** With `num_rx_ant=4`, L1C's stock RXDFE buffers (redirected to `0x73200000` by the zero-seize stub) grow from `0x73200000..0x7323bfff` (240 KiB) to `0x73200000..0x73277fff` (480 KiB) at 10 MHz, and to `0x73200000..0x732effff` at 20 MHz (calculated, never captured: §42.2). A live SHARERAM capture at 10 MHz showed 4 KiB blocks of `0x73240000..0x7324ffff` overwritten (`rms=23..26`), inside the 10 MHz ring (`0x73240000..0x7330bfff`), while `0x73280000..0x7328ffff` was clean (`rms=406..456`, no overwrites). With `no_quad4r` the lines were gone in DUAL and at 20 MHz.
 2. **QUAD4R's +21 dB RSSI jump, gain at `idx=0` and lost sync came from reading int8 as int16.** A hex dump of `0x73280000` with `ant_mask=0x0f` showed int8 I/Q (`i8x4`, 8 B a sample, values `-9..+9` on noise). `quad_dc_probe()` and CP mode 7 read it as 4 × int16 (16 B a sample): every Q byte counted 256× (`qma=228..409` on noise), the AGC drove the RFIC gain to `idx=0` (`r25=0x0000`), and two samples were demodulated as one with I and Q mixed. The "16-bit 4-chain format" in 37.5 item 3 was this misreading.
 
 **Fix (offline: built and unit-tested on the PC; not yet run on the goggles):**
@@ -2500,7 +2500,7 @@ About 1 cold start in 4 armed the ring at **7.68 MSPS** instead of 15.36 MSPS: 4
 
 ### 39.4 20 MHz (`bw=5`, `AUTO`): pair averaging and the pipelined chord DC fit (`CP_OP_IQ_30M_PAIR = 9`)
 
-- **QUAD4R cannot run at 20 MHz.** Four chains in 16 B ring slots at 30.72 MSPS are 491.52 MB/s. The 565,248 B high ring then holds only 1.15 ms, less than one 1 ms AP FreeRTOS tick plus its jitter. Live result: **202 holes/s** and a rolling black-and-white picture. The daemon therefore always runs 20 MHz on one antenna (`AUTO`), whatever the antenna setting.
+- **One antenna only (superseded by §42).** The daemon ran 20 MHz on one antenna (`AUTO`) whatever the antenna setting, because four chains in 16 B ring slots at 30.72 MSPS are 491.52 MB/s and the 565,248 B high ring then holds only 1.15 ms. That holds for chains with different path modes; with equal ones a slot is 8 B. The live run behind it showed a rolling black-and-white picture and 202 holes in all, not 202 a second (§42.2).
 - **Dark herring-bone bands every 4.00 ms (old mode 6).** Two causes. First, the DC fit was off at `x2` (`dc_fit = 0`), so the residual DC beat with the carrier. Second, mode 6 dropped every other sample, which aliased everything above 7.68 MHz into the band.
 - **Fix.** CP op `CP_OP_IQ_30M_PAIR = 9` (with `ODJI_CAP_IQ_PAIR`) takes one antenna at 30.72 MSPS, removes the DC per AP segment and averages sample pairs (`[1,1]/2`, −9.4 dB at 12 MHz) down to 15.36 MSPS int8 I/Q. It feeds the same A55 6 MHz IF filter and discriminator as §39.2. The AP hook forces the pipelined chord DC fit on (`dc_fit = 1`) for every I/Q stream and for QUAD.
 - **Live** [measured]: **60.0 fps**, `hsync=100%`, no bands, `glitches=[0,0,0,0]`, **holes ≈ 0.2/s** (8–10/s before), CP **21.03 cycles a sample**, chord fit **21.18 cycles a sample** on signal (56 on noise, where it falls back), `rtdrop=0`, `ovr=0`, `iqdrop=0`.
@@ -2593,12 +2593,12 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 |---|---|---|
 | Decode rows handed out four at a time in coherent QUAD (`n3_parfor_plan.h`, `[perf]` `bal=`), and a faster marker scan. Same output bytes | on | none |
 | FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
-| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 24,573 of 24,576 B |
+| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package | `build_hooks.ps1 -QuadPi` writes `build/hooks/s2_ap_hook_quadpi.bin`, 23,553 of 24,576 B since §42 (24,573 before) |
 
 - **Look-ahead.** The detector holds back up to 360 samples (24 us) to see a DC step before it reaches the output. Every place where the stream stops flushes them, so the FM byte count and the marker positions are those of the old detector.
-- **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit. The CP hook is unchanged.
+- **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit at 10 MHz; since §42 it does at 20 MHz. The CP hook is unchanged.
 - **Without the flag file** the I/Q stage gives the same bytes as before. The hook built without the switch is byte-identical to `device/prebuilt/analog/s2_ap_hook.bin`.
-- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 54` (length in hex) starts with `0x31495051` when the variant runs, `readmem 611809e8 10` gives the noise of RX0, RX1, ANT2, ANT3.
+- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 54` (length in hex) starts with `0x31495051` once QUAD has run; since §42 the shipped hook writes that word too. The variant shows at 10 MHz by `readmem 611809bc 4` and `readmem 611809a4 10`: not 0 with it, 0 with the shipped hook. `readmem 611809e8 10` gives the noise of RX0, RX1, ANT2, ANT3.
 
 ### 41.3 Results
 
@@ -2678,7 +2678,7 @@ That branch (`af11a0a`) and this one repair the same weights in different ways. 
 
 - **A bug found in review, fixed before the goggles runs below.** A silent or stuck antenna has the lowest noise of all. The factor of the live ones was then rounded to 0 and the signal was lost completely. The factor now stops at 1/128: at most 0.15 dB mean loss in the same cases. §37.3 has seen such antennas on this unit.
 - **Known limits** `[MODEL]`: interference on one antenna is still worse than DUAL in the worst lines in half of the scenes. After a 1 ms burst 20 dB above the noise a good antenna stays turned down for 5 to 10 ms. Above about 35 dB CNR the ripple of a strong carrier counts as noise and up to 5 dB of combining gain is given away, where the picture is at 45 dB or better anyway.
-- **Size.** 24,573 of 24,576 B. Three compiler options on the variant's own functions make room; the rest of the hook compiles as before. The next change to this hook has to save bytes first.
+- **Size** at that time (§42 made room): 24,573 of 24,576 B. Three compiler options on the variant's own functions make room; the rest of the hook compiles as before. The next change to this hook has to save bytes first.
 
 **On goggles without a transmitter** `[LIVE]`, same setup and boot as §41.6:
 
@@ -2744,3 +2744,91 @@ Section 41 is the summary. The full material (about 285 MB) is **outside the rep
 | `recordings_rx4_live` | The radio recordings (the originals are in the git-ignored `build/overnight/rx4_live`) |
 
 The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sections 41.1 to 41.8 are what is left of it.
+
+## 42. 20 MHz: why it fell over, and 2 or 4 antennas there (2026-12-23, PC only)
+
+**Nothing in this section ran on goggles.** Labels: `[LIVE]` read from logs of earlier goggles runs, `[OFFLINE]` real code or real recordings on the PC, `[MODEL]` synthetic signals or simulated time through the real code, `[CODE]` read in the source, `[ASSUMPTION]`. The repairs of §42.1 apply to every 20 MHz session. Several antennas at 20 MHz are opt-in, by file, until they have been checked with a transmitter (§42.6).
+
+### 42.1 What was wrong at 20 MHz
+
+| Fault | Effect | Now |
+|---|---|---|
+| One rate refusal (`0xe0000006`) ended 20 MHz until the next start. No retune, no rate in the log | Session at 10 MHz without a word in the menu | Up to 2 retunes, then one antenna, up to 2 retunes, then 10 MHz. The rate is logged |
+| **Black and white** with 20 MHz was refused every time: the hook has no 2:1 decimator there | Every such start reset the radio and ran at 10 MHz | Full rate, and the decoder leaves the colour out |
+| A refusal under the guarded UI changed the bandwidth of the running radio | The change that stopped L1C about once in 3 to 5 tries `[LIVE, §20.3]` | 10 MHz only from `radio_started_over()`, after a real reset |
+| A first radio setup that failed chose 10 MHz for the session | 20 MHz never tried, wrong reason in the log | The bandwidth is picked once the hook has answered |
+| The reader skipped ahead at 1.27 ms of a 2.30 ms ring, before a forced yield could end | Most of the 0.2 to 0.4 `holes`/s on a good signal, about 10/s on noise (likely, not shown) | Skip two chunks before a lap, 1.77 ms: 0 holes/s in the model |
+| A wait for a free USB slot could lap the ring without a mark | Shifted picture, only if the A55 stops reading USB for 8 ms or more `[MODEL]`; no log shows such a stall | Waits one tick at a time; a loss is marked as a hole |
+| The menu said "20 MHz next start" after a refusal, and "Quad" while one antenna ran | Misleading | `bw=` and `bw_note=` in `analog.status`; the tiles say what runs |
+
+And 20 MHz always ran on one antenna. The model puts that behind 10 MHz with four antennas up to about 12 dB CNR.
+
+### 42.2 Why several antennas were ruled out, and why that was wrong
+
+- **"491.52 MB/s".** That is four chains in 16 B slots, which L1C writes only when the path modes of the chains differ. With equal path modes a slot is 8 B for one, two or four chains: **245.76 MB/s**, the same as one antenna. `[CODE]`, calculated; the ring rate at `bw=5` with mask `0x0f` has never been read on goggles.
+- **"202 holes/s".** `holes=` is a running total. 202 stood in the first `[perf]` line, about 2 s after the start. The run was bad, but its rate, slot format and path modes were not logged. `[LIVE]`
+- **Two antennas did run at 20 MHz** for more than 3 minutes on 2026-12-20: 60 fps, `hsync=100%`, 8 to 12 holes in all, weights on ANT2 and ANT3, RX0 and RX1 at 0. `[LIVE]` That was op 8 on every second slot, 27.9 CP cycles a sample. It suggests that the loop can keep up; op 10 (§42.3) has not run on goggles.
+- **`0x732effff`** as the end of L1C's buffers with four chains at 20 MHz is calculated, not measured (§37.6 lists it under measured values).
+- **The comparison of §26** ("no visible gain at 20 MHz") was 10 MHz against 10 MHz: the log shows the refusal and the fall back before every `[perf]` line.
+
+### 42.3 What was built
+
+- **CP op 10, `CP_OP_MRC4_IQ_30M`** (`cp_mrc4_iq30_asm`): takes two 30.72 MSPS slots of four int8 chains, adds them, weights (Q8) and sums the chains, shifts by 9, saturates. The DC goes in as two constants a job (`n3_mrc4_dc30()`). Op 5 (lag-2 FM) is gone, so 20 MHz exists as I/Q only and `no_iq_mrc` keeps 10 MHz. The capability word is `'C30Q'`: an AP and a CP hook of different age agree on 10 MHz only.
+- **AP.** Mask `0x0f` with the I/Q flag runs at `bw=5`. Two antennas are the same request: L1C then runs ANT2 and ANT3 and writes zeros for RX0 and RX1. `quad_ring_dup()` refuses a 15.36 MSPS ring whose beats come twice, which has the same byte rate. `ODJI_TUNE_QUAD4R` works at `bw=5`. Capability: `ODJI_CAP_MRC4_30M` (bit 8).
+- **Ring for four chains at 20 MHz:** `0x732f4000`, `0xb4000` B (3.0 ms), above the calculated end of L1C's buffers. A level (`iq_ring_lvl()`) that only a real switch clears chooses the ring. The CP's cached window covers it.
+- **Weights at 20 MHz: always those of `s2_quad_pi.h`** (one power-method step a job, §41). 10 MHz keeps `sdr/n3_mrc4_iq.h`. One probe function serves both. New rule: a chain without a carrier (under 1.5 codes and under a quarter of the loudest) does not set the noise floor.
+- **A55.** Sessions that may combine antennas at 20 MHz always use the detector with DC tracking (`sdr/n3_iq_dc.h`), and need a CPU with FP16. The hook then leaves the DC steps to it.
+- **Daemon.** `/data/local/tmp/odji/exp_bw5_mrc`: two antennas for **Dual** and **Quad**. `exp_bw5_4r`: four, also when **Dual** is picked later, because the first tune after a radio setup fixes the number of chains and every start begins with **Quad**. Read when Analog starts. Path modes are judged and aligned only over the chains that run (`pa_chains()`): with two chains RX0 and RX1 hold modes too, and all 23 logged starts were mixed over the four.
+- **Room.** Out of the N3 build: `CMD_IQ_STREAM_RAW` with its 64 KiB buffer, `CMD_BENCH_TX`, `CMD_IQ_ARM_ONLY`, `CMD_W32_BATCH`. The daemon and the scripts never sent them, but the bench tool does: **`s2_usb3_ctl streamraw`, `bench` and `iqarm` now answer `0xdead0001`** and need an older AP hook. `-DODJI_BENCH_CMDS` brings the last three back, but fits only together with `-DODJI_QUAD_PI` (without it 221 B too large). The raw stream does not fit at all.
+
+| Image | Before | Now | Limit |
+|---|---:|---:|---:|
+| `s2_ap_hook.bin` | 24,553 | 24,557 | 24,576 |
+| `s2_cp_hook_n3.bin` | 6,904 | 6,828 | 6,912 |
+
+### 42.4 Picture quality `[MODEL]`
+
+DC steps replayed from real four-chain captures, NTSC and PAL. 384 runs with 12 strength sets from the same captures (the table and all averages) and 384 with four equal antennas. **All runs assume equal noise on the antennas.** Video error in IRE rms (lower is better):
+
+| CNR (strongest antenna, 10 MHz) | 20 MHz, one antenna | two | four |
+|---|---:|---:|---:|
+| 8 dB | 14.1 | 12.5 | 11.0 |
+| 10 dB | 10.6 | 9.3 | 8.4 |
+| 14 dB | 6.7 | 5.8 | 5.3 |
+| 18 dB | 4.4 | 3.8 | 3.5 |
+| 30 dB | 2.2 | 1.6 | 1.6 |
+
+- One antenna is as shipped; two and four use the new weights and the DC detector. **Four** were better than one in 382 of 384 runs with real strengths, by 2.0 to 2.5 dB on average, and in all with equal ones. **Two**: 342 of 384 and all, 1.0 to 2.4 dB on average, but up to 1.5 dB worse at 6 to 8 dB CNR when the second antenna is 10 dB or more weaker.
+- **RX0 and RX1.** Two antennas are ANT2 and ANT3, and **Auto** on the N3 picks between the same pair (its probe measures no other). Only **Quad** with `exp_bw5_4r` uses RX0 and RX1. In 19 of the 69 recordings below one of those two was more than 3 dB stronger than both others, up to 8.4 dB.
+- **A noisier second antenna is the weak spot of two.** With 6 to 12 dB more noise on it, steady or in bursts, two antennas are 1 to 7 dB worse than one at 8 dB CNR, up to 4 dB at 10 dB and about 1 dB at 14 dB. Four lose only when the one quiet antenna is also much the strongest. The same limit as in §41.7.
+- **On the real recordings** `[OFFLINE]`: 69 four-antenna snapshots of 2026-12-23 (10 MHz, 4.6 ms each, a transmitter in the room; §41.10, which comes with `feat/quad4r-a55-dc` `7e00544`) through the 20 MHz weights. CNR of the sum, median and worst: two antennas against the better of ANT2 and ANT3 +0.7 and -0.5 dB (3 of 69 lose more than 0.3 dB), four against the same +3.1 and -0.8 dB (4 of 69), four against the best of all four +2.4 and -0.8 dB. Only 3 of the 69 are below 20 dB CNR, so this says little about a weak signal, and nothing about the bandwidth.
+- **Both parts are needed.** With the 10 MHz weights and the shipped detector, two antennas are worse than one at every CNR of the table and four from 18 dB up. Each half alone still loses somewhere (8 / 14 / 24 dB, one antenna 14.1 / 6.7 / 2.8 IRE):
+  - New detector, 10 MHz weights: two antennas 13.8 / 6.3 / 2.4. But with fast Rayleigh fading (50 Hz, 20 dB, equal antennas) 9.5 against 7.0 for one, because those weights are smoothed over about 17 ms.
+  - 20 MHz weights, shipped detector: 13.3 / 6.4 / 3.1, so worse on a strong signal. In the same fading 4.2, much better than one.
+  - With both old parts the fading gives 9.8 (two) and 8.5 (four). With a direct path left (Rician, K = 6 dB) it is mixed. **The shipped 10 MHz QUAD has the same weakness** (§41.1).
+- **10 or 20 MHz with four antennas**, both with the new parts: 10 MHz is better by 0.5 to 0.8 dB below 10 dB CNR, equal at 10 dB, 20 MHz by 1.1 dB at 14 dB.
+- **A transmitter that sits low in the channel** (sync tip at -5.0 MHz, seen live in §32.3): AUTO and DUAL at 10 MHz did not lock at any CNR tried, 20 MHz did from 12 dB.
+- **Empty chains.** Without the new rule a last bit that toggles in RX0 or RX1 took 25 to 47 % of the weight, and after a gain step down at 10 dB CNR the picture was lost (27 IRE; now 8.7). Not covered: a step of -12 dB at 10 dB CNR, where every chain is down to its last bit.
+- A wider A55 filter gave too little to be worth a second set of taps.
+
+### 42.5 Timing and what did not change
+
+- **CP** `[MODEL]`: op 10 needs 27.5 to 33.5 of 40.6 cycles a sample. The linked image gives the bytes of `n3_mrc4_combine_30m_ref()` in 9,456 of 9,456 outputs `[OFFLINE]`.
+- **AP** `[MODEL]`, the linked image in an executor with approximate M7 timing: probe and weights take 13,700 to 21,200 cycles a job of 2,048 samples (83,100 available).
+- **Read loop** in simulated time, three runs of 20 s a case: 0 holes/s with two or four antennas up to 37 CP cycles, also with twice the AP cost. At 39 cycles up to 4/s. One antenna on noise: 0 at the 38 cycles that fit the live counters, 29/s if the fit took 45 or more (before: 145 to 310).
+- **10 MHz** `[OFFLINE]`: all 124,416 stream requests of the hook give the same trace, with every CP parameter, as before. The daemon's 387,072 requests and 8,640 whole sessions too. The shared probe costs the AP about 1,740 cycles a job more (2 % of the budget). The bench variant of §41.6, which does more per job, ran 10 minutes at 10 MHz without a loss `[LIVE]`; the later one of §41.7, whose noise estimate the shared probe now has, had 2 unexplained holes in one run of 10 minutes and none in the other. The CP loops for 10 MHz are the same bytes at other addresses (AUTO and DUAL loop from 6 to 0 modulo 8, QUAD loop still at 6; the one-antenna loop for 20 MHz went from 2 to 6); their cycles on the goggles are not measured.
+- **Fallback** `[MODEL]`: 1,152 whole sessions with refusals, a UI that does not leave and a radio that stops. No bandwidth change on a running radio, no reset under a bound UI, no change of the number of chains. If every request is refused: at Analog start a picture after at most 46.0 s, against 19.7 s for a good start; after a channel change 28.1 s, or 44.6 s when the UI has to leave first. A UI that does not leave ends the session after 38.8 s.
+- **Two rare orders of events, found in review and repaired** `[MODEL]`: at 20 MHz a lost ping could make the script's `setup` return without a reset, and the daemon then changed the bandwidth of the running radio, so 20 MHz always asks for `reset-setup`. And a search as the first thing after a setup tuned with two chains and then asked for four, so 20 MHz tunes once before a scan.
+
+### 42.6 Open, needs goggles
+
+The checklist is in [AGENT_KT.md](AGENT_KT.md) §7.2 item 8. Before four antennas run at 20 MHz, look at `0x732f4000..0x733a7fff`: **most of it may be in use.** §11.4 says of `0x7330d000..0x73370fff` "collides after ~3–4 s if overwritten" and calls `0x73371000` and up live data: together 620 of the 720 KiB. §37.1 read only `0x7330a000..0x7330dfff` (16 KiB; lengths from the plan) twice, 20 s apart, unchanged. The one point in its favour: the published notes of tinkerglass name a ring of the same length at `0x732f0000` on this firmware ([REFERENCES.md](REFERENCES.md)). With four chains the range is the ring itself, so it can be watched only while 20 MHz runs on one antenna or QUAD at 10 MHz (both rings end at `0x73309fff`). A changed word rules `exp_bw5_4r` out; no change makes the range a candidate, not proven free (§37.1). Then: the ring rate with mask `0x0f`, whether a retune cures a refusal at 20 MHz (it did 7 of 7 times at 10 MHz `[LIVE]`), the real cycles of op 10, and the picture, which needs a transmitter. DJI's own code runs at most two chains at 20 MHz; the longest run with the 4-chain stub there was about 10 s.
+
+### 42.7 Rejected
+
+- **DUAL at 20 MHz on mask `0x0c` (int16, FM on the CP):** the DC fit of two antennas needs more than the AP has on a weak signal, and the hook has no room for a second path. int8 costs at most 0.05 IRE from 12 codes up, 0.06 to 0.2 at 7 codes `[MODEL]`.
+- **The 10 MHz weights at 20 MHz**, with either detector: §42.4.
+- **Turning a noisy antenna down with the square of the noise ratio.** In the model it cures the weak spot of §42.4 (two antennas at 8 dB CNR, 12 dB more noise: 24.1 -> 13.3 IRE). On the 69 real recordings the worst case went from -0.5 to -1.9 dB with two antennas (7 of 69 lose) and from -0.8 to -1.9 dB with four, because on a strong signal the ripple of the carrier counts as noise. Worth another look once there are recordings of a weak signal.
+- **Shorter jobs instead of the DC detector:** 512 or 1,024 samples a job were still 0.4 to 0.8 IRE worse.
+- **Half the DC probes when behind** (`DCF_LEAN` at 20 MHz): the later skip is enough at the measured cost, and it raises the DC error on a clean signal.
+- **Q15 weights in op 10:** overflow with one strong chain.

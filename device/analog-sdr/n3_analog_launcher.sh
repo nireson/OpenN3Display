@@ -415,7 +415,7 @@ stop_daemons() {
     i=0
     while [ "$i" -lt 10 ]; do
         if ! disp_running && ! daemon_running; then
-            rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$DISP_PID"
+            rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$RUN_DIR/bw5_active" "$DISP_PID"
             return 0
         fi
         sleep 0.2
@@ -438,7 +438,7 @@ stop_daemons() {
     if disp_running || daemon_running; then
         echo "WARN: Analog renderer/daemon still present 0.2 s after SIGKILL" >&2
     fi
-    rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$DISP_PID"
+    rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$RUN_DIR/bw5_active" "$DISP_PID"
 }
 
 LEASE="$RUN_DIR/analog-on"
@@ -449,7 +449,8 @@ ACK="$RUN_DIR/analog-ack"
 guard_eligible() {
     [ "${N3_NO_GUARD:-0}" != 1 ] || return 1
     [ ! -e "$RUN_DIR/no_guard" ] || return 1
-    # 20 MHz bench sessions stay unguarded: their recovery is a radio reset.
+    # Sessions with the 20 MHz bench flag stay unguarded: their recovery is a radio reset. 20 MHz picked in the
+    # menu runs guarded too; there the receiver asks for the reset (guard_reset) and waits for guard_reset_watch.
     [ ! -e "$RUN_DIR/bw5_experimental" ] || return 1
     [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ] || return 1
     [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1

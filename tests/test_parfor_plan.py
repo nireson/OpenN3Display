@@ -221,7 +221,8 @@ def test_dispatch_and_helpers_use_the_plan() -> None:
     helper = _func(DAEMON, "static void par_helper_loop(int id)")
     assert "par_run_rows(total, nhelp, (u32)id + 1u, fn, ctx);" in helper
     assert "n3_parfor_slice(total, nhelp, id, &y0, &y1);" in _func(DAEMON, "static void par_run_rows(")
-    assert "__atomic_store_n(&g_bb_quad_iq, sel_ant == ANT_QUAD && (fm_flags & FM_FLG_IQ_OUT)" in DAEMON
+    # every I/Q stream of mask 0x0f: QUAD at 10 MHz, DUAL and QUAD at 20 MHz
+    assert "__atomic_store_n(&g_bb_quad_iq, asel == 0x0fu && (fm_flags & FM_FLG_IQ_OUT)" in DAEMON
     assert '" bal="' in DAEMON
     assert '#include "n3_parfor_plan.h"' in DAEMON
     assert '" par3="' in DAEMON
