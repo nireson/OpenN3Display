@@ -2763,7 +2763,7 @@ The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sect
 
 - **The complaint is confirmed.** The shipped QUAD was worse than DUAL in every session.
 - **Strong signal:** the new QUAD is better than DUAL. In an earlier scene (P0 shipped, N1 new) the picture error was a tie, -0.3 dB, because both modes were limited by something else; torn lines were 0.00 against 0.47 %. The shipped files gave -1.0 dB there.
-- **Weak signal:** the new QUAD has less than half the torn lines of the shipped one. Against DUAL it is **not** a clear win: the picture is better, but the two sessions differ a lot (+5.5 and +0.8 dB), torn lines are equal within the scatter (3 to 30 % per recording), and the decoder held sync for less of the time in all four QUAD phases than in the DUAL phases next to them (87 to 95 against 95 to 97 %).
+- **Weak signal:** the new QUAD has less than half the torn lines of the shipped one. Against DUAL it is **not** a clear win yet (it is with the new build, §44.6): the picture is better, but the two sessions differ a lot (+5.5 and +0.8 dB), torn lines are equal within the scatter (3 to 30 % per recording), and the decoder held sync for less of the time in all four QUAD phases than in the DUAL phases next to them (87 to 95 against 95 to 97 %).
 
 **In motion**, the transmitter carried around the room, one run per version, 8 recordings a mode. Only recordings at -20 dB can be compared, since the signal changed between modes in the weak moments and the path was not the same in both runs:
 
@@ -2844,16 +2844,16 @@ Weaker horizontal smoothing (its gain was mostly noise), more than 8 bits for fo
 
 ---
 
-## 44. Real-time drops, shown frames and decode cost (2026-12-23, PC only)
+## 44. Real-time drops, shown frames and decode cost (2026-12-23 to 2026-12-24)
 
-**Nothing in this section ran on goggles.** Branch `test/quad-gain-video`. It starts from the logs of §41.10 (795 `[perf]` lines, `[LIVE]`) and two separate scheduler models that run the daemon's own budget code (`[MODEL]`). Work files: `C:\Development\OpenN3Display-quad-research-2026-12`, `realtime_2026-12-23` (not in git).
+Branch `test/quad-gain-video`. §44.1 to §44.5 were written before the goggles run; **§44.6 has the live results**. The study starts from the logs of §41.10 (795 `[perf]` lines, `[LIVE]`) and two separate scheduler models that run the daemon's own budget code (`[MODEL]`). Work files: `C:\Development\OpenN3Display-quad-research-2026-12`, `realtime_2026-12-23` (not in git).
 
 ### 44.1 Which thread loses real time
 
 - **The decode thread, in every mode** `[MODEL]`. Besides its share of the rows it does all serial steps and the deinterlacer. It needs about 66 % of a core in DUAL, just over its limit of 65 %, and 82 to 88 % in the new QUAD, because with shared rows (§41.7) it also claims rows the helpers would have taken.
 - **Not the I/Q thread.** Its backlog is 64 KB in lines with and without a drop `[LIVE]`. If it lost real time the model gives 220 KB or more.
 - **Why DUAL stays slow for seconds after a drop:** it still needs about 63 % then, so the 200 ms bucket drains at 2 % and takes 5 to 10 s.
-- Not proven until `rtd=` (§44.3) is read on goggles: the old logs have one counter for all threads.
+- Proven on goggles with `rtd=` (§44.6). The old logs have one counter for all threads.
 
 ### 44.2 The screen gets fewer frames than `fps=` says
 
@@ -2906,3 +2906,51 @@ Second model, shown frames a second at three renderer costs (low / fitted / high
 ### 44.5 Rejected
 
 Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 75 % with the old 200 ms bucket, deinterlacer rows shared inside the decoder.
+
+### 44.6 On goggles with a transmitter (2026-12-24)
+
+`[LIVE]`, one N3 on a cable, `A1 5865 MHz`, 10 MHz, NTSC, still camera, one boot, auto level off. "New" is commit 6cd76d2 with `exp_iq_dc` and `s2_ap_hook_quadpi.bin`, "dev" the files of `dev`. `cs` = `chroma_smooth`. Scripts and raw logs: `vtx_session2` in the research folder.
+
+**Speed, strong signal (-20 dB):**
+
+| | dev QUAD cs0 | new QUAD cs0 / cs1 | dev DUAL cs0 | new DUAL cs0 / cs1 |
+|---|---|---|---|---|
+| Shown frames a second | 59.9 | 59.9 / 59.9 | 59.9 | 59.9 / 59.9 |
+| `dec_us` | 12.3 ms | 7.9 / 9.5 ms | 8.7 ms | 6.7 / 7.5 ms |
+| Drops a minute | 0.9 | 0 / 0 | 0 | 0 / 0 |
+| Decode thread CPU | - | 53 / 61 % | - | 52 / 57 % |
+
+- **Cause confirmed:** with `exp_old_rt` all 15 drops of the run were in the decode thread, none in the helpers or the I/Q thread.
+- **`exp_di_par` is not needed.** It works (decode thread 51 instead of 61 %, no drops) and stays an option.
+- **12 minutes of QUAD with cs1:** 59.3 to 60.4 shown frames, sync 100 % in 600 readings, 0 drops, holes, freezes and lost I/Q. The signal was strong, not weak as planned.
+- 14 radio starts (11 new, 3 dev) without a `site=5`. On 2026-12-23 it was 3 of 11 with the new files.
+
+**Weak signal (-45 to -49 dB)**, sync read once a second, two phases of 25 s and two recordings each:
+
+| | Sync held | Torn lines | Picture, mean |
+|---|---|---|---|
+| dev DUAL / QUAD | 89.8 / 95.0 % | 8.0 / 5.8 % | 31.7 / 33.8 dB |
+| new DUAL | 91.3, 89.6 % | 5.9, 6.6 % | 35.0, 33.1 dB |
+| **new QUAD** | **99.6, 99.8 %** | **1.3, 0.8 %** | **36.8, 38.2 dB** |
+| new DUAL, `set-finetune -1` | 98.9, 99.4 % | 1.6, 1.3 % | 34.0, 35.4 dB |
+| **new QUAD, `set-finetune -1`** | **100, 100 %** | **0, 0 %** | **37.7, 37.5 dB** |
+
+- **QUAD now beats DUAL on a weak signal**, by 9 points of sync. This replaces the "not a clear win" of §41.10.
+- **The filter-edge cause of §44.4 is confirmed**: moving the carrier by 1 MHz repairs DUAL too. `exp_iq_lift` was not run: QUAD without it is already above 99.6 %.
+- DUAL had 1 to 11 holes a phase here, QUAD none. Every DUAL phase came after a start in QUAD. Not explained (§41.6).
+
+**Strong signal, picture against DUAL:** mean +0.1 and +0.4 dB, worst 1 % +3.7 and +4.1 dB, no torn lines in either.
+
+**`set-finetune -1` changes the colours.** On a strong signal brightness, sync and noise stay the same, but the colour strength falls to about 0.4. Replaying the recordings gives the reason: the colour burst is 0.35 of the sync depth at 0 and 0.58 at -1, and the standard is 0.5. At 0 the filter weakens the burst and the decoder turns the colour up too far. `set-sideband 2` at 0 gives nearly the strength of -1 (1.5 against 1.2, and 3.4 without either). The saturation default of 100 was chosen with the strong colours, so it has to be judged again by eye if either becomes a default. One transmitter and one scene with little colour.
+
+**The fixes of §43 on the finished picture**, strong still scene, 40 frames a phase, on and off in turn:
+
+| Fix | With it, against without |
+|---|---|
+| 1 deinterlacer, 2 sync depth | no change, as expected: nothing moved, nothing was overexposed |
+| 4 comb | 2 to 3 % more fine detail, noise the same |
+| 8 vertical detail | no more vertical detail in this scene, noise in flat areas 0.94 against 0.72 codes. Not proven useful yet |
+
+**Not a valid test:** three runs after the transmitter was first moved (W0, W0b, W0c). The sync height was 13 instead of 38 codes, with the `dev` files too; after the wiring was checked it was back. `depth.py` checks this before a session.
+
+**Still open:** motion (QUAD against DUAL, gain rules, deinterlacer), an overexposed and a detailed scene, 10 minutes on a weak signal, PAL, recording. A session started from the PC cannot open a clip (SELinux), and `dmesg` is not readable from `adb`, so RT throttling was only excluded through `rtd=` and the steady frame rate.
