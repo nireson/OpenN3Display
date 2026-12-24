@@ -2573,9 +2573,9 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 ## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23)
 
-**Not proven yet:** picture quality. Everything here ran on goggles without a transmitter only (§41.6, §41.7), which checks timing, starts and lost data only, and there is no raw recording with four live antennas. The quality numbers are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. Which antenna mode should be the default is decided on goggles, in motion, against DUAL.
+**Not proven yet:** that QUAD is the better mode at the edge of range. With a transmitter (§41.10) the new QUAD beat DUAL on strong signals and always beat the shipped QUAD, but on weak signals it still lost sync a little more often than DUAL. Motion was compared in one run per version, on one unit, one transmitter and one channel, indoors. The numbers in §41.3 are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). The shipped behaviour does not change: the new detector needs a flag file, and the new AP hook is a separate bench build. The default antenna mode stays as it is until that is decided separately.
 
-**Rejected designs:** §41.8. **Where the full research is:** §41.9.
+**Live results with a transmitter:** §41.10. **Rejected designs:** §41.8. **Where the full research is:** §41.9.
 
 ### 41.1 Causes
 
@@ -2723,11 +2723,11 @@ Three complete designs were prototyped and scored by two independent reviews, on
 - **DC tracking without memory of earlier DC.** On flat grey near 38 IRE the carrier stands still and the fit follows it: 12 to 18 dB where the shipped paths give 43 to 44 dB `[MODEL]`. Any future tracker needs a prior there.
 - **Making QUAD the default with the A55 part alone.** Better on still pictures, but worse than DUAL in 28 % of the scenes because the weights stay slow.
 
-**Not known for any design:** real behaviour with four live antennas. If a recording shows RX0/RX1 late against ANT2/ANT3, every design loses. At 25 dB CNR, 0.5 / 1.0 sample late, A gives 40.3 / 35.9 dB, B 34.8 / 32.5, C 40.4 / 35.4, DUAL 34.8 `[MODEL]`, and raw streaming does not help. The remedy to try would be an alignment step on the CP.
+**Antenna delay, measured since (§41.10):** the designs would all lose if RX0/RX1 arrived late against ANT2/ANT3. At 25 dB CNR, 0.5 / 1.0 sample late, A gives 40.3 / 35.9 dB, B 34.8 / 32.5, C 40.4 / 35.4, DUAL 34.8 `[MODEL]`. The live recordings show about 0.1 sample in the median and 0.5 at most between usable antennas, so no alignment step is needed.
 
 ### 41.9 Where the research is
 
-Section 41 is the summary. The full material (about 285 MB) is **outside the repository, on the maintainer's PC only**:
+Section 41 is the summary. The full material (about 400 MB) is **outside the repository, on the maintainer's PC only**:
 
 `C:\Development\OpenN3Display-quad-research-2026-12`
 
@@ -2740,7 +2740,59 @@ Section 41 is the summary. The full material (about 285 MB) is **outside the rep
 | `findings/4_build_and_review.md`, `build_2026-12-23` | §41.2 to §41.4 |
 | `findings/5_merge_review.md`, `merge_2026-12-23` | §41.7: scores, review, the hook binary that ran |
 | `goggles_run_2026-12-23`, `goggles_run2_2026-12-23` | Raw logs of §41.6 and §41.7 |
+| `goggles_run_vtx_2026-12-23` | §41.10: scores, logs, scripts and 69 raw four-antenna snapshots. The video dumps were deleted because they show the inside of a home |
 | `goggles_backup_2026-12-23` | The goggles' files before the first session |
 | `recordings_rx4_live` | The radio recordings (the originals are in the git-ignored `build/overnight/rx4_live`) |
 
-The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sections 41.1 to 41.8 are what is left of it.
+The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sections 41.1 to 41.8 and 41.10 are what is left of it.
+
+### 41.10 On goggles with a transmitter (2026-12-23)
+
+`[LIVE]`, one N3 on a cable, analog VTX on `A1 5865 MHz`, 10 MHz, NTSC, one boot. "Shipped" is the daemon and AP hook that were on the goggles (`59b0f407…`, `131a6c29…`), "new" is this branch's packaged daemon with `exp_iq_dc` and `s2_ap_hook_quadpi.bin`. DUAL runs the same code path in both and is the control. Each session switched between DUAL and QUAD, and sessions of both versions alternated.
+
+**How it was scored.** `bbdump` saves the FM stream the decoder sees. Picture error is the difference between two frames of a still scene (higher is better). "Torn" is the share of lines whose sync tip or blanking is off by more than 15 IRE; it also works in motion. "Sync" is `hsync_on_time` from `analog.status`. The line finder of the scoring script was replaced during the session because it lost dark scenes, and every recording was scored again with it. The still-scene picture figures hardly moved; the motion figures changed.
+
+**Still camera, QUAD against DUAL in the same session:**
+
+| Signal | Files | Sessions | Picture, mean | Picture, worst 1 % | Torn, QUAD / DUAL | Sync, QUAD / DUAL |
+|---|---|---|---|---|---|---|
+| Strong (-20 dB) | shipped | S1, S2 | -2.2, -2.5 dB | -1.5, -1.5 dB | 1.05 / 0.84 % | 98-99 / 98-99 % |
+| Strong (-20 dB) | **new** | N2 | **+3.1 dB** | **+9.5 dB** | **0.07** / 0.57 % | 100 / 99-100 % |
+| Weak (-37 to -41 dB) | shipped | WS1, WS2 | -3.0, -1.8 dB | -4.2, -2.5 dB | 18.1 / 5.2 % | 71-87 / 97 % |
+| Weak (-38 to -44 dB) | **new** | WN1, WN2 | **+5.5, +0.8 dB** | **+9.0, +0.8 dB** | 7.1 / 7.9 % | **87-95** / 95-97 % |
+
+- **The complaint is confirmed.** The shipped QUAD was worse than DUAL in every session.
+- **Strong signal:** the new QUAD is better than DUAL. In an earlier scene (P0 shipped, N1 new) the picture error was a tie, -0.3 dB, because both modes were limited by something else; torn lines were 0.00 against 0.47 %. The shipped files gave -1.0 dB there.
+- **Weak signal:** the new QUAD has less than half the torn lines of the shipped one. Against DUAL it is **not** a clear win: the picture is better, but the two sessions differ a lot (+5.5 and +0.8 dB), torn lines are equal within the scatter (3 to 30 % per recording), and the decoder held sync for less of the time in all four QUAD phases than in the DUAL phases next to them (87 to 95 against 95 to 97 %).
+
+**In motion**, the transmitter carried around the room, one run per version, 8 recordings a mode. Only recordings at -20 dB can be compared, since the signal changed between modes in the weak moments and the path was not the same in both runs:
+
+| Files | Torn, QUAD | Torn, DUAL |
+|---|---|---|
+| shipped (MS1) | 0.25 to 13.5 % | 0.37 to 2.2 % |
+| **new** (MN1) | **0 to 0.02 %** | 0.03 to 0.59 % |
+
+Two runs per version were planned; the second pair was not done.
+
+**Four live antennas, raw** `[LIVE]`, 69 snapshots of 4.6 ms, the first of their kind:
+
+- **Delay** between two antennas that both have at least 12 codes: 0.08 to 0.11 sample in the median, 0.3 in 90 %, 0.5 at most. Coherence 0.994 to 0.998. The antennas can be combined as they are.
+- **DC steps hit all antennas together** (correlation 0.8 to 0.99), up to about 25 codes on carriers of 44 to 81 codes. That is the main cause in §41.1.
+
+**Timing and lost data:**
+
+| | Shipped QUAD | New QUAD | DUAL |
+|---|---|---|---|
+| Wait before decode, `chroma_smooth=1` | 18 to 23 ms | 12 to 15 ms | 8 to 22 ms |
+| Decode, `chroma_smooth=1` / `0` | 14.3 / 13.2 ms | 13.6 / 11.6 ms | 13 / 10 ms |
+| Frames a second, `1` / `0` | 56.7 / 60.1 | 57.7 / 59.3 | 57 / 59.6 |
+| Loss of real-time priority (`rtdrop`) | about every 30 s | **about every 5 s** | rare |
+
+- **No holes** in any recording, in DUAL after a live switch neither, so the DUAL losses of §41.6 belong to snow.
+- **`chroma_smooth=1` costs frames in every mode.** These goggles had it on; the shipped default is 0.
+- **Open: `rtdrop` is worse with the new files in QUAD**, also with `chroma_smooth=0`. A decode or I/Q thread uses up its real-time budget and runs at normal priority for a moment. It cost no data here. Which thread it is was not found. Next step: the new daemon without the flag file, and the counter per thread.
+- Decode in QUAD is still above the ceiling of about 10.5 ms a field.
+
+**Idea, not tested: the sync pulses sit on the edge of the receive filter.** In the weak recordings the carrier is 10 to 18 dB weaker at the sync frequency (about 5 MHz below the channel) than in the picture; at close range it was 1 to 3 dB. The decoder's `carrier_khz` had moved from about +200 to about -350 kHz between the two, which is towards the edge `[ASSUMPTION]`: that this causes the torn sync at low signal was not checked. It would hurt all modes. The test is `set-finetune -1` against `0`, in DUAL and QUAD, on a weak signal. If it helps, the automatic fine-tune (now a placeholder, `fine_tune=auto` means 0) is worth building.
+
+**Restored:** all 17 files in `/data/dji/analog/` match their old checksums, flag file and dumps removed, `/vendor` stayed `ro`, no reboot.
