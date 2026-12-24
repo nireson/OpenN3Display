@@ -91,6 +91,47 @@ static inline uint32x4_t vaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; f
 static inline int32_t vaddvq_s32(int32x4_t a) { return (int32_t)((uint32_t)a.v[0] + (uint32_t)a.v[1] + (uint32_t)a.v[2] + (uint32_t)a.v[3]); }
 static inline uint64_t vaddlvq_u32(uint32x4_t a) { return (uint64_t)a.v[0] + a.v[1] + a.v[2] + a.v[3]; }
 static inline uint32_t vaddlvq_u16(uint16x8_t a) { uint32_t s = 0; for (int i = 0; i < 8; i++) s += a.v[i]; return s; }
+/* four vectors at once, and moves between the vectors of a set */
+typedef struct { float16x8_t val[4]; } float16x8x4_t;
+typedef struct { float v[4]; } float32x4_t;
+#define L4(e)  for (int i = 0; i < 4; i++) r.v[i] = (e); return r
+static inline float16x8x4_t vld4q_f16(const float16_t *p)
+{ float16x8x4_t r; for (int i = 0; i < 32; i++) r.val[i & 3].v[i >> 2] = p[i]; return r; }
+static inline float16x8x4_t n3e_ld4l(const float16_t *p, float16x8x4_t r, int n) { for (int i = 0; i < 4; i++) r.val[i].v[n] = p[i]; return r; }
+static inline void n3e_st4l(float16_t *p, float16x8x4_t a, int n) { for (int i = 0; i < 4; i++) p[i] = a.val[i].v[n]; }
+#define vld4q_lane_f16(p, a, n) n3e_ld4l((p), (a), (n))
+#define vst4q_lane_f16(p, a, n) n3e_st4l((p), (a), (n))
+#define vfmsq_laneq_f16(a, b, c, n) vfmsq_f16((a), (b), vdupq_laneq_f16(c, n))
+#define vgetq_lane_f16(a, n)        ((a).v[n])
+static inline float16x8_t vabdq_f16(float16x8_t a, float16x8_t b) { float16x8_t r; L8(fabsf(n3e_h((double)a.v[i] - b.v[i]))); }
+static inline float vminvq_f16(float16x8_t a) { float m = a.v[0]; for (int i = 1; i < 8; i++) if (a.v[i] < m) m = a.v[i]; return m; }
+static inline float16x8_t vreinterpretq_f16_u16(uint16x8_t a)   /* zero and normal values */
+{ float16x8_t r; L8(a.v[i] & 0x7fffu ? ldexpf((float)(1024 + (a.v[i] & 1023)), (a.v[i] >> 10 & 31) - 25) * (a.v[i] >> 15 ? -1.0f : 1.0f) : 0.0f); }
+static inline uint16x8_t vminq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; L8(a.v[i] < b.v[i] ? a.v[i] : b.v[i]); }
+static inline int8x16_t vreinterpretq_s8_s16(int16x8_t a) { int8x16_t r; memcpy(&r, &a, 16); return r; }
+static inline int8x16_t vreinterpretq_s8_u16(uint16x8_t a) { int8x16_t r; memcpy(&r, &a, 16); return r; }
+static inline uint8x16_t vreinterpretq_u8_u16(uint16x8_t a) { uint8x16_t r; memcpy(&r, &a, 16); return r; }
+static inline uint8x16_t vreinterpretq_u8_s8(int8x16_t a) { uint8x16_t r; memcpy(&r, &a, 16); return r; }
+static inline int8x16_t vtrn1q_s8(int8x16_t a, int8x16_t b) { int8x16_t r; L16(i & 1 ? b.v[i - 1] : a.v[i]); }
+static inline uint8x16_t vtrn1q_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; L16(i & 1 ? b.v[i - 1] : a.v[i]); }
+static inline uint8x16_t vzip1q_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; L16(i & 1 ? b.v[i / 2] : a.v[i / 2]); }
+static inline uint8x16_t vzip2q_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; L16(i & 1 ? b.v[8 + i / 2] : a.v[8 + i / 2]); }
+static inline int8x8_t vuzp1_s8(int8x8_t a, int8x8_t b) { int8x8_t r; L8(i < 4 ? a.v[2 * i] : b.v[2 * i - 8]); }
+static inline int8x16_t vnegq_s8(int8x16_t a) { int8x16_t r; L16((int8_t)(uint8_t)-a.v[i]); }
+static inline int8x16_t vqnegq_s8(int8x16_t a) { int8x16_t r; L16((int8_t)(a.v[i] == -128 ? 127 : -a.v[i])); }
+static inline void vst2q_s8(int8_t *p, int8x16x2_t a) { for (int i = 0; i < 32; i++) p[i] = a.val[i & 1].v[i >> 1]; }
+static inline int8x16_t n3e_exts(int8x16_t a, int8x16_t b, int n) { int8x16_t r; L16(i + n < 16 ? a.v[i + n] : b.v[i + n - 16]); }
+#define vextq_s8(a, b, n)    n3e_exts((a), (b), (n))
+#define vdupq_lane_s8(a, n)  vdupq_n_s8((a).v[n])
+static inline int16x8_t vpaddlq_s8(int8x16_t a) { int16x8_t r; L8((int16_t)(a.v[2 * i] + a.v[2 * i + 1])); }
+static inline int32x4_t vpaddlq_s16(int16x8_t a) { int32x4_t r; L4(a.v[2 * i] + a.v[2 * i + 1]); }
+static inline uint32x4_t vpaddlq_u16(uint16x8_t a) { uint32x4_t r; L4((uint32_t)a.v[2 * i] + a.v[2 * i + 1]); }
+static inline int32x4_t vpaddq_s32(int32x4_t a, int32x4_t b)
+{ int32x4_t r; L4((int32_t)(i < 2 ? (uint32_t)a.v[2 * i] + (uint32_t)a.v[2 * i + 1] : (uint32_t)b.v[2 * i - 4] + (uint32_t)b.v[2 * i - 3])); }
+static inline uint32x4_t vpaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; L4(i < 2 ? a.v[2 * i] + a.v[2 * i + 1] : b.v[2 * i - 4] + b.v[2 * i - 3]); }
+static inline float32x4_t vcvtq_f32_s32(int32x4_t a) { float32x4_t r; L4((float)a.v[i]); }
+static inline float32x4_t vmulq_n_f32(float32x4_t a, float s) { float32x4_t r; L4(a.v[i] * s); }
+#define vst1q_lane_f32(p, a, n) ((void)(*(p) = (a).v[n]))
 static inline int16_t vaddlvq_s8(int8x16_t a) { int s = 0; for (int i = 0; i < 16; i++) s += a.v[i]; return (int16_t)s; }
 #endif
 
@@ -359,6 +400,21 @@ static void test_silence_then_signal(void)
     for (uint32_t i = 100u; i < 19000u; i++) if (g_a[i] != 0) { CHECK(!"zeros in, zeros out"); break; }
 }
 
+/* Where the look-ahead does not fit well the step search starts often, in half of all blocks on goggles without a
+ * transmitter. The full fit is the costly part and finds nothing there, so nearly all searches end at the raw test. */
+static void test_few_full_fits_without_steps(void)
+{
+    g_rng = 77u;
+    for (uint32_t i = 0u; i < N; i++) { g_iq[2u * i] = (int8_t)rint(60.0 + gauss()); g_iq[2u * i + 1u] = (int8_t)rint(12.0 + gauss()); }
+    const uint32_t f0 = g_st.fits, s0 = g_st.steps;
+    run(g_iq, N, 0u, g_a); hash(g_a, N);
+    printf("still carrier with noise: %u full fits, %u steps in %u blocks\n", g_st.fits - f0, g_st.steps - s0, N / N3_DC_B);
+    CHECK(g_st.steps == s0);
+#if !defined(N3_DC_CHI0_OFF)
+    CHECK(g_st.fits - f0 < N / N3_DC_B / 5u);
+#endif
+}
+
 /* a segment boundary (marker run): the DC may be elsewhere afterwards */
 static void test_restart(void)
 {
@@ -471,6 +527,72 @@ static void test_any_input(void)
     }
 }
 
+/* Sync tips at the edge of the radio's channel filter: the porch is 2.33 MHz above the tip, the filter (here a windowed
+ * sinc, noise included) takes 15 dB off a tip at -5.26 MHz, 3 dB at -4.85 and nothing off the picture. A line counts when
+ * the mean over the tip is within a quarter of the true depth, 38.8 codes. Edge: where the output falls into the tip through
+ * half of it; where the tips are not lost in noise its spread must stay
+ * small, also when only some of them look weak. */
+static void test_tips_at_the_channel_edge(void)
+{
+    enum { T = 24, SKIP = 30 };                                    /* the detector knows weak tips after 17 lines */
+    static double si[N + 2 * T], sq[N + 2 * T];
+    static const struct { double tip, amp; } c[5] = { { -5.26, 16.0 }, { -5.26, 45.0 }, { -5.12, 45.0 }, { -4.95, 45.0 }, { -4.26, 45.0 } };
+    double h[2 * T + 1], sum = 0.0;
+    for (int k = -T; k <= T; k++) {
+        const double w = 0.42 + 0.5 * cos(3.14159265 * k / (T + 1)) + 0.08 * cos(6.2831853 * k / (T + 1));
+        h[k + T] = w * (k ? sin(6.2831853 * k * 5.0 / 15.36) / (3.14159265 * k) : 2.0 * 5.0 / 15.36);
+        sum += h[k + T];
+    }
+    for (int j = 0; j < 5; j++) {
+        uint32_t lines = 0u, good = 0u, edges = 0u, moved = 0u;
+        double depth = 0.0, pic = 0.0, e1 = 0.0, e2 = 0.0;
+        for (uint32_t s = 0u; s < 4u; s++) {
+            double ph = 0.3;
+            g_rng = 7919u * (s + 17u);
+            for (uint32_t i = 0u; i < N + 2u * T; i++) {
+                const uint32_t n = i - T, x = n % 976u;            /* wraps in front of the first line: not looked at */
+                const double f = (c[j].tip + (x < 72u ? 0.0 : x < 160u || x >= 952u ? 2.33 : 3.26)) / 15.36
+                               + (x < 160u || x >= 952u ? 0.0 : 0.09 * sin(x * 0.021 + (n / 976u) * 0.3) + 0.03 * sin(x * 1.466));
+                ph += 6.283185307 * f;
+                si[i] = c[j].amp * cos(ph) + gauss(); sq[i] = c[j].amp * sin(ph) + gauss();
+                if (i >= T && n < N) g_ref[n] = 256.0 * f;
+            }
+            for (uint32_t i = 0u; i < N; i++) {
+                double a = 0.0, b = 0.0;
+                for (uint32_t k = 0u; k <= 2u * T; k++) { a += h[k] * si[i + k]; b += h[k] * sq[i + k]; }
+                a = floor(a / sum); b = floor(b / sum);
+                g_iq[2u * i] = (int8_t)(a > 127 ? 127 : a < -128 ? -128 : a);
+                g_iq[2u * i + 1u] = (int8_t)(b > 127 ? 127 : b < -128 ? -128 : b);
+            }
+            run(g_iq, N, 0u, g_b);
+            g_st.lift_on = 1u;
+            run(g_iq, N, 0u, g_a); hash(g_a, N);
+            for (uint32_t i = 0u; i < N; i++) moved += g_a[i] != g_b[i];
+            run(g_iq, N, 700u, g_b);
+            g_st.lift_on = 0u;
+            CHECK(!memcmp(g_a, g_b, N));
+            for (uint32_t l = SKIP * 976u; l + 976u < N; l += 976u, lines++) {
+                double tip = 0.0, por = 0.0;
+                for (uint32_t i = 0u; i < 40u; i++) { tip += g_a[l + 20u + i] / 40.0; por += g_a[l + 100u + i] / 40.0; }
+                good += fabs(por - tip - 38.83) < 9.7;
+                depth += por - tip;
+                pic += err(g_a, l + 176u, l + 940u);
+                for (uint32_t i = l - 6u; i < l + 16u; i++) {
+                    const double half = por - 19.4, u = g_a[i], v = g_a[i + 1u];
+                    if (u >= half && v < half) { const double at = (double)i - l + (u - half) / (u - v); e1 += at; e2 += at * at; edges++; break; }
+                }
+            }
+        }
+        const double sd = edges ? sqrt(e2 / edges - (e1 / edges) * (e1 / edges)) : 99.0;
+        printf("tip at %.2f MHz, amp %.0f: %u of %u lines, depth %.1f, edge spread %.2f of %u, picture error %.3f\n",
+               c[j].tip, c[j].amp, good, lines, depth / lines, sd, edges, pic / lines);
+        CHECK(good * 100u >= lines * (c[j].amp > 20.0 ? 99u : 90u));
+        CHECK(j < 3 ? moved > 0u : moved == 0u);               /* weak tips only; and off by default */
+        CHECK(pic / lines < (c[j].amp > 20.0 ? 0.35 : 0.8));
+        CHECK(j < 2 || (edges == lines && sd < 0.15));
+    }
+}
+
 int main(void)
 {
     n3_iqdc_init(&g_st);
@@ -482,10 +604,12 @@ int main(void)
     test_click_hold();
     test_image_and_drift();
     test_silence_then_signal();
+    test_few_full_fits_without_steps();
     test_restart();
     test_splits();
     test_end_behind_a_step();
     test_any_input();
+    test_tips_at_the_channel_edge();
     printf("digest %016llx\n", (unsigned long long)g_hash);
     printf(g_bad ? "FAILED\n" : "all ok\n");
     return g_bad ? 1 : 0;

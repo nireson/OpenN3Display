@@ -52,8 +52,11 @@ def test_detector_and_neon_gives_the_same_bytes(tmp_path: Path) -> None:
     plain = _build_and_run(tmp_path, "plain", src)
     neon = _build_and_run(tmp_path, "neon", src, "-DN3_DC_NEON=1")
     assert "all ok" in plain and "all ok" in neon
-    digest = [re.search(r"digest ([0-9a-f]{16})", out)[1] for out in (plain, neon)]
-    assert digest[0] == digest[1]
+    # the raw test in front of the full step fit saves time: without it the bytes are the same on these signals
+    fits = _build_and_run(tmp_path, "fits", src, "-DN3_DC_CHI0_OFF")
+    assert "all ok" in fits
+    digest = [re.search(r"digest ([0-9a-f]{16})", out)[1] for out in (plain, neon, fits)]
+    assert digest[0] == digest[1] == digest[2]
 
 
 def test_header_is_freestanding_and_gates_fp16() -> None:
@@ -64,8 +67,9 @@ def test_header_is_freestanding_and_gates_fp16() -> None:
     # every function with FP16 vector arithmetic carries the target attribute; the daemon is built for a plain A53
     tile = code.index("static void n3_dc_tile_neon(")
     assert code.rindex("N3_DC_FP16", 0, tile) > code.rindex("\n#", 0, tile)
-    body = code[tile:code.index("\n}\n", tile)]
-    rest = code.replace(body, "")
+    rest = code.replace(code[tile:code.index("\n}\n", tile)], "")
+    # so do its inline parts
+    rest = re.sub(r"static inline N3_DC_FP16I .*?\n}\n", "", rest, flags=re.S)
     assert not re.search(r"\bv(add|sub|mul|div|fma|fms|abs|max|min)q_f16\(", rest)
 
 
@@ -339,6 +343,14 @@ def test_flag_is_read_once_and_needs_fp16() -> None:
     assert "g_bw5_multi = !g_iq_dc_ok ? 0u : " in _func("static void pick_startup_bw(void)")
     assert main.index("g_iq_dc_ok = cpu_has_fp16();") < main.index("pick_startup_bw")
     assert len(re.findall(r"\bg_iq_dc_run = ", DAEMON)) == 1 and "g_iq_dc_run = dc;" in epoch
+
+
+def test_tip_lift_has_its_own_flag_and_is_off_by_default() -> None:
+    assert '#define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"' in DAEMON
+    main = _func("int c_main(int argc, char **argv)")
+    line = "g_iq_dcs.lift_on = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);"
+    assert main.index("n3_iqdc_init(&g_iq_dcs);") < main.index(line) < main.index("spawn_worker_thread(")
+    assert DAEMON.count("lift_on = ") == 1 and "st->lift_on = 0u;" in HEADER.split("n3_iqdc_init(n3_iqdc_t *st)")[1][:80]
 
 
 def test_tail_goes_out_wherever_the_stream_ends() -> None:

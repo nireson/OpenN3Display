@@ -587,7 +587,7 @@ def _request() -> str:
 def _request_program(main: str) -> str:
     defs = re.findall(r"^#define (?:FM_\w+|IQ_DC_ACTIVE\(\))(?!\w).*$", DAEMON, re.M)
     return (_receiver() + "\n".join(re.sub(r"/\*.*", "", d) for d in defs) + r'''
-static u32 g_last_pk_iq, g_bw5_v2, g_bigreq;
+static u32 g_last_pk_iq, g_bw5_v2, g_bigreq, g_fm_on_a55;
 static int g_locked_ntsc, g_gapfill, g_iq_dc;
 static u32 ran;                /* index for ant_chain_name(), as analog.status gets it (ant_active=) */
 static int dcfit_on(void) { return 0; }

@@ -141,8 +141,8 @@ def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
 PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "par3", "bal", "ren_us",
                "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
-               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb",
+               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "rtd", "cpu%", "freezes", "freeze_max_ms",
+               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb", "gi", "pk", "fix",
                "iqdc", "iqdcst", "iqdcfit"]   # bw5v2 only with the opt-in 20 MHz rules, iqdc* only with exp_iq_dc
 
 
@@ -155,9 +155,22 @@ def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
     assert "g_di_us_acc = 0ULL;" in worker[worker.index("log_write(1, pb,"):]
 
 
+def test_fix_off_restarts_the_gain_when_its_rules_change() -> None:
+    """The old gain rules accept every level the new ones rest at: without a restart set-fix-off 16 shows nothing."""
+    handler = DAEMON[DAEMON.index('starts_with(line, "set-fix-off ")'):DAEMON.index('starts_with(line, "set-contrast ")')]
+    guard = ("if (((fix_was ^ g_fix_off) & FIX_OFF_GAIN) && g_rf_gain_mode == 0 && cur_mode == 1 && fd >= 0) {")
+    assert handler.index("const u32 fix_was = g_fix_off;") < handler.index("g_fix_off = (u32)clamp_int(") < handler.index(guard)
+    body = handler[handler.index(guard):]
+    assert body.index("apply_rf_gain_idx(fd, FIX_OFF_GAIN_START);") < body.index("n3_agc_reset_streaks(&g_agc);")
+
+
 def test_di_us_times_every_native_render() -> None:
     timed = _function(DAEMON, "render_native_timed")
-    assert "cvbs_render_native_rows(g_cv, dst, (int)SHM3_MAX_W, r0, r1);" in timed and "g_di_us_acc +=" in timed
+    slice_ = _function(DAEMON, "native_slice")
+    assert "cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);" in slice_
+    # exp_di_par: over the decode threads; otherwise all rows here, in one call. Timed either way.
+    assert "if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);" in timed
+    assert timed.index("else                     native_slice(0, r1 - r0, 0, &j);") < timed.index("g_di_us_acc +=")
     assert DAEMON.count("cvbs_render_native_rows(") == 1            # only there
     assert DAEMON.count("render_native_timed(") == 3                # its definition and the two callers
     assert "render_native_timed(" in _function(DAEMON, "video_stage_rows")

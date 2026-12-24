@@ -122,6 +122,7 @@ POOL_HARNESS = r'''
 #include <stdlib.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long long u64; typedef long long s64;
 typedef void (*cvbs_slice_fn)(int i0, int i1, int slice, void *ctx);
 #include "n3_parfor_plan.h"
@@ -131,6 +132,7 @@ static void futex_wake(volatile u32 *a, u32 n) { (void)a; (void)n; }
 #define sc6(...) ((void)0)
 #define SYS_setpriority 0
 static u32 g_dec_cpus = DEC_CPUS;
+static int g_old_rt;
 static volatile u32 g_aff[2];
 static __thread int t_helper = -1;
 static void set_cpu_affinity(u64 m) { if (t_helper >= 0) g_aff[t_helper] = (u32)m; }
@@ -143,11 +145,15 @@ static void rt_check(n3_rt_budget *b, int p) { (void)b; (void)p; }
 static int cover[1200];
 static volatile u32 ids;
 static int expect_shared;
+static volatile int slow_helpers;
+static int by_caller;
 static void work(int y0, int y1, int id, void *ctx)
 {
     (void)ctx;
     if (id != t_helper + 1 || y1 < y0 || y0 < 0 || y1 > 1200) abort();
     if (expect_shared && y1 - y0 > N3_PARFOR_BATCH) abort();
+    if (id == 0) by_caller += y1 - y0;
+    else if (slow_helpers) usleep(300);
     for (int y = y0; y < y1; y++) __atomic_add_fetch(&cover[y], 1, __ATOMIC_RELAXED);
     if (y1 > y0) __atomic_or_fetch(&ids, 1u << id, __ATOMIC_RELAXED);
 }
@@ -188,6 +194,29 @@ int main(void)
         }
     }
     printf("\n");
+#ifdef SLOW_HELPERS
+    /* Coherent QUAD: the caller stops at a third, also when the helpers are late. More than that and it runs over its
+       real-time budget, since the serial parts and the deinterlacer are its work too. */
+    __atomic_store_n(&g_bb_quad_iq, 1, __ATOMIC_RELAXED);
+    expect_shared = 1;
+    slow_helpers = 1;
+    for (int rows = 24; rows <= 288; rows += 6) {
+        for (int y = 0; y < rows; y++) cover[y] = 0;
+        by_caller = 0;
+        parfor_dispatch(rows, work, NULL);
+        for (int y = 0; y < rows; y++) if (cover[y] != 1) abort();
+        if (by_caller > rows / 3 + N3_PARFOR_BATCH - 1) { printf("caller took %d of %d rows\n", by_caller, rows); return 2; }
+    }
+    g_old_rt = 1;        /* exp_old_rt: no limit, so it takes over the rows of the late helpers */
+    by_caller = 0;       /* a busy PC can hold the caller back too: one of many tries is enough */
+    for (int i = 0; i < 200 && by_caller <= 288 / 3 + N3_PARFOR_BATCH; i++) {
+        by_caller = 0;
+        for (int y = 0; y < 288; y++) cover[y] = 0;
+        parfor_dispatch(288, work, NULL);
+        for (int y = 0; y < 288; y++) if (cover[y] != 1) abort();
+    }
+    if (by_caller <= 288 / 3 + N3_PARFOR_BATCH) return 4;
+#endif
     return 0;
 }
 '''
@@ -210,6 +239,10 @@ def test_pool_covers_every_row_once_on_the_planned_threads(tmp_path: Path, mask:
     m = int(mask.rstrip("u"), 16)
     assert aff == m | (m << 8)                       # both helpers on the decode mask
     assert tuple(out[5:]) == threads                 # rows 23, 24, 30, 36, 44, 45, 72
+
+
+def test_shared_rows_leave_the_caller_at_most_a_third(tmp_path: Path) -> None:
+    _run(tmp_path, _pool_code(), "pool_slow", ("-DDEC_CPUS=0x7u", "-DSLOW_HELPERS=1"))   # exit 2: it took more
 
 
 # ------------------------------------------------------------------------------------------- daemon wiring

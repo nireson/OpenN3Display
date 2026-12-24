@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cvbs_int.h"
+#include "cvbs_math.h"
 #include "channel.h"
 #include "../video_lock.h"
 #if !defined(__aarch64__)
@@ -901,6 +902,43 @@ static void test_deint_kernels(void)
     }
 }
 
+/* --- weak_adapt: the woven row tested against the frame before (cvbs_adaptive_row_p) */
+static void test_deint_prev(void)
+{
+    static uint8_t A[YR], B[YR], A2[YR], B2[YR], pr[YR], p3[YR], ref[YR], out[YR];
+    static const int THR[] = { 6, 7, 12, 40 };
+    int bad = 0, bad_same = 0;
+    for (int t = 0; t < 600; t++) {
+        fill_rows(t % 6, A, B, A2, B2, pr);
+        for (int k = 0; k < 4; k++) {
+            for (int x = 0; x < YR; x++) p3[x] = (uint8_t)(t & 1 ? krand() : clampi(pr[x] + (x % CVBS_W) / 40 * 3 - 20, 0, 255));
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, p3, ref, THR[k]);
+            memset(out, 0x5a, YR);
+            cvbs_adaptive_row_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#ifdef HAVE_NEON_MODEL
+            memset(out, 0x5a, YR);
+            adaptive_row_neon_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#endif
+            /* the woven row unchanged since the frame before: exactly the test of the rows around alone */
+            cvbs_adaptive_row_t_ref(A, B, A2, B2, pr, ref, THR[k]);
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, pr, out, THR[k]);
+            bad_same += memcmp(ref, out, YR) != 0;
+        }
+    }
+    printf("ADAPTIVE with the woven row's own test: %d differ, %d differ on an unchanged row\n", bad, bad_same);
+    CHECK(!bad, "ADAPTIVE + previous frame: vector differs from the scalar reference in %d rows", bad);
+    CHECK(!bad_same, "ADAPTIVE + previous frame: an unchanged woven row changes the result in %d rows", bad_same);
+    /* a dark branch that crossed the other field only: rows around still, woven row changed -> interpolated */
+    memset(A, 150, YR); memset(pr, 150, YR); memset(p3, 150, YR);
+    memset(pr + 300, 40, 4);
+    cvbs_adaptive_row_ref(A, A, A, A, pr, out);
+    CHECK(out[301] == 40, "the shipped test weaves the ghost (%d)", out[301]);
+    cvbs_adaptive_row_p(A, A, A, A, pr, p3, out, 6);
+    CHECK(out[300] == 150 && out[303] == 150, "ghost of the other field left: %d %d", out[300], out[303]);
+}
+
 /* --- gamma table and its row kernel */
 static void test_gamma_lut(void)
 {
@@ -1422,10 +1460,109 @@ static void test_strips(void)
     g_tune_on = 0;
 }
 
+/* --- cheaper decoding, same bytes: the vector and integer forms against the plain ones, bit for bit */
+static int cmp_f(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+
+/* cvbs_measure as it was: float samples, a sorted median */
+static int measure_ref(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank)
+{
+    const double spu = d->spu;
+    const int64_t s0 = (int64_t)m_floor(pred - win) - 2;
+    const int n = (int)(2.0 * win + 9.0 * spu) + 6, r0 = (int)(1.2 * spu), r1 = (int)(3.4 * spu);
+    float x[LRAW], t[160];
+    for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    const float thr = d->tip + 0.5f * d->sync_h;
+    const double c = pred - (double)s0;
+    int lo = (int)(c - win), hi = (int)(c + win) + 1;
+    if (lo < 2) lo = 2;
+    if (hi > n - (int)(9.0 * spu)) hi = n - (int)(9.0 * spu);
+    double best = -1.0, bestd = 1e9;
+    float prev = (x[lo - 2] + 2.0f * x[lo - 1] + x[lo]) * 0.25f;
+    for (int i = lo; i <= hi; i++) {
+        const float cur = (x[i - 1] + 2.0f * x[i] + x[i + 1]) * 0.25f;
+        if (prev >= thr && cur < thr) {
+            const double e = (double)(i - 1) + (double)((prev - thr) / (prev - cur)), dd = m_fabs(e - c);
+            float m = 0.0f;
+            for (int k = i + r0; k < i + r1; k++) m += x[k];
+            if (dd < bestd && m / (float)(r1 - r0) < thr) { bestd = dd; best = e; }
+        }
+        prev = cur;
+    }
+    if (best < 0.0 || bestd > win) return 0;
+    int a = (int)(best + 1.0 * spu), b = (int)(best + 3.8 * spu), k = 0;
+    for (int i = a; i < b; i++) t[k++] = x[i];
+    qsort(t, (size_t)k, sizeof *t, cmp_f);
+    *tip = t[k / 2];
+    a = (int)(best + 5.0 * spu); b = (int)(best + 8.8 * spu); k = 0;
+    for (int i = a; i < b && i < n; i++) t[k++] = x[i];
+    if (k < 8) return 0;
+    qsort(t, (size_t)k, sizeof *t, cmp_f);
+    *blank = t[k / 2];
+    *edge = (double)s0 + best;
+    const float sh = *blank - *tip;
+    return sh > 0.55f * d->sync_h && sh < 1.6f * d->sync_h && fabsf(*blank - d->blank) < 0.6f * d->sync_h;
+}
+
+static void test_measure(void)
+{
+    static cvbs_t d;
+    int8_t x[LRAW], a[176];
+    int bad = 0, found = 0, kbad = 0;
+    for (int n = 1; n <= 160; n += 3)
+        for (int r = 0; r < 8; r++) {
+            float s[160];
+            for (int i = 0; i < 176; i++) a[i] = (int8_t)(r & 1 ? krand() - 128 : (r & 4 ? 126 : -120) + krand() % 9 - 4 - (r & 4 ? 2 : 0));
+            for (int i = 0; i < n; i++) s[i] = a[i];
+            qsort(s, (size_t)n, sizeof *s, cmp_f);
+            for (int k = 0; k < n; k += 1 + n / 7) kbad += cvbs_kth_s8(a, n, k) != (int)s[k];
+        }
+    CHECK(!kbad, "cvbs_kth_s8: %d values are not the k-th smallest", kbad);
+    d.spu = 15.36;
+    d.tip = -51.0f; d.blank = -29.0f; d.sync_h = 22.0f;
+    for (int t = 0; t < 4000; t++) {                        /* one H sync at 300 in noise, both polarities, over the ring wrap */
+        const int inv = t & 1, amp = 1 + t % 40, at = t % 5 ? 4096 : 300;
+        const cvbs_view_t v = { ring, 4095, 1 << 20, 0, 0, 0 };
+        d.cfg.invert = inv;
+        d.tip = -51.0f + (float)(t % 13) * 0.07f;           /* the edge level between two codes too */
+        for (int i = -200; i < 200; i++) {
+            const int c = clampi((i >= 0 && i < 72 ? -51 : -29) + krand() % amp - amp / 2, -128, 127);
+            ring[(at + i) & 4095] = (uint8_t)(inv ? (c == -128 ? 127 : -c) : c);
+        }
+        if (t % 7 == 0) ring[(at + 90) & 4095] = 0x80;      /* -128: its opposite is no int8 */
+        double e0 = 0, e1 = 0;
+        float t0 = 0, t1 = 0, b0 = 0, b1 = 0;
+        const double pred = at + 0.37 + t % 9 - 4, win = (t % 3 ? 1.0 : 3.0) * d.spu;
+        const int r0 = measure_ref(&d, &v, pred, win, &e0, &t0, &b0), r1 = cvbs_measure(&d, &v, pred, win, &e1, &t1, &b1, x);
+        bad += r0 != r1 || memcmp(&e0, &e1, sizeof e0) || memcmp(&t0, &t1, sizeof t0) || memcmp(&b0, &b1, sizeof b0);
+        found += r1;
+    }
+    CHECK(!bad && found > 2000, "cvbs_measure: %d of 4000 lines differ from the float form (%d found)", bad, found);
+}
+
+static void test_carrier_row(void)
+{
+    float c[PX_N], s[PX_N];
+    int bad = 0;
+    for (int t = 0; t < 400; t++) {
+        const double dth = t == 0 ? 0.0 : (t & 1 ? 1.0 : -1.0) * (t < 300 ? 1.0 + t * 0.0031 : t * 0.013);
+        cvbs_carrier_row(dth, c, s);
+        for (int j = 0; j < PX_N; j++) {
+            double sn, cs;
+            m_sincos(dth * (double)(j - PXO), &sn, &cs);
+            const float fc = (float)cs, fs = (float)sn;
+            bad += memcmp(&fc, &c[j], sizeof fc) || memcmp(&fs, &s[j], sizeof fs);
+        }
+    }
+    CHECK(!bad, "cvbs_carrier_row: %d values differ from m_sincos", bad);
+}
+
 static void test_phase1a(void)
 {
+    test_measure();
+    test_carrier_row();
     test_cfg_sanitize();
     test_deint_kernels();
+    test_deint_prev();
     test_gamma_lut();
 #ifdef CVBS_CS_KERNELS
     test_cs_kernels();
