@@ -17,8 +17,20 @@ static size_t card_read(void *p, size_t size, size_t n, FILE *f) {
     return fread(p, size, n, f);
 }
 #include "n3_avc.h"
+#include "n3_mjdec.h"
+/* An AVI's pictures in the speed test hold only their place in the clip; decoding them takes time. */
+static unsigned sim_avi_us, sim_avi_at;
+static int sim_mjd_decode(const uint8_t *p, int n, uint32_t *out, int w, int h) {
+    if (!sim_avi_us)
+        return mjd_decode(p, n, out, w, h);
+    sim_us += sim_avi_us;
+    sim_avi_at = p[2] << 8 | p[3];
+    return 0;
+}
 #define fread(p, size, n, f) card_read(p, size, n, f)
+#define mjd_decode sim_mjd_decode
 #include "n3_play.h"
+#undef mjd_decode
 #undef fread
 #include "sdr/dvr_mjpeg.h"
 #define N3_GUARD_TEST
@@ -902,7 +914,74 @@ static void replay_speed_test(void) {
     assert(s.jumps == with.jumps && s.skipped == with.skipped && s.jumps);
     printf("n3_media: replay speed ok (%u of %u drawn at 26 ms each)\n", s.drawn, SIM_N);
 }
-/* A clip with nothing to jump to (AVI): its clock restarts, as before. */
+/* An AVI on its 60 Hz grid with `real` pictures a second, the rest are placeholders. Drawing (render_nv12 in
+ * n3_analog_disp.c) takes 8 ms. Late pictures are left out without decoding them: each stands alone. */
+static void avi_speed(unsigned real, unsigned decode_us) {
+    uint8_t hdr[240], pic[21] = {255, 216}; /* odd: the chunks are padded */
+    static uint8_t is_real[SIM_N];
+    pic[19] = 255, pic[20] = 217;
+    dvr_build_avi_header(hdr, 640, 360, 60, SIM_N, 0, 0);
+    FILE *f = fopen("speed.avi", "wb+");
+    assert(f && fwrite(hdr, 1, 240, f) == 240);
+    unsigned reals = 0;
+    for (unsigned i = 0; i < SIM_N; i++) {
+        uint8_t chunk[8] = {'0', '0', 'd', 'c'};
+        is_real[i] = (i + 1) * real / 60 != i * real / 60 && (i < 700 || i >= 820); /* 2 s without a signal */
+        reals += is_real[i];
+        pic[2] = i >> 8, pic[3] = i & 255;
+        dvr_le32(chunk + 4, is_real[i] ? sizeof pic : 0);
+        fwrite(chunk, 1, 8, f);
+        if (is_real[i])
+            fwrite(pic, 1, sizeof pic, f), fputc(0, f);
+    }
+    rewind(f);
+    replay r;
+    assert(replay_open(&r, f) && r.fps == 60 && r.frames == SIM_N);
+    sim_avi_us = decode_us;
+    sim_avi_at = SIM_N;
+    sim_us += 1000;
+    r.due = sim_us;
+    unsigned shown = 0, last = SIM_N;
+    for (;;) {
+        if (now_us() < r.due) {
+            sim_us = r.due;
+            continue;
+        }
+        const int show = replay_pace(&r, now_us());
+        const int got = replay_frame(&r, show, NULL, NULL, 0, NULL);
+        if (!got)
+            break;
+        /* what is on the display belongs to this moment of the clip: no newer picture was left out */
+        unsigned at = r.index;
+        while (at && !is_real[at - 1])
+            at--;
+        assert(!at || sim_avi_at == at - 1);
+        if (!show)
+            continue;
+        shown += sim_avi_at != last;
+        last = sim_avi_at;
+        sim_us += 8000;
+    }
+    const uint64_t wall = now_us() - r.all.wall_from;
+    printf("n3_media: AVI, %u pictures/s at %u us: speed %.3f, %u of %u shown, %u restarts\n", real, decode_us,
+           (double)r.all.clip_us / (double)wall, shown, reals, r.all.restarts);
+    assert(r.all.decoded + r.all.skipped == SIM_N && r.index == SIM_N);
+    assert((double)r.all.clip_us / (double)wall >= 0.98 && !r.all.restarts && r.all.lag_max < 200000);
+    /* as many as there is time for, less one in five for the grid */
+    const uint64_t fit = wall / (decode_us + 8000);
+    assert(shown * 10 >= (fit < reals ? fit : reals) * 8);
+    sim_avi_us = 0;
+    fclose(f);
+}
+static void avi_speed_test(void) {
+    avi_speed(24, 26000);
+    avi_speed(44, 10000);
+    avi_speed(44, 18000);
+    avi_speed(44, 22000);
+    avi_speed(60, 14000);
+    avi_speed(60, 40000);
+}
+/* A clip with nothing to jump to (an MP4 with one key picture): its clock restarts, as before. */
 static void replay_pace_test(void) {
     replay r = {.due = 5000000, .period = 16667, .cost = 5000, .mean = 16667};
     r.all.decoded = 1;
@@ -935,6 +1014,7 @@ int main(void) {
     play_nv12_test();
     replay_pace_test();
     replay_speed_test();
+    avi_speed_test();
     printf("n3_media: all tests passed\n");
     return 0;
 }

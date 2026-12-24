@@ -6,6 +6,7 @@
 #include <arm_neon.h>
 #endif
 #define REPLAY_AVI_MAX 54000u /* 15 min on the 60 fps AVI grid */
+#define REPLAY_AVI_PICTURE 2097152u /* largest one replay_frame has room for */
 #define REPLAY_HOLD (-2)       /* AVI placeholder: keep the previous picture for *delay */
 #define REPLAY_MAX_DELAY 3000000u
 #define REPLAY_HELD 8u         /* pictures inside the decoder: 2 with 3 frame threads */
@@ -180,7 +181,8 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
  *     is not flushed: to it this is a stream cut at a key picture, and the pictures it still holds
  *     come out as usual. The last one before the cut stays for the time that was left out.
  *  3. The clock restarts only for the time the SD card kept a read waiting (replay_frame), and in a
- *     clip more than REPLAY_RESYNC_US late that has no key picture to go to (AVI).
+ *     clip more than REPLAY_RESYNC_US late that has no key picture to go to.
+ * In an AVI every picture stands alone: one that is late is left out for the newest that is due, not decoded.
  * The caller only asks once now >= due. */
 #define REPLAY_BEHIND_US 250000u
 #define REPLAY_RESYNC_US 1000000u
@@ -282,6 +284,39 @@ static void replay_catch_up(replay *r, uint64_t now) {
     else
         replay_advance(r, key_t - from);
 }
+/* The same for an AVI. Placeholders keep the picture before them, so they count only if nothing else is due. */
+static void replay_catch_up_avi(replay *r, uint64_t now) {
+    if (now <= r->due + r->period)
+        return;
+    const long here = ftell(r->f);
+    uint64_t t = r->due, to_t = t;
+    long at = here, to_at = here;
+    unsigned to = r->index;
+    int real = 0;
+    for (unsigned i = r->index; here >= 0 && i < r->frames && t <= now; i++, t += 1000000u / r->fps) {
+        uint8_t h[8];
+        if (fseek(r->f, at, SEEK_SET) || fread(h, 1, 8, r->f) != 8 || memcmp(h, "00dc", 4))
+            break; /* replay_next ends the replay there */
+        const unsigned n = mp4_le(h + 4);
+        if (n > REPLAY_AVI_PICTURE)
+            break;
+        if (n || !real) {
+            to = i;
+            to_t = t;
+            to_at = at;
+        }
+        real |= n != 0;
+        at += 8 + (long)(n + (n & 1u));
+    }
+    if (here < 0 || fseek(r->f, to_at, SEEK_SET) || to == r->index)
+        return;
+    r->all.jumps++;
+    r->part.jumps++;
+    r->all.skipped += to - r->index;
+    r->part.skipped += to - r->index;
+    r->index = to;
+    replay_advance(r, to_t - r->due);
+}
 static void replay_restart(replay *r, uint64_t due) {
     r->due = due;
     r->all.restarts++;
@@ -291,12 +326,17 @@ static void replay_restart(replay *r, uint64_t due) {
 static int replay_pace(replay *r, uint64_t now) {
     if (!r->all.decoded)
         return 1;
-    replay_catch_up(r, now);
+    if (r->fps)
+        replay_catch_up_avi(r, now);
+    else
+        replay_catch_up(r, now);
     const uint64_t lag = now > r->due ? now - r->due : 0;
     if (lag > r->all.lag_max)
         r->all.lag_max = lag;
     if (lag > r->part.lag_max)
         r->part.lag_max = lag;
+    if (r->fps)
+        return 1;
     if (now > replay_read_at(r) + REPLAY_RESYNC_US)
         replay_restart(r, now);
     else if (r->period && lag > r->period && !r->dropped && r->cost + r->draw / 2 < r->mean) {
@@ -511,7 +551,7 @@ static int h264_open(void) {
  * the clip empty packets drain them. Each is shown for its own time (r->held). */
 static int replay_frame(replay *r, int show, uint32_t *canvas, uint8_t *nv12, unsigned nv12_stride,
                         const play_overlay *ov) {
-    static uint8_t data[2097152 + 64];
+    static uint8_t data[REPLAY_AVI_PICTURE + 64];
     unsigned delay = 0;
     const int first = !r->all.decoded;
     if (!r->fps && !av.ctx && !h264_open())
