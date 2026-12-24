@@ -81,8 +81,8 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 ### Receiver
 
-- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Low Latency Mode uses Dual when Quad is selected.
-- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 10 MHz is the default. 20 MHz runs at 60 fps on one antenna (Auto) and takes effect at the next start (the tile shows "20 MHz next start" until then).
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too, and Low Latency Mode keeps Quad (both new, not yet tried on goggles).
+- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 10 MHz is the default. 20 MHz runs on the antennas you selected and takes effect at the next start (the tile shows "20 MHz next start" until then).
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
 
@@ -109,7 +109,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 <br>
 
 - **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs a 9-tap 6 MHz complex IF low-pass filter, the FM demodulator and a click blanker. DUAL, AUTO, ANT2 and ANT3 stay selectable.
-- **20 MHz:** selectable under **Settings > Receiver > Bandwidth** on the goggles and no longer experimental. It always runs AUTO on one antenna: 30.72 MSPS is averaged in pairs down to 15.36 MSPS, with the pipelined chord DC fit and the same A55 NEON IF filter, at 60 fps.
+- **20 MHz:** selectable under **Settings > Receiver > Bandwidth** on the goggles and no longer experimental. It runs on the selected antennas (Quad: all four, live at 60 fps on 2026-12-24 with an option file that is no longer needed): 30.72 MSPS is averaged in pairs down to 15.36 MSPS and decoded by the detector with DC tracking.
 - **Latency:** in v0.6.3 the I/Q demodulator moved to its own core, which brought the goggles to 59.8–60.2 fps with 8.3–12.4 ms capture-to-display time and 40–50 ms glass-to-glass (240 fps camera). Details in the [changelog](CHANGELOG.md).
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range or with PAL ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).

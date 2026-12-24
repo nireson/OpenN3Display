@@ -309,7 +309,7 @@ Tick each row as *tested*, *not affected because …*, or *not tested*. "Not tes
 | Execution route | `/data/dji/analog` as `su` · `/vendor/odji_*` as `start_dji_system` / `dji_services` |
 | Video | NTSC · PAL · colour · B/W · very bright picture |
 | Signal | Strong · medium · near threshold · none · VTX switched on late or off mid-session |
-| Radio | QUAD4R · DUAL · AUTO at 10 MHz · AUTO at 20 MHz · mode change and channel hop |
+| Radio | QUAD4R · DUAL · AUTO at 10 MHz · the same three at 20 MHz · mode change and channel hop |
 | `PA_TABLE` at boot | Uniform `2,2,2,2` / `3,3,3,3` · mixed · unset `4,4,4,4` |
 | Load | Menu open · HUD and REC strip · MP4 and AVI recording · replay |
 | Install | Fresh · **upgrade with an old `analog.conf`** · interrupted · mixed `/vendor` and `/data` builds |
@@ -370,7 +370,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 8. **No outside help:** no real adb, network, sibling checkout or PATH tool. `tests/conftest.py` blocks adb and permission prompts.
 
 ### 5.4 Prebuilt binaries and radio hooks
-- **Budgets:** AP hook 24,576 B (24,553 used on `dev`, 23,565 on `test/quad-gain-video`), CP hook 6,912 B (6,904 and 6,828 used). Know the size before you design; assume there is no room.
+- **Budgets:** AP hook 24,576 B (24,553 used on `dev`, 23,705 with the chain mask of `feat/round1-radio`), CP hook 6,912 B (6,904 and 6,828 used). Know the size before you design; assume there is no room.
 - **AP and CP hooks are one unit.** When the ring format, a CP op or a capability changes, build, install and ship both, and rebuild the daemon with them. From PowerShell: `./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3` (`powershell -File` cannot pass the list).
 - **Negotiate, never assume.** New behaviour needs an `ODJI_CAP_*` bit or CP caps word, and a tested fallback for a hook without it. An old hook that receives the DC-fit flag damages V-sync.
 - **Manifests:** rebuild through `build_userspace.ps1`. `SHA256SUMS.txt` and every device `.sh` are LF only. `analog.stamp` changes together with the binaries.
@@ -395,7 +395,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 **A. Hardware end state** (release binaries, §5.2 table complete)
 - [ ] Default mode, 10 minutes or more with a locked picture: `ant_active=QUAD4R`, 60.0 fps, `site=5` 0.
-- [ ] Every other selectable mode (DUAL, AUTO, AUTO at 20 MHz): 2 minutes each, with a saved frame.
+- [ ] Every other selectable mode (DUAL and AUTO at 10 MHz; QUAD4R, DUAL and AUTO at 20 MHz): 2 minutes each, with a saved frame.
 - [ ] **Untethered cold boot**, cable out, from **Settings > Analog**: at least 5 starts over at least 2 power cycles.
 - [ ] Channel hop, channel search with the VTX on, VTX off and on again.
 - [ ] Recording to SD card untethered, then replay. PC streaming start, stop, and return of the DJI UI with its menu.
