@@ -2832,3 +2832,21 @@ The checklist is in [AGENT_KT.md](AGENT_KT.md) §7.2 item 8. Before four antenna
 - **Shorter jobs instead of the DC detector:** 512 or 1,024 samples a job were still 0.4 to 0.8 IRE worse.
 - **Half the DC probes when behind** (`DCF_LEAN` at 20 MHz): the later skip is enough at the measured cost, and it raises the DC error on a clean signal.
 - **Q15 weights in op 10:** overflow with one strong chain.
+
+### 42.8 Where the research is
+
+Section 42 is the summary. The full material (about 50 MB) is **outside the repository, on the maintainer's PC only**:
+
+`C:\Development\OpenN3Display-bw20-research-2026-12`
+
+| Start here | For |
+|---|---|
+| `README.md` | Index of every folder |
+| `goggles_run/README.md`, `goggles_run/bw20_run.py` | The goggles session: order, commands, when to stop. The script swaps the files, measures and puts the old set back |
+| `find_*.txt`, `sum.txt` | §42.1 and §42.2: what the seven studies found |
+| `ver.txt`, `ver2.txt` | Which of those claims held |
+| `design.md`, `d-signal`, `d-hook`, `d-daemon` | §42.3, §42.4 and §42.7: the design, its prototypes and what they changed |
+| `int` | §42.5: simulators, comparison with the old files at 10 MHz, scoring of the 69 real recordings |
+| `rev`, `rev/result.txt`, `rev2_result.txt` | Both reviews |
+
+The code is on the branch `feat/bw20-multi-antenna`. If the folder is not there, sections 42.1 to 42.7 are what is left of it.
