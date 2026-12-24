@@ -86,6 +86,42 @@ sync_runtime() {
     fi
 }
 
+# The renderer's and the receiver's logs of the last sessions, in old_logs/<number>/, the highest number the newest.
+# A start moves them there, so a process of the session before that still writes goes on in its own file. A long one
+# keeps its beginning and its end, so all of them together stay under 4 MB. What cannot be kept is dropped: no failure
+# here may stop a start.
+OLD_LOGS="$RUN_DIR/old_logs"
+OLD_LOGS_KEEP=8
+OLD_LOG_MAX=262144    # bytes of each, what the PC app's report takes of a log
+keep_old_logs() {
+    last=1000
+    for d in "$OLD_LOGS"/*; do
+        n="${d##*/}"
+        case "$n" in [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) ;; *) continue ;; esac
+        [ "$n" -le "$last" ] || last="$n"
+    done
+    if [ -s "$RUN_DIR/analog_disp.log" ] || [ -s "$RUN_DIR/sdr_daemon.log" ]; then
+        last=$((last + 1))
+        mkdir -p "$OLD_LOGS/$last" 2>/dev/null
+        for f in analog_disp.log sdr_daemon.log; do
+            old="$OLD_LOGS/$last/$f"
+            mv -f "$RUN_DIR/$f" "$old" 2>/dev/null </dev/null || continue
+            size="$(stat -c %s "$old" 2>/dev/null)"
+            [ "${size:-0}" -gt "$OLD_LOG_MAX" ] || continue
+            { dd if="$old" bs=65536 count=1; printf '\n[... cut ...]\n'; tail -c 196000 "$old"; } >"$old.cut" 2>/dev/null &&
+                mv -f "$old.cut" "$old" 2>/dev/null || rm -f "$old" "$old.cut" 2>/dev/null
+        done
+    fi
+    for d in "$OLD_LOGS"/*; do
+        n="${d##*/}"
+        case "$n" in [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) ;; *) continue ;; esac
+        [ "$n" -gt $((last - OLD_LOGS_KEEP)) ] || rm -rf "$d" 2>/dev/null
+    done
+    # Both are opened to append, so one that could not be moved must go.
+    rm -f "$RUN_DIR/analog_disp.log" "$RUN_DIR/sdr_daemon.log" 2>/dev/null
+    return 0
+}
+
 # Bundle stamp (audit P2-3). analog.stamp carries "set=<sha256>" over the five
 # binaries the native menu copies to /vendor; the menu install copies it to
 # /vendor/odji_analog.stamp in the same transaction. Menu sessions run the
@@ -928,10 +964,11 @@ daemon_has_ready_marker() { tr '\0' '\n' <"$DAEMON_BIN" 2>/dev/null | grep -q "s
 
 start_daemon_and_tune() {
     rm -f "$RUN_DIR/sdr_daemon.ready"
+    # Logs are appended to (>>): every process writes at the end, whoever opened the file, and none over the others.
     if [ "$1" = bg ]; then
-        nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        nohup "$DAEMON_BIN" </dev/null >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
     else
-        "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        "$DAEMON_BIN" >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
     fi
     echo "$!" > "$RUN_DIR/sdr_daemon.pid"
     if daemon_has_ready_marker; then
@@ -1139,6 +1176,7 @@ case "$cmd" in
         FREQ="${3:-5806}"
         DUR="${4:-0}"
         sync_runtime
+        keep_old_logs
         trap 'trap "" INT TERM HUP; do_stop --revert; exit 130' INT TERM HUP
         if ! prepare_live; then
             echo "ERROR: Analog preparation failed"
@@ -1152,14 +1190,14 @@ case "$cmd" in
             trap 'trap "" INT TERM HUP; do_stop; exit 130' INT TERM HUP
             attach_guard_async
             start_lock_release
-            "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1 &
+            "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >>"$RUN_DIR/analog_disp.log" 2>&1 &
             echo "$!" > "$DISP_PID"
             wait "$!"
             trap - INT TERM HUP
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
-            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit "$8" >/dev/null 2>&1' _ \
+            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >>"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit "$8" >/dev/null 2>&1' _ \
                 "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" "$DISP_PID" "$$" \
                 </dev/null >/dev/null 2>&1 &
             attach_guard_async
@@ -1212,6 +1250,7 @@ case "$cmd" in
         CH="${2:-5}"
         FREQ="${3:-5806}"
         sync_runtime
+        keep_old_logs
         trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
         if ! prepare_live; then
             echo "ERROR: Analog preparation failed"
@@ -1223,7 +1262,7 @@ case "$cmd" in
         start_daemon_and_tune fg "$BAND" "$CH" "$FREQ"
         attach_guard_async
         start_lock_release
-        "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1 &
+        "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >>"$RUN_DIR/analog_disp.log" 2>&1 &
         echo "$!" > "$DISP_PID"
         wait "$!"
         trap - INT TERM HUP

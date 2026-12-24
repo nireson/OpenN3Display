@@ -683,7 +683,7 @@ def test_default_build_is_the_shipped_hook(tmp_path: Path) -> None:
 
 def test_the_package_has_the_hook_with_the_new_weights() -> None:
     """Without the ARM compiler, as in CI. test_default_build_is_the_shipped_hook ties this file to the source."""
-    assert hashlib.sha256(PREBUILT.read_bytes()).hexdigest() == "32a1d8975805b3441c16d8a695e1f742230b8b3edebf54eafae4125b44c35132"
+    assert hashlib.sha256(PREBUILT.read_bytes()).hexdigest() == "418c1975036715dfcc347d254bd0094d446881ce2d3359bbf930c5641a13f1a8"
 
 
 def test_the_package_has_the_daemon_with_the_new_detector() -> None:
