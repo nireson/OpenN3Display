@@ -103,8 +103,8 @@ def test_restage_counts_frames_scaled_from_row_zero() -> None:
     main = _function(DISP, "main")
     assert main.index("int y_from = staged_ok ? staged.done_y : 0;") < main.index("if (!staged_ok) restage_n++;")
     report = main[main.index('"shm3: frames=%u'):]
-    assert "(unsigned)restage_n, dl, vs);" in report
-    assert report.index("(unsigned)restage_n, dl, vs);") < report.index("restage_n = 0;")
+    assert "(unsigned)restage_n, dl, vs," in report
+    assert report.index("(unsigned)restage_n, dl, vs,") < report.index("restage_n = 0;")
 
 
 def test_experiment_fields_only_reach_the_line_when_on() -> None:

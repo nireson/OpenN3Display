@@ -72,6 +72,24 @@ static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p
     return n;
 }
 
+/* vsync_wait_us= : the mean time from the end of a field to the VSYNC that shows it, without touching the display. lat_us=
+ * ends at the push and does not contain the wait for the LCD after it: about 3 to 17 ms at 60 Hz, where the LCD drifts
+ * against the camera. VIDEO0 gives a surface back just after the VSYNC that replaces it, so from push to that is the wait
+ * for its own VSYNC, plus the time it stayed on the LCD, plus N3_RECYCLE_LATE_US (an estimate from runs of Ultra).
+ *   pushed_sum, pushed_n: push minus end of the field, below 0 for a field sent early (Ultra)
+ *   recyc_sum, recyc_n:   push to return; shown_us: from the last return of the window before to the last of this one
+ * 0: not known, because other surfaces (a clip, the grey screen) were shown too. */
+#define N3_RECYCLE_LATE_US 200
+static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t recyc_sum, uint32_t recyc_n,
+                                uint64_t shown_us, int *wait_us)
+{
+    const uint32_t apart = pushed_n > recyc_n ? pushed_n - recyc_n : recyc_n - pushed_n;
+    if (!pushed_n || !recyc_n || !shown_us || apart > 1u + pushed_n / 20u) return 0;
+    *wait_us = (int)(pushed_sum / (int64_t)pushed_n + ((int64_t)recyc_sum - (int64_t)shown_us) / (int64_t)recyc_n) -
+               N3_RECYCLE_LATE_US;
+    return 1;
+}
+
 /* Receiver side: the slot's capture stamp. arr_us is when the field's last samples arrived (0 if unknown,
  * e.g. a field closed late); falls back to now_us so the stamp is never 0 or in the future. */
 static inline uint64_t n3_lat_capture_us(uint64_t arr_us, uint64_t now_us)

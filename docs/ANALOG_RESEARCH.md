@@ -3291,9 +3291,9 @@ starts refused before, 0 of 60 after; a real second start is still refused, afte
 
 ### 46.4 The owner's test from the goggles' menu (2026-12-24)
 
-`[LIVE]` This branch installed in `/vendor`; seven starts from the menu, all worked. Not release worthy yet: delay, lines outside Quad, slow replay. Only the last session's logs exist (each start overwrites them).
+`[LIVE]` This branch installed in `/vendor`; seven starts from the menu, all worked. Not release worthy yet: delay, lines outside Quad, slow replay. Only the last session's logs exist (each start overwrote them; later builds keep eight more in `old_logs`, `[OFFLINE]`).
 
-- `[LIVE]` **Ultra never ran in the logged session:** about 18 s on, no LCD lock, `early=0` in all nine reports. At 60 Hz the lock can take up to 17 s, and the menu does not say that it is missing.
+- `[LIVE]` **Ultra never ran in the logged session:** about 18 s on, no LCD lock, `early=0` in all nine reports. At 60 Hz the lock can take up to 17 s, and the menu did not say that it was missing (later builds do, `[OFFLINE]`).
 - `[MODEL]` **Antenna to light, from the logs:** Off with Quad about 32 ms, Standard 21, Ultra 18. About 15 of the 32 ms are the wait for an LCD out of step, which `lat_us` does not contain. Not filmed; camera and LCD response are unknown.
 - `[LIVE]` **Drift:** this camera moves 0.50 to 0.53 ms a minute against the locked LCD, so the lock should end after 3 to 4 minutes `[MODEL]`.
 - `[OFFLINE]` **Streaks outside Quad** sit on the radio's 1 ms tick in the owner's recording (2.7 to 5.1 times the average there): light or dotted on grey, black on near-white. The detector on the CP uses one DC value for 512 samples.

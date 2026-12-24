@@ -65,6 +65,7 @@ typedef struct {
     uint32_t trouble; /* beam_state.trouble */
     uint32_t lag;    /* from the end of a field to the push of its complete frame, smoothed */
     int retuned;     /* another channel, or a longer time without a picture, since the last lock */
+    int gone;        /* no lock any more in this session: the watcher has ended, or there are no VSYNCs */
 } n3_lcd_shared;
 
 static n3_lcd_shared *n3_lcd;
@@ -526,6 +527,7 @@ static void n3_lcd_start(void)
     if (n3_lcd_watcher == 0) {
         prctl(PR_SET_NAME, "n3_lcd_watch", 0, 0, 0); /* pkill -x of the renderer must not take it along */
         n3_lcd_control(owner);
+        __atomic_store_n(&n3_lcd->gone, 1, __ATOMIC_RELEASE);
         _exit(0);
     }
     if (n3_lcd_watcher < 0) { munmap(n3_lcd, sizeof *n3_lcd); n3_lcd = NULL; }
@@ -560,6 +562,21 @@ static void n3_lcd_want_beam(int beam, int menu_open)
 {
     if (n3_lcd && !(menu_open && __atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE)))
         __atomic_store_n(&n3_lcd->beam, beam, __ATOMIC_RELEASE);
+}
+
+/* What the LCD does for Low Latency Mode, for the menu and the log. beam: the phase the mode wants. Only words in memory
+ * are read, never the display. The watcher keeps a lock for N3_LCD_HOLD_US without a picture; the menu says much sooner
+ * that there is none, but not at each short loss. */
+#define N3_LCD_SAY_GONE_US 2000000u
+typedef enum { N3_LCD_LOCKED, N3_LCD_WAITS, N3_LCD_NO_PICTURE, N3_LCD_MENU, N3_LCD_GONE } n3_lcd_doing_t;
+static n3_lcd_doing_t n3_lcd_doing(int beam, uint64_t at)
+{
+    if (!n3_lcd || __atomic_load_n(&n3_lcd->gone, __ATOMIC_ACQUIRE)) return N3_LCD_GONE;
+    const uint64_t good = __atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE);
+    if (!good || at > good + N3_LCD_SAY_GONE_US) return N3_LCD_NO_PICTURE;
+    if (!__atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE)) return N3_LCD_WAITS;
+    if (__atomic_load_n(&n3_lcd->beam, __ATOMIC_ACQUIRE) != beam) return N3_LCD_MENU; /* n3_lcd_want_beam waits for it */
+    return !__atomic_load_n(&n3_lcd->beam_since, __ATOMIC_ACQUIRE) == !beam ? N3_LCD_LOCKED : N3_LCD_WAITS;
 }
 
 /* 1 while the LCD runs at the phase for Beam and its VSYNCs are known. */

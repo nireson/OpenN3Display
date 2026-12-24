@@ -120,6 +120,8 @@ static struct {
     double locked_at[8];          /* field end to VSYNC when each lock of Ultra began, signed */
     unsigned locks;
     uint64_t lock_seen;
+    uint64_t said[N3_LCD_GONE + 1]; /* how long the menu said each of n3_lcd_doing, us */
+    uint64_t last_picture;
     sim_input (*input)(uint64_t at);
 } sim;
 
@@ -151,9 +153,18 @@ static void sim_run(uint64_t until)
                     sim.last_channel = in.channel;
                     n3_lcd_retuned();
                 }
+                const n3_lcd_doing_t says = n3_lcd_doing(in.mode == 2, sim_now);
+                if (in.mode) sim.said[says] += (uint64_t)sim_field_us;
+                /* "locked" only with the LCD at 59.94 Hz, and for Ultra only at Ultra's phase */
+                CHECK(says != N3_LCD_LOCKED || (sim.shm.owned && !sim.shm.beam_since == (in.mode != 2)));
+                /* and with a picture: a short loss is not named, a longer one is, also while the lock is kept */
+                const uint64_t without = sim_now - sim.last_picture;
+                if (in.mode && sim.last_picture && !sim.shm.gone && without > 2100000) CHECK(says == N3_LCD_NO_PICTURE);
+                if (in.mode && sim.shm.good && without < 1900000) CHECK(says != N3_LCD_NO_PICTURE);
                 const uint64_t push = sim_now + (uint64_t)in.phase;
                 if (in.mode && in.field && !n3_lcd_quiet()) {
                     n3_lcd_enable(1);
+                    sim.last_picture = sim_now;
                     /* Stamped at once although the push is 3.3 ms on: the watcher looks 600 ms back, and skips what is ahead. */
                     n3_lcd_submitted(push + 3300, push);
                     if (sim.shm.owned && sim.timing[4] != 2200) {
@@ -318,7 +329,7 @@ static sim_input battery_change(uint64_t at)
 }
 static sim_input gone(uint64_t at)
 {
-    if (t_s(at) == 80) CHECK(!sim_stock());    /* 40 s without a picture */
+    if (t_s(at) == 80) CHECK(!sim_stock() && n3_lcd_doing(0, at) == N3_LCD_NO_PICTURE); /* 40 s without a picture */
     if (t_s(at) >= 87) CHECK(sim_stock());
     return (sim_input){ 1, t_s(at) < 40, 0, 0 };
 }
@@ -487,6 +498,8 @@ static void test_sessions(void)
             CHECK(sim.changes == T[i].changes && sim.direct == (with_regs ? sim.changes : 0) && !sim.resets);
             CHECK(T[i].out ? sim.out_of_range < T[i].out * S : !sim.out_of_range);
             CHECK(!with_regs || sim.longest < 17000);
+            if (T[i].input == steady || T[i].input == steady_ultra)     /* waits up to 20 s, then locked to the end */
+                CHECK(sim.said[N3_LCD_WAITS] < 22 * S && sim.said[N3_LCD_LOCKED] > 270 * S && !sim.said[N3_LCD_GONE] && !sim.said[N3_LCD_MENU]);
         }
         srand(1 + (unsigned)with_regs);
         for (int i = 0; i < 40; i++) {

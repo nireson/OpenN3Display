@@ -83,6 +83,7 @@ typedef struct {
     int left_shown;                                       /* smart hide: the bottom left corner's texts */
     const char *ant_label; unsigned ants;                 /* the antennas that run: "Dual", ANTS_2 | ANTS_3 */
     int wide;                                             /* the receiver runs at 20 MHz */
+    menu_ll_t ll;                                         /* what Low Latency Mode does now, for its helper line */
     const char *trying;                                   /* "Trying R5, 5806 MHz" while a search tries channels */
     unsigned anim_ms;
 } ui_view;
@@ -414,7 +415,7 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_BW: return UI_IS("On") ? "Can be easier to see when weak" : "Full colour";
     case SET_STANDARD:
         return UI_IS("NTSC") ? "Always NTSC" : UI_IS("PAL") ? "Always PAL" : "Finds NTSC or PAL by itself";
-    case SET_LOW_LATENCY: return UI_IS("Ultra") ? "Fastest, tearing might occur" : "Faster video with BOB scaling";
+    case SET_LOW_LATENCY: return "Faster video with BOB scaling"; /* Off; else menu_ll_help */
     case SET_SATURATION: return "Adjusts colour saturation";
     case SET_STATUS_LINE: return "Shows signal and battery readings";
     case SET_DESPIKE: return "Removes white noise streaks";
@@ -544,6 +545,7 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     ui_help_tile(l, UI_TILE_Y + rows * step,
                  menu_low_latency_locked(m, kind) ? "Locked by Low Latency Mode"
                  : m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
+                 : kind == SET_LOW_LATENCY && m->low_latency ? menu_ll_help(m->low_latency, v->ll)
                  : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
 }
 

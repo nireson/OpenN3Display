@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import zipfile
@@ -96,6 +97,28 @@ def test_export_support_bundle_with_goggles(tmp_path: Path) -> None:
         assert "goggles/analog_disp.log" in names
         assert "sdr daemon v10 ok" in zf.read("goggles/sdr_daemon.log").decode("utf-8")
         assert "Goggles ADB Connected: True" in zf.read("summary.txt").decode("utf-8")
+
+
+def test_support_bundle_has_the_logs_of_earlier_sessions(tmp_path: Path) -> None:
+    old = "/data/local/tmp/odji/old_logs"
+
+    class Goggles(_FakeDevice):
+        def shell(self, command: str, timeout: float = 20.0) -> _FakeResult:
+            if command.startswith(f"ls -d {old}/"):
+                return _FakeResult(0, f"{old}/1001/analog_disp.log\r\n{old}/1001/sdr_daemon.log\r\n"
+                                      f"{old}/1002/analog_disp.log\r\n{old}/1002/it's.log\r\n")
+            found = re.search(rf"tail -c \d+ '{old}/(\d+)/(\w+)\.log'", command)
+            return _FakeResult(0, f"{found[2]} {found[1]}\n") if found else super().shell(command, timeout)
+
+    zip_path, included = export_support_bundle(Goggles(), out_dir=tmp_path, log_path=tmp_path / "none.log",
+                                               settings_path=tmp_path / "none.json")
+    with zipfile.ZipFile(zip_path) as zf:
+        for name in ("1001/analog_disp", "1001/sdr_daemon", "1002/analog_disp"):
+            number, log = name.split("/")
+            assert zf.read(f"goggles/old_logs/{name}.log").decode().strip() == f"{log} {number}"
+        assert "goggles/analog_disp.log" in zf.namelist()   # and the last session's, as before
+    assert [n for n in included if "old_logs" in n][0] == "goggles/old_logs/1002/analog_disp.log"   # newest first
+    assert not any("it's" in n for n in included)
 
 
 def test_support_bundle_has_djis_radio_log(tmp_path: Path) -> None:
