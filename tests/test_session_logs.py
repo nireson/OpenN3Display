@@ -85,7 +85,7 @@ def test_a_log_that_cannot_be_kept_never_stops_a_start(tmp_path: Path, broken: s
 def test_every_writer_of_a_log_appends(tmp_path: Path) -> None:
     """Opened with >, a second opening of the file starts at 0 and writes over the lines that are there."""
     to_log = re.findall(r'(>+)"(?:\$RUN_DIR/(?:analog_disp|sdr_daemon)\.log|\$5)" 2>&1 &', LAUNCHER)
-    assert to_log == [">>"] * 5
+    assert to_log == [">>"] * 6
     # A process of the session before that still writes stays in its own file.
     _keep(tmp_path, 'exec 5>>analog_disp.log\necho "old 1" >&5',
           'echo "new 1" >>analog_disp.log\necho "old 2" >&5\necho "new 2" >>analog_disp.log')
