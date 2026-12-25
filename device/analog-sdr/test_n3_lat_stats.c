@@ -526,8 +526,32 @@ static void test_give_up(void)
     CHECK(!miss_run(&m, &g, drop, 40).gave_up);
 }
 
+/* A field pushed before its end: each refresh without a new one counts, and the usual time stays. */
+static void test_early_pushes(void)
+{
+    n3_miss m;
+    memset(&m, 0, sizeof m);
+    n3_miss_restart(&m, 16683.0);
+    m.usual = 4000;
+    uint64_t v = 1000000;
+    for (int i = 0; i < 60; i++, v += 16683) {
+        n3_miss_vsync(&m, v);
+        n3_miss_early(&m, v + 12000, v + 16683 + 7400);
+    }
+    CHECK(m.missed == 0 && m.fields >= 28 && m.usual == 4000 && !m.pushes);
+    /* one comes a whole refresh later: complete, with the next one early again and taking its place */
+    n3_miss_vsync(&m, v);
+    n3_miss_early(&m, v + 16000, v + 16683 + 7400);
+    CHECK(m.missed == 1);
+    v += 16683;
+    n3_miss_vsync(&m, v);
+    n3_miss_early(&m, v + 12000, v + 16683 + 7400);
+    CHECK(m.missed == 1 && m.usual == 4000);
+}
+
 int main(void)
 {
+    test_early_pushes();
     test_missed_refreshes();
     test_give_up();
     test_vsync_wait();

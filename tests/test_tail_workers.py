@@ -55,6 +55,7 @@ SCALE = r"""
 #define DISP_STRIDE 1920
 #define SHM3_FMT_FIELD 1u
 #define SHM3_FMT_PARITY 2u
+static uint64_t now_us(void) { return 1; }
 static cubic_geometry yuv_geom[2];
 static cubic_rows yuv_cache, yuv_cache_bot[2];
 static void render_rows(const uint32_t *src, unsigned height, unsigned stride, const uint32_t *overlay,
@@ -190,12 +191,14 @@ FOLLOW = r"""
 typedef struct { uint32_t rows_ready, h; } sdr_shm3_slot_t;
 typedef struct { uint32_t pub_seq, commit_seq, flags; sdr_shm3_slot_t slot[1]; } sdr_shm3_t;
 typedef struct { uint32_t gen, slot; int done_y; } yuv_stage_t;
+typedef struct live_overlay live_overlay;
 static volatile int g_stop;
 static int calls;
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000ull + t.tv_nsec / 1000; }
-static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int a, int max, uint8_t *d, yuv_stage_t *st, uint32_t gen, uint32_t slot)
+static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int a, int max, uint8_t *d, yuv_stage_t *st, uint32_t gen, uint32_t slot,
+                                 const live_overlay *overlay)
 {
-    (void)a; (void)d; (void)gen; (void)slot; calls++;
+    (void)a; (void)d; (void)gen; (void)slot; (void)overlay; calls++;
     int to = (int)__atomic_load_n(&shm->slot[0].rows_ready, __ATOMIC_ACQUIRE) * 9 / 2;
     if (to > max) to = max;
     if (to <= st->done_y) return 0;
@@ -218,22 +221,22 @@ int main(void)
 {
     yuv_stage_t st = { 5, 0, 900 };
     shm.slot[0].h = 240; shm.slot[0].rows_ready = 216;
-    CHECK(prestage_rows(&shm) == PRESTAGE_ROWS && tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);       /* off */
+    CHECK(prestage_rows(&shm) == PRESTAGE_ROWS && tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);       /* off */
     shm.flags = SHM3_FLAG_TAIL;
     CHECK(prestage_rows(&shm) == DISP_H);
     shm.slot[0].rows_ready = 128;
-    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);                                                /* too early in the field */
+    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);                                                /* too early in the field */
     shm.slot[0].rows_ready = 216;
     uint64_t t = now_us();
-    tail_follow(&shm, 0, 0, 1080, 0, &st); t = now_us() - t;
+    tail_follow(&shm, 0, 0, 1080, 0, &st, NULL); t = now_us() - t;
     CHECK(st.done_y == 972 && t >= TAIL_WAIT_US && t < 200000);                                                /* no commit: it gives up */
     pthread_t w;
     pthread_create(&w, NULL, writer, NULL);
-    const uint64_t work = tail_follow(&shm, 0, 0, 1080, 0, &st);
+    const uint64_t work = tail_follow(&shm, 0, 0, 1080, 0, &st, NULL);
     pthread_join(w, NULL);
     CHECK(work >= 1 && st.done_y > 972 && st.done_y <= 1080);                                                   /* rows scaled before the commit */
     calls = 0;
-    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);                                               /* committed: back at once */
+    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);                                               /* committed: back at once */
     puts("ok");
     return 0;
 }

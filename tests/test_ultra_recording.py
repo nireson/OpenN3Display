@@ -212,7 +212,7 @@ def test_the_recorder_gets_a_field_only_after_it_is_complete() -> None:
 
 def test_recording_does_not_end_ultra(tmp_path: Path) -> None:
     """The renderer's own two conditions, compiled as they stand."""
-    early = re.search(r"const sdr_shm3_slot_t \*building = [^;]*;\s*const int early = [^;]*;", DISP)
+    early = re.search(r"const sdr_shm3_slot_t \*building = [^;]*;\s*const int by_beam_cut = [^;]*;", DISP)
     strip = re.search(r"const uint32_t \*strip = [^;]*;", DISP)
     only = re.search(r"picture_only = beam_on &&[^;]*;", DISP)
     assert early and strip and only
@@ -237,7 +237,7 @@ static int beam_on, picture_only, ready, avi_active;
 static uint64_t now_us(void) { return 1; }
 static int n3_lcd_beam_ready(uint64_t t) { (void)t; return ready; }
 static int strip_visible(const uint32_t *s) { return s && s[0]; }
-static int goes_early(void) { avi_active = !!(shm->hud_meta & (1u << 10)); EARLY return early; }
+static int goes_early(void) { avi_active = !!(shm->hud_meta & (1u << 10)); EARLY return by_beam_cut; }
 static void drew(void) { STRIP picture_only = 0; ONLY }
 #define CHECK(c) do { if (!(c)) { printf("FAILED %s\n", #c); return 1; } } while (0)
 int main(void)

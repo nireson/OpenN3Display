@@ -199,12 +199,14 @@ static void ui_cache_find(struct ui_cache *c, ui_list *l)
     }
 }
 
-/* After the picture went out: records what it had to draw from items. */
+/* After the picture went out: records what it had to draw from items. The list may be drawn again: it uses that then. */
 static void ui_cache_build(struct ui_cache *c)
 {
     for (unsigned k = 0, left = UI_PART_BUILDS; k < c->parts && left; k++)
         if (!c->on[k].part->state) {
             ui_part_build(c->on[k].part);
+            c->on[k].ready = c->on[k].part->state == 1;
+            c->on[k].top = c->on[k].part->top;
             left--;
         }
 }

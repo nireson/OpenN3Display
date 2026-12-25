@@ -35,6 +35,8 @@ HEAD = r'''
 #include <stdio.h>
 #include <string.h>
 #include "n3_lat_stats.h"
+#include "n3_beam.h"
+static early_state early;
 #define CHECK(c) do { if (!(c)) { printf("line %d: %s\n", __LINE__, #c); bad = 1; } } while (0)
 static int bad;
 #define N3_LCD_STOCK_US 16666.667
@@ -81,6 +83,17 @@ int main(void)
     CHECK(!strcmp(lcd_timing_word(&lcd, 0), "whole") && !strcmp(lcd_timing_word(&lcd, 1), "early"));
     ready = 0;
     CHECK(!strcmp(lcd_timing_word(&lcd, 1), "whole"));
+    /* early_rows: only while the LCD has the phase for it */
+    for (early.level = 1; early.level <= 3; early.level++) {
+        early.in_phase = 0;
+        CHECK(!strcmp(lcd_timing_word(&lcd, 0), "whole"));
+        early.in_phase = 1;
+        CHECK(!strcmp(lcd_timing_word(&lcd, 0), early.level == 1 ? "early" : "race"));
+        early.whole = 1;
+        CHECK(!strcmp(lcd_timing_word(&lcd, 0), "whole"));
+        early.whole = 0;
+    }
+    memset(&early, 0, sizeof early);
     lcd.locked = 0;
     for (int i = 0; i < 10; i++) report(0);
     CHECK(passed_on == 1200 && g.free_reports > 5u && gave_up < 0);
@@ -91,6 +104,17 @@ int main(void)
     CHECK(g.bad == 4u && gave_up < 0);
     report(16);
     CHECK(gave_up == N3_LCD_MISSED && !g.bad && !g.free_reports);
+    gave_up = -1;
+    /* with early rows complete frames come first, and 60 Hz only if that did not help */
+    lcd.locked = 0; lcd.changes = 3;
+    for (int i = 0; i < 10; i++) report(0);
+    early.level = 2; early.in_phase = 1;
+    lcd.locked = 1; lcd.changes = 4;
+    for (int i = 0; i < 6; i++) report(16);
+    CHECK(gave_up < 0 && early.whole && early.moves == 1);
+    for (int i = 0; i < 6; i++) report(16);
+    CHECK(gave_up == N3_LCD_MISSED);
+    memset(&early, 0, sizeof early);
     gave_up = -1;
     for (int i = 0; i < 30; i++) report(1);         /* one late field in 2 s is no reason */
     CHECK(gave_up < 0);

@@ -62,6 +62,7 @@ Times are `[LIVE]`. "Same bytes" is `[OFFLINE]`.
 | The I/Q thread first publishes the sample the decoder waits for | about -0.08 ms at p50 and p95. Same bytes | `iq_cut_at_need` |
 | The interpolated FP16 samples are used again in the comb | USB to `VIDEO0`: median -56 µs, p95 -121 µs. Same bytes; 183,296 B more decoder state. In the merged decoder the lines `hx` of ANALOG_RESEARCH §44 do this | `hx` |
 | The status line's blends are kept between pictures | decoded field to `VIDEO0`: p50 -0.54 ms, p95 -0.80 ms. Single slow pictures remain (17.9 ms cached, 13.5 ms uncached). About 700 KB | `n3_ui_cache.h` |
+| Status line and messages are drawn with the rows of the picture, from the list of the picture before (at most 40 ms old), so nothing on it holds up the last rows. If other rows are covered than before, those are drawn again; with the menu open the picture is drawn as before | Not timed on goggles. The same bytes as drawn at the end from the list used `[OFFLINE]`; values are one picture old | `early_ui`, `tests/test_early_ui.py` |
 
 What the filters cost `[LIVE]`, in the closing decode / USB to `VIDEO0`, median, strong signal: Streak filter +532 / +938 µs, Mono comb in monochrome
 +346 / +316 µs, Weak-signal adapt +8 / +8 µs, Chroma smooth within the variation. This was with whole last strips. `[OFFLINE]` Chroma smooth finishes a strip's
@@ -274,6 +275,26 @@ With 1 and 2 the give-up rule is off. The menu shows Status, Streak filter and C
 `[LIVE]` **Recording** never uses the surface on the LCD: both formats copy the receiver's complete field. An MP4 + HUD clip of 161 s on an SD card lost no picture in Standard or Ultra, which send
 single fields. The normal way sends whole 480-line pictures, as Off did, and Off lost 16 % of one clip (issue 68, ANALOG_RESEARCH §46.4). The repair has not run on goggles.
 
+## Early rows without a mode (bench file `early_rows`)
+
+`[OFFLINE]` and `[MODEL]`: nothing of this has run on goggles. Without the file nothing below happens.
+
+| In the file | A field goes to `VIDEO0` | End of field to VSYNC |
+| --- | --- | ---: |
+| 1 | with 560 rows drawn, the old Ultra's phase | +1.5 ms |
+| 2 | after the first of the six strips | -2.8 ms |
+| 3 | after the first of eight strips of 30 lines | -7.4 ms |
+
+- Also 480-line ADAPTIVE frames, with the status line and messages on them. The rules are `early_*` in `n3_beam.h`, the sending is `early_send`.
+- **Every row has its own deadline:** the scan, less 0.5 ms that the display may read ahead `[ASSUMPTION]`, less 0.3 ms to draw 16 rows. What is not decoded by then
+  comes from the last complete field, for that one refresh. The next field goes out as always.
+- **Complete frames instead** with the menu open, a clip, a scan, PAL, the receiver's own strip, a VSYNC outside the phase asked for, or too little time for the push. Lost samples and another
+  channel need four fields on time first. Poor sync, a sudden change of light or one field that ends late do not stop early rows.
+- **Weak signal:** after 10 s with fewer than 85, 65 or 40 % early fields (1, 2, 3), or more than 4 % repeated pictures (or more than complete frames had in this session), complete frames. Once a
+  session. Back after 3 good minutes, with the menu open or no picture.
+- The LCD's phase comes from the watcher (`n3_lcd_want_early`, `n3_lcd_early_range`).
+- The recorder copies the receiver's complete field, never this surface.
+
 ## Glass to glass
 
 `[LIVE]` Light to screen, counted in 240 fps frames (4.17 ms each) from a torch, NTSC on F1, two antennas, tethered, 24 December 2026:
@@ -302,6 +323,8 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | Switch | Effect | Read |
 | --- | --- | --- |
 | `old_latency_mode` with 0, 1 or 2 in it | the old Off, Standard or Ultra, in the receiver and the renderer. Anything else in it is ignored | at start |
+| `early_rows` with 1, 2 or 3 in it | early rows, see above. Only on NTSC with the LCD in step, not with `old_latency_mode` or `no_lcd_step`. Anything else in it is ignored with a log line | at start |
+| `early_hold` with 20 to 400 in it | with `early_rows`: rows from 720 on are drawn only when the calculated scan is so many rows away. For a film: the smallest number without old rows in the picture's lower third shows where the scan really is | at start |
 | `no_lcd_step` | the LCD stays at 60 Hz and is never touched, all the rest as always. Also for a panel that dislikes the change | at start |
 | `fast_lock` | the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
 | `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
@@ -315,11 +338,11 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 
 A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this form has not run on goggles; the numbers are made up):
 
-`state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 vsync_late_us=60 lat_p99_us=2100 ant=QUAD ants=QUAD4R`
+`state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 vsync_late_us=60 lat_p99_us=2100 ant=QUAD ants=QUAD4R load=62%`
 
 | Key | Meaning |
 | --- | --- |
-| `timing=` | `whole`: in step, complete pictures. `early`: the old Ultra's early rows. `stock60`: 60 Hz |
+| `timing=` | `whole`: in step, complete pictures. `early`: early rows (`early_rows` 1, or the old Ultra). `race`: rows just ahead of the scan (`early_rows` 2 and 3). `stock60`: 60 Hz |
 | `why=` | `locked`, `waits` (for the phase), `menu`, `no_picture` (the lock may still be kept), `not_ntsc`, `camera_drifts`, `missed`, `overload`, `change_limit`, `output_off`, `panel_link`, `crash_mark`, `lcd_step_off`, `no_lcd_step`, `no_mark` (the mark cannot be written), `gave_up` |
 | `phase_us=` | mean time from a push to its VSYNC, as last measured in a lock |
 | `drift_ppm=` | below 0 the VSYNC comes nearer. `na` until a lock has lasted 20 s |
@@ -328,6 +351,17 @@ A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this
 | `vsync_wait_us=` | mean time from the end of a field to the VSYNC that shows it `[MODEL]`. `lat_us` stops at the push and leaves that wait out |
 | `vsync_late_us=` | the latest VSYNC stamp of these 2 s against their own pace. Above about 500 the stamps wait for a busy core, and `phase_us` and `missed` are not exact |
 | `lat_p99_us=` | the 99th percentile that belongs to `lat_us` |
+| `load=` | the renderer's main thread, in % of one core, without its two helpers |
+
+Only with `early_rows`:
+
+| Key | Meaning |
+| --- | --- |
+| `early=` | fields sent early / fields that could have been |
+| `early_wait=`, `early_phase=`, `early_margin=`, `early_queue=` | why others were not: fields not steady yet, the VSYNC is not where it should be, too late for the push, `VIDEO0` still has too many |
+| `late_strips=` | times rows of the last complete field had to be used |
+| `left_us=` | the least time from drawing a row to the calculated scan |
+| `torn_rows=` | rows drawn after the calculated scan had passed them |
 
 With `fast_lock` each restart has a line, `LCDPHASE delayed restart 1: output off 4966 us (asked 4966), 21421 us from VSYNC to VSYNC, link word 0x0, still 4754 us to the phase`, and the result one:
 `locked 59.94006 Hz before the first picture, 533 ms after its first field` or `phase set while the picture was gone`. `no more delayed restarts in this session` names the fault.

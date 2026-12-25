@@ -213,4 +213,203 @@ static int ultra_held(ultra_hold *h, uint64_t tuned, int locked, int db, int men
     return h->held != 0;
 }
 
+/* ---- Early rows (the bench file early_rows) ----
+ * The same idea with other rules. The surface goes out with its first rows drawn, and every later row has its own deadline
+ * ahead of the LCD's scan. Rows that are not decoded by then come from the last complete field, for this one refresh, and the
+ * next field goes on as always. What counts is that the fields end on time, not how good their sync is. 480-line frames go
+ * early too, and what is drawn on the picture goes with its rows. */
+#define EARLY_SCAN_US 500u      /* the display may read so far ahead of the row it lights. ASSUMPTION: never filmed */
+#define EARLY_OLD_US 300u       /* to draw EARLY_BLOCK rows of the last complete field */
+#define EARLY_BLOCK 16          /* rows at a time: after each the scan and the decoder are looked at */
+#define EARLY_JITTER_US 3000    /* a field this far from its time is still on time */
+#define EARLY_STEADY 4u         /* fields on time before the first early one */
+#define EARLY_BELOW_US 1500     /* so far out of the range asked for early rows go on, until the watcher corrects the phase; */
+#define EARLY_ABOVE_US 500      /* less at the other end: there the phase for complete frames begins */
+#define EARLY_REPORTS 5u        /* 10 s of 2 s reports */
+#define EARLY_GOOD_REPORTS 90u  /* 3 minutes */
+#define EARLY_FIELDS 60u        /* a report with fewer says nothing */
+#define EARLY_REPEATS 4u        /* % of repeated pictures complete frames have on a weak signal too. MODEL */
+/* early_hold: rows from here on are the ones of the last strips */
+#define EARLY_HOLD_FROM 720
+#define EARLY_HOLD_BLOCK 8
+
+typedef enum { EARLY_GO, EARLY_WAIT, EARLY_PHASE, EARLY_MARGIN, EARLY_QUEUE, EARLY_REASONS } early_reason;
+
+/* first: rows in the surface when it goes out. vsync, least, most: from the end of a field to the VSYNC that starts showing it,
+ * the wish and its range. share: % of early fields below which complete frames are the faster way. */
+typedef struct { int first, vsync_us, least_us, most_us; uint32_t share; } early_level;
+static const early_level early_levels[4] = {
+    { 0, 0, 0, 0, 0 },
+    { BEAM_CUT, 1500, 900, 3500, 85 },    /* the old Ultra's phase */
+    { 2, -2800, -3200, 0, 65 },           /* the first of six strips */
+    { 2, -7400, -7900, -4600, 40 },       /* of eight */
+};
+
+/* The number a bench file holds, with nothing but blanks around it; 0: it is not one from lo to hi. */
+static int early_number(const char *text, int length, int lo, int hi)
+{
+    int i = 0, v = 0, digits = 0;
+    while (i < length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+    const int zero = i < length && text[i] == '0'; /* the receiver reads one digit */
+    for (; i < length && text[i] >= '0' && text[i] <= '9' && digits < 5; i++, digits++) v = v * 10 + text[i] - '0';
+    while (i < length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+    return digits && i == length && v >= lo && v <= hi && !zero ? v : 0;
+}
+
+typedef struct {
+    int level, hold;                      /* the bench files; 0: off */
+    uint64_t end;                         /* the last field's, smoothed */
+    uint32_t gen, steady;                 /* the last complete field, those on time up to it */
+    int odd;                              /* the last one was not */
+    int in_phase;                         /* the last VSYNC looked at was in the range */
+    uint32_t decided, sent, replaced_gen;
+    int whole;                            /* complete frames because of the signal */
+    uint32_t moves, low, good;            /* to them, in this session; bad or good reports in a row */
+    uint32_t whole_fields, whole_repeats; /* complete frames with the LCD in step */
+    /* since the last report */
+    uint32_t fields, early, late, torn;   /* fields that could go early, that did; late strips; rows the scan passed too soon */
+    uint32_t count[EARLY_REASONS];
+    int left_us, left_known;              /* least time from drawing a row to the scan */
+} early_state;
+
+/* When the scan is at row y of the surface that starts at the VSYNC v. */
+static uint64_t early_scan(uint64_t v, int y) { return v + (uint64_t)y * BEAM_PERIOD_US / 1155u; }
+
+/* Rows from y on must come from the last complete field if they are not decoded now. */
+static uint64_t early_old_at(const early_state *e, uint64_t v, int y)
+{
+    if (e->hold && y >= EARLY_HOLD_FROM) return early_scan(v, y) + BEAM_PERIOD_US; /* the film is to show what comes too late */
+    return early_scan(v, y) - EARLY_SCAN_US - EARLY_OLD_US;
+}
+
+/* early_hold: not before this. */
+static uint64_t early_hold_until(const early_state *e, uint64_t v, int y)
+{
+    return e->hold && y >= EARLY_HOLD_FROM ? early_scan(v, y - e->hold) : 0;
+}
+
+/* A loss of samples, another channel: the fields' time has to be found again. */
+static void early_restart(early_state *e) { e->steady = 0; e->end = 0; }
+
+/* Every complete field. ntsc: 240 lines, or the 480-line frame made of them. end: its last samples. One field alone that
+ * ends at another time changes nothing; a missing one, or two of them, mean lost samples. */
+static void early_field(early_state *e, uint32_t gen, int ntsc, uint64_t end)
+{
+    const uint64_t due = e->end + BEAM_PERIOD_US;
+    const int64_t off = (int64_t)(end - due);
+    if (e->in_phase && ntsc && gen != e->decided && gen == e->gen + 1u) { /* complete before there was a moment to decide */
+        e->fields++;
+        e->count[EARLY_MARGIN]++;
+    }
+    if (!ntsc || !end) {
+        early_restart(e);
+    } else if (!e->end || gen != e->gen + 1u) {
+        e->steady = 0;
+        e->end = end;
+        e->odd = 0;
+    } else if (off >= -EARLY_JITTER_US && off <= EARLY_JITTER_US) {
+        e->end = due + (uint64_t)(off / 8);
+        if (e->steady < EARLY_STEADY) e->steady++;
+        e->odd = 0;
+    } else if (!e->odd && e->steady >= EARLY_STEADY) {
+        e->end = due;
+        e->odd = 1;
+    } else {
+        e->steady = 0;
+        e->end = end;
+        e->odd = 0;
+    }
+    e->gen = gen;
+}
+
+/* Once per field, with its first rows drawn. vs: a VSYNC up to now, 0: the LCD is not in step. held: surfaces VIDEO0 has.
+ * vsync: the one this surface will start at. As with Beam a surface may take the place of one that still waits, but not
+ * twice in a row: then the display is behind. */
+static early_reason early_decide(early_state *e, uint32_t gen, uint64_t now, uint64_t vs, int held, uint64_t *vsync)
+{
+    const early_level *const l = &early_levels[e->level];
+    const uint64_t end = e->end + BEAM_PERIOD_US;
+    early_reason r = EARLY_GO;
+    *vsync = 0;
+    e->decided = gen;
+    if (!vs) {
+        e->in_phase = 0;
+        r = EARLY_PHASE;
+    } else if (!e->end || gen != e->gen + 1u || e->steady < EARLY_STEADY) {
+        r = EARLY_WAIT;
+    } else {
+        /* the VSYNC nearest to where this field's belongs */
+        const int64_t off = (int64_t)(end - vs) + l->vsync_us;
+        const int64_t n = (off + (off < 0 ? -(int64_t)BEAM_PERIOD_US : (int64_t)BEAM_PERIOD_US) / 2) / (int64_t)BEAM_PERIOD_US;
+        const uint64_t v = vs + (uint64_t)(n * (int64_t)BEAM_PERIOD_US);
+        const int64_t after = (int64_t)(v - end);
+        *vsync = v;
+        e->in_phase = after >= l->least_us - EARLY_BELOW_US && after <= l->most_us + EARLY_ABOVE_US;
+        if (!e->in_phase) r = EARLY_PHASE;
+        else if (now + BEAM_LATCH_US > v || now + BEAM_PERIOD_US < v) r = EARLY_MARGIN;
+        else if (held > 1 && (held > 2 || e->replaced_gen + 1u == gen)) r = EARLY_QUEUE;
+        else if (held > 1) e->replaced_gen = gen;
+    }
+    e->count[r]++;
+    if (e->in_phase) e->fields++;
+    if (r == EARLY_GO) {
+        e->sent = gen;
+        e->early++;
+    }
+    return r;
+}
+
+/* Rows [y0, y1) are in the surface since `at`. */
+static void early_drawn(early_state *e, uint64_t v, int y0, int y1, uint64_t at)
+{
+    const int left = (int)((int64_t)early_scan(v, y0) - (int64_t)at);
+    if (!e->left_known || left < e->left_us) e->left_us = left;
+    e->left_known = 1;
+    for (int y = y0; y < y1 && early_scan(v, y) < at; y++) e->torn++;
+}
+
+/* To complete frames, once in a session: each way costs changes of the LCD's timing. 0: that was so already. */
+static int early_give_way(early_state *e)
+{
+    if (!e->level || e->whole || e->moves) return 0;
+    e->whole = 1;
+    e->moves++;
+    e->low = e->good = 0;
+    return 1;
+}
+
+/* With every report. in_step: the LCD all the time; pictures, repeats: those judged, and refreshes without a new one; good: a
+ * steady signal. 1: the signal is too weak for early rows, complete frames from now on. Starts the next report. */
+static int early_report(early_state *e, int in_step, uint32_t pictures, uint32_t repeats, int good)
+{
+    const uint32_t fields = e->fields, early = e->early;
+    e->fields = e->early = e->late = e->torn = 0;
+    for (int i = 0; i < EARLY_REASONS; i++) e->count[i] = 0;
+    e->left_us = e->left_known = 0;
+    if (!e->level) return 0;
+    if (e->whole) {
+        e->good = good ? e->good + 1u : 0;
+        return 0;
+    }
+    if (fields < EARLY_FIELDS) { /* complete frames for another reason: the menu, or the LCD has another phase */
+        if (in_step && !fields && pictures >= EARLY_FIELDS) {
+            if (e->whole_fields >= 60u * 120u) { e->whole_fields /= 2u; e->whole_repeats /= 2u; }
+            e->whole_fields += pictures;
+            e->whole_repeats += repeats;
+        }
+        e->low = 0;
+        return 0;
+    }
+    const uint32_t seen = e->whole_fields >= EARLY_REPORTS * EARLY_FIELDS ? e->whole_repeats * 100u / e->whole_fields : 0;
+    const uint32_t most = seen > EARLY_REPEATS ? seen : EARLY_REPEATS;
+    e->low = early * 100u < fields * early_levels[e->level].share || (pictures >= EARLY_FIELDS && repeats * 100u > pictures * most) ? e->low + 1u : 0;
+    return e->low >= EARLY_REPORTS && early_give_way(e);
+}
+
+/* Back to early rows after 3 good minutes, when nobody sees the change: hidden: no picture, or the menu is open. */
+static void early_back(early_state *e, int hidden)
+{
+    if (e->whole && hidden && e->good >= EARLY_GOOD_REPORTS) e->whole = 0;
+}
+
 #endif
