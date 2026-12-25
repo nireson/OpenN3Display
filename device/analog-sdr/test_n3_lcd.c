@@ -42,7 +42,8 @@ static int sim_rand(void)
 static double chance(void) { return rand() / 2147483648.0; }
 
 static uint64_t sim_now;
-static uint64_t now_us(void) { return sim_now; }
+static void sim_wait(void);
+static uint64_t now_us(void) { sim_wait(); return sim_now; }
 static int sim_usleep(useconds_t us);
 static int sim_ioctl(int fd, unsigned long what, void *arg);
 static pid_t sim_getppid(void);
@@ -62,13 +63,14 @@ static const char *sim_path(const char *path)
     snprintf(p, sizeof p, "%s%s", proc_root, path);
     return p;
 }
-/* The two files of n3_lcd_mark and n3_lcd_look_back. synced: what a power cut leaves. */
-static struct { char text[64]; int there, synced; } files[2];
+/* The two files of n3_lcd_mark and n3_lcd_look_back, and the one of a delayed restart. synced: what a power cut leaves. */
+static struct { char text[64]; int there, synced; } files[3];
 static int disk_full, refuses;   /* no room for the mark; the driver makes no change */
 static useconds_t disk_us = 500000;  /* a slow disk */
 static int sim_file(const char *path)
 {
     if (!strcmp(path, "/data/local/tmp/odji/lcd_step_mark")) return 0;
+    if (!strcmp(path, "/data/local/tmp/odji/lcd_delay")) return 2;
     CHECK(!strcmp(path, "/data/local/tmp/odji/lcd_step_off"));
     return 1;
 }
@@ -95,7 +97,7 @@ static int sim_access(const char *path, int mode) { (void)mode; return files[sim
 static int sim_unlink(const char *path)
 {
     const int k = sim_file(path);
-    CHECK(k == 0);                   /* lcd_step_off is for the installer */
+    CHECK(k != 1);                   /* lcd_step_off is for the installer */
     if (!files[k].there) { errno = ENOENT; return -1; }
     memset(&files[k], 0, sizeof files[k]);
     return 0;
@@ -124,6 +126,8 @@ static FILE *sim_fopen(const char *path, const char *mode)
 }
 static int watcher_lives;
 static pid_t sim_waitpid(pid_t pid, int *status, int options) { (void)status; (void)options; return watcher_lives ? 0 : pid; }
+static int sim_kill(pid_t pid, int sig);
+#define kill sim_kill
 #define waitpid sim_waitpid
 #define fopen sim_fopen
 #define mmap sim_mmap
@@ -142,6 +146,7 @@ static pid_t sim_waitpid(pid_t pid, int *status, int options) { (void)status; (v
 #define signal sim_signal
 #define sched_setscheduler sim_sched
 #include "n3_lcd_phase.h"
+#undef kill
 #undef waitpid
 #undef fopen
 #undef mmap
@@ -162,9 +167,12 @@ static pid_t sim_waitpid(pid_t pid, int *status, int options) { (void)status; (v
 
 #define S 1000000ull
 #define OWNER 77
-/* mode: 0 no NTSC picture ever, 1 complete frames, 2 Ultra. field: 1 a stable NTSC field of the live picture, 2 one of PAL. */
+/* mode: 0 no NTSC picture ever, 1 complete frames, 2 Ultra, 3 early rows at early_us. field: 1 a stable NTSC field of the live picture, 2 one of PAL. */
 typedef struct { int mode, field; double phase; int channel, menu; } sim_input;
 static double standard_wait;     /* push to VSYNC in the last lock for complete frames */
+static int fast;                 /* the bench file fast_lock */
+static double early_wait;        /* and end of the field to VSYNC in the last one for early rows, signed */
+static int early_us, early_from, early_to; /* what the renderer asks for */
 /* us; ppm < 0: the VSYNC comes nearer to the push; busy_us: all pushes so much later from busy_at to busy_to */
 static struct { double ppm, jitter, late_share, late_us, busy_us; uint64_t busy_at, busy_to; } camera;
 static struct {
@@ -201,10 +209,28 @@ static struct {
     uint64_t out_of_step, first_lock; /* time at 60 Hz with a picture */
     double least, closest;        /* to the VSYNC when locked: the camera's mean, and single pushes */
     unsigned missed, pushes;      /* pushes less than 1.25 ms before it */
+    /* fast_lock */
+    uint64_t off_at;              /* the watcher has turned the output off, 0: it is on */
+    unsigned delayed;             /* restarts with a pause */
+    unsigned held;                /* fields drawn and not shown */
+    uint64_t first_field, first_shown;
+    uint64_t report_at;
+    int waits_in_guard;           /* the renderer is busy: no field is drawn */
+    int looks;                    /* the watcher, at the clock */
+    int killed;                   /* the watcher, by the renderer */
+    int dies_in_delay;            /* us after the output went off, 0: not */
+    int dead_in_delay;            /* the same for the renderer */
+    int dies_at_write;            /* at the n-th write of a restart */
+    double lowest, highest;       /* early_wait, with the lock settled */
+    uint64_t early_shown;         /* so long */
     sim_input (*input)(uint64_t at);
 } sim;
 
 static jmp_buf killed;
+static int wake_late;            /* us, at most: the watcher sleeps so much too long in a pause */
+static int no_start;             /* so many delayed restarts bring no VSYNC */
+static int any_time;             /* DJI's side turns the display off at any moment, also while the watcher looks for a gap */
+#define NEVER 1e18
 static int sim_dark(void) { return sim_now >= sim.dark_from && sim_now < sim.dark_to; }
 static double sim_period(void) { return (double)sim.timing[4] * sim.timing[9] / 148.5; }
 static const double sim_field_us = 1001000.0 / 60.0;
@@ -215,11 +241,20 @@ static void sim_field(sim_input in, int alive)
 {
     if (!alive) return;
     if (sim_now >= sim.end) __atomic_store_n(&sim.shm.stop, 1, __ATOMIC_RELEASE);
-    n3_lcd_want_beam(in.mode == 2, 0);
+    if (in.mode == 3 || early_us) {
+        n3_lcd_early_range(early_from, early_to);
+        n3_lcd_want_early(in.mode == 3, early_us, 0);
+    } else {
+        n3_lcd_want_beam(in.mode == 2, 0);
+    }
     n3_lcd_menu(in.menu);
     if (in.channel != sim.last_channel) {
         sim.last_channel = in.channel;
         n3_lcd_retuned();
+    }
+    if ((fast || any_time) && sim_now > sim.report_at + 2 * S) { /* there are reports only with pictures */
+        sim.report_at = sim_now;
+        if (in.field) n3_lcd_check();
     }
     n3_lcd_info say;
     const unsigned reads = sim.reads;
@@ -230,18 +265,24 @@ static void sim_field(sim_input in, int alive)
     CHECK(say.changes <= sim.changes && say.changes + 2 >= sim.changes); /* one under way, one of a watcher killed in it */
     /* a short loss is not named, a longer one is, also while the lock is kept */
     const uint64_t without = sim_now - sim.last_picture;
-    if (in.mode && sim.last_picture && !sim.shm.gone && !sim.shm.held && !sim_dark() && without > 3200000) CHECK(say.why == N3_LCD_NO_PICTURE);
+    if (watcher_lives && in.mode && sim.last_picture && !sim.shm.gone && !sim.shm.held && !(any_time && sim_now > sim.dark_from && sim_now < sim.dark_to + 200000) && !sim_dark() && without > (any_time ? 5000000u : 3200000u)) CHECK(say.why == N3_LCD_NO_PICTURE);
     if (sim_now > sim.shm.good + 1900000) sim.picture_since = sim_now;
-    else if (sim_now - sim.picture_since > S) CHECK(say.why != N3_LCD_NO_PICTURE);
+    else if (watcher_lives && sim_now - sim.picture_since > S) CHECK(say.why != N3_LCD_NO_PICTURE);
     if (!in.mode || n3_lcd_quiet()) return;
     n3_lcd_video(in.field);
     if (in.field) sim.last_picture = sim_now;
     if (in.field != 1) return;
-    const uint64_t true_end = sim_now + (uint64_t)in.phase;
+    const uint64_t seen = sim_now, true_end = sim_now + (uint64_t)in.phase;
     sim.drawn = (double)true_end;
     const uint64_t end = true_end + (uint64_t)(camera.jitter * (2 * chance() - 1) + 1000) - 1000;
     const uint64_t push = end + 3300 + (uint64_t)(chance() < camera.late_share ? camera.late_us * chance() : 0) +
                           (uint64_t)(sim_now > camera.busy_at && sim_now < camera.busy_to ? camera.busy_us : 0);
+    if (!sim.first_field) sim.first_field = sim_now;
+    sim_now = push;
+    const int held = n3_lcd_hold(end);
+    sim_now = seen;
+    if (held) { sim.held++; return; }
+    if (!sim.first_shown) sim.first_shown = push;
     /* Stamped at once although the push is 3.3 ms on: the watcher looks 600 ms back, and skips what is ahead. */
     n3_lcd_submitted(push, end);
     if (!sim.shm.owned || sim_stock()) {
@@ -251,6 +292,15 @@ static void sim_field(sim_input in, int alive)
     if (!sim.first_lock) sim.first_lock = sim_now;
     double wait = fmod(sim.vsync - (double)true_end - (in.mode == 2 ? 0 : 3300) + 10 * sim_period(), sim_period());
     if (in.mode == 2 && wait > 12000) wait -= sim_period();
+    if (in.mode == 3) {
+        early_wait = early_us + remainder(wait + 3300 - early_us, sim_period());
+        if (sim.shm.beam_since && sim_now > sim.shm.beam_since + S) {
+            sim.lowest = fmin(sim.lowest, early_wait);
+            sim.highest = fmax(sim.highest, early_wait);
+            sim.early_shown += (uint64_t)sim_field_us;
+        }
+        return;
+    }
     if (in.mode == 1) {
         standard_wait = wait;
         const double left = wait - (double)(int64_t)(push - true_end - 3300);
@@ -290,7 +340,9 @@ static void sim_run(uint64_t until)
         if (sim.reinit_at && sim_now >= sim.reinit_at) { sim.reinit_at = 0; memcpy(sim.timing, sim.driver, sizeof sim.timing); load_words(); }
         if (sim_dark()) {
             sim.lcdc[0] = 0;
+            sim.off_at = 0;
             sim.reinit_at = sim.dark_to;
+            if (sim.vsync == NEVER) sim.vsync = (double)sim.dark_to;
         }
         if (sim.vsync <= sim.field) {
             if (alive && !sim_dark()) sim_stamp();
@@ -298,12 +350,21 @@ static void sim_run(uint64_t until)
             sim.last_vsync = sim.vsync;
             sim.vsync += sim_period();
         } else {
-            sim_field(sim.input(sim_now), alive);
+            if (!sim.waits_in_guard) {
+                sim.waits_in_guard = 1;
+                sim_field(sim.input(sim_now), alive);
+                sim.waits_in_guard = 0;
+            }
             sim.field += sim_field_us * (1 - camera.ppm / 1e6);
         }
     }
+    if (sim.killed && !sim.waits_in_guard) {
+        sim.killed = sim.looks = 0;
+        longjmp(killed, 1);
+    }
     if (sim.dies_at && sim_now >= sim.dies_at) {
         sim.dies_at = 0;
+        sim.looks = 0;
         longjmp(killed, 1);
     }
 }
@@ -331,12 +392,13 @@ static void *sim_mmap(void *at, size_t size, int prot, int flags, int fd, long o
     sim.maps++;
     return offset == N3_REGS_LCDC ? sim.lcdc : sim.dsi;
 }
-static int in_gap(void) { return sim.vsync - (double)sim_now <= 250; }
+static int in_gap(void) { return sim.off_at || sim.vsync - (double)sim_now <= 250; }
 static uint32_t sim_read(volatile uint32_t *p)
 {
     sim.reads++;
     if (sim_dark()) {
-        CHECK(p == &sim.lcdc[N3_LCDC_ON / 4]); /* nothing else is known to be readable then */
+        if (any_time && p == &sim.lcdc[N3_LCDC_STATUS / 4]) { sim_run(sim_now + 1); return 3; }
+        CHECK(p == &sim.lcdc[N3_LCDC_ON / 4] || (any_time && sim.shm.restart)); /* nothing else is known to be readable then */
         return 0;
     }
     if (p == &sim.lcdc[N3_LCDC_STATUS / 4]) {
@@ -363,9 +425,18 @@ static int announced(int stock)
 static void sim_write(volatile uint32_t *p, uint32_t v)
 {
     const uint32_t was = *p;
-    CHECK(!sim_dark());
+    if (sim_dark() && any_time && sim.shm.dark_by) sim.dark_to = sim_now; /* in our own pause: nobody can know, and it is on again */
+    CHECK(!sim_dark() || any_time);
+    if (sim_dark()) return;
     *p = v;
     sim.writes++;
+    if (sim.shm.restart && sim.dies_at_write && !--sim.dies_at_write) longjmp(killed, 1);
+    if (p == sim.lcdc && !v) {
+        sim.off_at = sim_now;
+        if (sim.dies_in_delay) sim.dies_at = sim_now + (uint64_t)sim.dies_in_delay;
+        if (sim.dead_in_delay && !sim.dead_at) sim.dead_at = sim_now + (uint64_t)sim.dead_in_delay;
+        sim.vsync = NEVER;           /* no frame ends any more */
+    }
     if (sim.dies_in_change && p == sim.lcdc && !v) longjmp(killed, 1);
     if (p == &sim.dsi[N3_DSI_ERROR_IRQ / 4]) {
         CHECK(!(v & N3_DSI_UNDERFLOW) || !sim.failing); /* a failing link with its interrupt on hangs the goggles */
@@ -396,12 +467,49 @@ static void sim_write(volatile uint32_t *p, uint32_t v)
     CHECK(!(sim.dsi[N3_DSI_ERROR_IRQ / 4] & N3_DSI_UNDERFLOW));
     if (fail_every && sim.direct % fail_every == 0) sim.failing = 1;
     if (slip_every && sim.direct % slip_every == 0 && !sim.slipping) { sim.slipping = 1; sim.slip_since = sim_now; } /* later changes leave it so */
+    const int delayed = sim_now > sim.off_at;
+    if (delayed) {                   /* fast_lock: never while a picture is shown */
+        sim.delayed++;
+        CHECK(sim.shm.fast && sim.shm.restart && k);
+        CHECK(sim_now - sim.off_at <= N3_REGS_DELAY_MAX + 300u + (unsigned)wake_late);
+        CHECK(!sim.first_shown || sim_now > sim.last_picture + 250000);
+    }
+    sim.off_at = 0;
     sim.turned_on = sim_now;
     if (k) sim.back_at = sim_now;
     else if (sim.back_at && !sim.shm.stop && sim_now - sim.back_at < sim.shortest) sim.shortest = sim_now - sim.back_at;
-    sim.vsync = (double)sim_now;
+    if (no_start && delayed) no_start--;
+    else sim.vsync = (double)sim_now;
 }
-static int sim_usleep(useconds_t us) { sim_run(sim_now + us); return 0; }
+static int sim_usleep(useconds_t us)
+{
+    if (sim.off_at && wake_late && !sim.waits_in_guard) us += (useconds_t)(chance() * wake_late);
+    sim_run(sim_now + us);
+    return 0;
+}
+/* The watcher waits for the end of a pause by looking at the clock. */
+static void sim_wait(void)
+{
+    if (!sim.off_at || sim.waits_in_guard || sim.looks) return;
+    sim.looks = 1;
+    sim_run(sim_now + 1);
+    sim.looks = 0;
+}
+/* What the watcher had in its own memory is gone with it. */
+static void sim_other_process(void)
+{
+    n3_regs_close();
+    n3_lcd_by_driver = 0;
+}
+/* The renderer ends its watcher: it comes no further than to its next moment. */
+static int sim_kill(pid_t pid, int sig)
+{
+    CHECK(pid == 1234 && sig == SIGKILL && sim.waits_in_guard);
+    if (watcher_lives) sim.killed = 1;
+    if (watcher_lives) sim_other_process();
+    watcher_lives = 0;
+    return 0;
+}
 static pid_t sim_getppid(void) { return sim.dead_at && sim_now >= sim.dead_at ? 1 : OWNER; }
 static int sim_ioctl(int fd, unsigned long what, void *arg)
 {
@@ -416,7 +524,9 @@ static int sim_ioctl(int fd, unsigned long what, void *arg)
     load_words();
     if (!hopeless) sim.failing = 0;
     sim.changes++;
+    sim.off_at = 0;
     sim.vsync = sim.last_vsync + 23870;    /* the measured gap, which takes 9.5 ms off the phase */
+    if (sim.vsync < (double)sim_now) sim.vsync = (double)sim_now + 12000; /* it was dark before */
     return 0;
 }
 static int sim_stock(void)
@@ -425,7 +535,8 @@ static int sim_stock(void)
     n3_lcd_timings(&stock, &tuned);
     return !memcmp(sim.timing, stock.timing, sizeof sim.timing);
 }
-static struct { uint64_t fails_at, reinit_at, stale_from, stale_to, dark_from, dark_to; int left_tuned, keep_files; } later; /* for the next session */
+static struct { uint64_t fails_at, reinit_at, stale_from, stale_to, dark_from, dark_to; int left_tuned, left_off, keep_files; } later; /* for the next session */
+static uint64_t dies_at;         /* the watcher in the next session */
 static sim_input off(uint64_t at);
 /* A session up to the start of its watcher. */
 static void prepare(sim_input (*input)(uint64_t), uint64_t seconds, uint64_t dead_at)
@@ -439,7 +550,8 @@ static void prepare(sim_input (*input)(uint64_t), uint64_t seconds, uint64_t dea
     sim.stale_to = later.stale_to;
     sim.dark_from = later.dark_from;
     sim.dark_to = later.dark_to;
-    sim.least = sim.closest = 1e9;
+    sim.least = sim.closest = sim.lowest = 1e9;
+    sim.highest = -1e9;
     sim.shortest = ~0ull;
     memcpy(sim.timing, stock.timing, sizeof sim.timing);
     memcpy(sim.driver, stock.timing, sizeof sim.driver);
@@ -455,6 +567,15 @@ static void prepare(sim_input (*input)(uint64_t), uint64_t seconds, uint64_t dea
     sim.dead_at = dead_at;
     sim.input = input;
     n3_lcd = &sim.shm;
+    n3_lcd_watcher = 1234;
+    watcher_lives = 1;
+    n3_lcd_seen = 0;
+    sim.shm.fast = fast;
+    sim.shm.hold = fast ? N3_LCD_HOLD_NOT_YET : N3_LCD_HOLD_OVER;
+    if (later.left_off) {
+        sim.lcdc[0] = 0;
+        sim.vsync = NEVER;
+    }
     sim.shm.gone = n3_lcd_look_back();
     sim.shm.why = N3_LCD_NO_PICTURE;
 }
@@ -462,15 +583,22 @@ static void prepare(sim_input (*input)(uint64_t), uint64_t seconds, uint64_t dea
 static void session(sim_input (*input)(uint64_t), uint64_t seconds, uint64_t dead_at)
 {
     prepare(input, seconds, dead_at);
-    n3_lcd_control(OWNER);
-    if (!dead_at) { n3_lcd_watcher = 1234; n3_lcd_stop(); } /* the renderer goes on to its own end */
+    sim.dies_at = dies_at;
+    if (!setjmp(killed)) n3_lcd_control(OWNER);
+    else sim_other_process();
+    watcher_lives = 0;
+    if (sim.end > sim_now && !sim.dead_at) sim_run(sim.end); /* without a watcher from here */
+    if (!dead_at) n3_lcd_stop();     /* the renderer goes on to its own end */
     CHECK(sim_stock() && !sim.shm.owned);
-    CHECK(sim.driver[4] == 2200 && (hopeless || !sim.writes || !sim.failing) && (stubborn || !sim.slipping));
-    CHECK(sim_dark() || sim.dsi[N3_DSI_ERROR_IRQ / 4] == (sim.writes && sim.failing ? 0x101fffu : 0x181fffu)); /* the driver sets it at its next start */
+    const int gone = any_time && sim.shm.gone == N3_LCD_GONE; /* killed: a fault of the link that comes later is as in stock */
+    CHECK(sim.driver[4] == 2200 && (gone || hopeless || !sim.writes || !sim.failing) && (gone || stubborn || !sim.slipping));
+    CHECK(gone || sim_dark() || sim.dsi[N3_DSI_ERROR_IRQ / 4] == (sim.writes && sim.failing ? 0x101fffu : 0x181fffu)); /* the driver sets it at its next start */
     CHECK(!sim.shm.masked);
     CHECK(input != off || later.left_tuned || (!sim.writes && !sim.changes && sim.maps == (with_regs ? 2u : 0u)));
     CHECK(sim.changes == sim.shm.changes && (sim.changes <= N3_LCD_CHANGES || sim.direct != sim.changes));
     CHECK(!files[0].there || dead_at);    /* no mark after a clean stop */
+    CHECK(!files[2].there && !sim.off_at && !sim.shm.restart && !sim.shm.dark_by && (dead_at || !n3_lcd_hold(sim_now)));
+    CHECK(fast || (!sim.delayed && !sim.held));
 }
 static uint64_t t_s(uint64_t at) { return (at - 100 * S) / S; }
 
@@ -599,7 +727,8 @@ static sim_input any_order(uint64_t at)
         if (rand() % 3 == 0) { now_is.channel++; now_is.phase = rand() % 16000; }
         pal_since = at;
     }
-    if (now_is.field == 2 && at - pal_since > 2500000) CHECK(sim_stock());
+    const int was_off = at > sim.dark_from && at < sim.dark_to + 2500000; /* nothing is written then */
+    if (now_is.field == 2 && at - pal_since > 2500000 && !was_off) CHECK(sim_stock());
     return now_is;
 }
 
@@ -1070,7 +1199,8 @@ static void cut_off(sim_input (*input)(uint64_t), uint64_t dies_at, int in_chang
         n3_lcd_control(OWNER);
         CHECK(!"killed");
     }
-    sim.dies_in_change = 0;
+    sim.dies_in_change = sim.dies_at_write = watcher_lives = 0;
+    sim.dies_at = 0;
     n3_lcd_marked = 0;               /* that was in the watcher's memory */
 }
 
@@ -1227,6 +1357,335 @@ static void test_dark(void)
     with_regs = 0;
 }
 
+/* Early rows: the VSYNC from 3 ms after the end of the field to 8 ms before it, for cameras of any clock. */
+static sim_input early_rows(uint64_t at)
+{
+    if (sim.shm.beam_since && at > sim.shm.beam_since + S && !sim_stock()) {
+        /* the VSYNC the renderer counts from is the one that was there */
+        const double wrong = remainder((double)n3_lcd_last_vsync(at) - sim.last_vsync, N3_LCD_NTSC_US), since = (double)at - sim.last_vsync;
+        CHECK(n3_lcd_beam_ready(at) && fabs(wrong) < 60);
+        if (since > 100 && since < N3_LCD_NTSC_US - 100) CHECK(fabs((double)n3_lcd_last_vsync(at) - sim.last_vsync) < 60);
+    }
+    return (sim_input){ 3, 1, 5000, 0 };
+}
+static void test_early_rows(void)
+{
+    static const int T[][3] = { { 1500, 500, 2500 }, { -2800, -3800, -1800 }, { -7400, -8400, -6400 }, { 3000, 0, 0 }, { -8000, 0, 0 }, { -2800, -4000, -2700 } };
+    static const double ppm[] = { -50, -30, -9, 0, 9, 30, 50 };
+    camera.jitter = 600;
+    for (with_regs = 0; with_regs < 2; with_regs++)
+        for (unsigned i = 0; i < sizeof T / sizeof *T; i++)
+            for (unsigned j = 0; j < sizeof ppm / sizeof *ppm; j++) {
+                early_us = T[i][0];
+                early_from = T[i][1];
+                early_to = T[i][2];
+                camera.ppm = ppm[j];
+                srand(20 + j);
+                session(early_rows, 900, 0);
+                const double from = early_from ? early_from : early_us - 1000, to = early_from ? fmax(early_to, early_us + 400) : early_us + 1000; /* an end is never closer */
+                printf("early %+5d us %+3.0f ppm: %2u changes, %+5.0f to %+5.0f us, %3.0f s in step\n", early_us, ppm[j], sim.changes, sim.lowest, sim.highest,
+                                      (double)sim.said[N3_LCD_LOCKED] / 1e6);
+                /* the owner's camera and slower ones keep early rows; a faster one gets complete frames, the fastest 60 Hz */
+                CHECK(sim.changes <= 14);
+                CHECK(fabs(ppm[j]) > 40 || sim.said[N3_LCD_LOCKED] > 750 * S);
+                /* past its range for 6 s, and a mean over 0.6 s is up to 0.2 ms off: as with complete frames */
+                const double past = fabs(ppm[j]) < 10 ? 300 : 850; /* 20 s to know that it is too fast */
+                CHECK(sim.lowest > from - past && sim.highest < to + past);
+                CHECK(fabs(ppm[j]) < 10 ? sim.early_shown > 800 * S : sim.early_shown > 20 * S && sim.early_shown < 100 * S);
+            }
+    memset(&camera, 0, sizeof camera);
+    with_regs = 0;
+}
+
+/* From early rows to complete frames and back: each a move that counts, and none with the menu open. */
+static sim_input early_and_whole(uint64_t at)
+{
+    const uint64_t t = t_s(at);
+    n3_lcd_want_early(t < 100 || t >= 200, early_us, t >= 90 && t < 130); /* sim_field asks again, without the menu */
+    if (t >= 130 && t < 200 && !sim_stock() && t > 150) CHECK(!sim.shm.beam_since);
+    return (sim_input){ t < 100 || t >= 200 ? 3 : 1, 1, 0, 0 };
+}
+
+static void test_moves(void)
+{
+    camera.jitter = 600;
+    for (with_regs = 0; with_regs < 2; with_regs++) {
+        early_us = -2800;
+        session(early_and_whole, 300, 0);
+        CHECK(sim.changes == 6 && near(early_wait, -2800) && near(standard_wait, N3_LCD_TARGET));
+        n3_lcd_want_early(1, -99999, 0);
+        CHECK(sim.shm.beam == N3_LCD_EARLY - 8000);
+        n3_lcd_want_early(1, 99999, 0);
+        CHECK(sim.shm.beam == N3_LCD_EARLY + 3000);
+    }
+    early_us = 0;
+    memset(&camera, 0, sizeof camera);
+    with_regs = 0;
+}
+
+static sim_input early_from_phase(uint64_t at) { (void)at; return (sim_input){ 3, 1, begin_at, 0 }; }
+static sim_input pal_first(uint64_t at) { return (sim_input){ 1, t_s(at) < 10 ? 2 : 1, 0, 0 }; }
+
+/* fast_lock: from the first field to a lock, before a picture is shown. */
+static void test_fast_start(void)
+{
+    static const int early[] = { 0, 1500, -2800, -7400 };
+    with_regs = fast = 1;
+    camera.jitter = 600;
+    disk_us = 60000;
+    for (unsigned e = 0; e < 4; e++) {
+        double longest = 0, gap = 0, worst = 0;
+        unsigned most = 0;
+        early_us = early[e];
+        early_from = early_us - 1000;
+        early_to = early_us + 1000;
+        for (int i = 0; i < 80; i++) {
+            srand(i + 1);
+            begin_at = i * 208.5;
+            session(e ? early_from_phase : from_phase, 20, 0);
+            const double took = (double)(sim.back_at - sim.first_field) / 1e6, off_by = e ? early_wait - early_us : standard_wait - N3_LCD_TARGET_FIRST;
+            CHECK(sim.delayed && sim.changes == sim.delayed + 1 && sim.delayed <= 3 && sim.first_shown > sim.back_at && sim.first_shown - sim.first_field < S);
+            CHECK(fabs(off_by) < 300 && !sim.out_of_range && sim.said[N3_LCD_LOCKED] > 18 * S);
+            longest = fmax(longest, took);
+            gap = fmax(gap, sim.longest);
+            worst = fmax(worst, fabs(off_by));
+            if (sim.delayed > most) most = sim.delayed;
+        }
+        printf("fast_lock, VSYNC %+5d us: in step after %.2f s at most, %u restarts, %.1f ms without a VSYNC, %.0f us off\n", early_us, longest, most, gap / 1000, worst);
+        CHECK(longest < 1 && gap < 23000 && most == 3);
+    }
+    early_us = 0;
+    disk_us = 3000000;               /* the mark takes too long: the picture is shown, and the lock comes the slow way */
+    session(from_phase, 60, 0);
+    CHECK(!sim.delayed && sim.changes == 2 && sim.first_shown - sim.first_field < S);
+    disk_us = 60000;
+    disk_full = 1;
+    session(from_phase, 60, 0);
+    CHECK(!sim.changes && why_now() == N3_LCD_NO_MARK && sim.first_shown - sim.first_field < S);
+    disk_full = 0;
+    session(pal_first, 100, 0);      /* a picture was shown before: the slow way */
+    CHECK(!sim.delayed && sim.changes == 2 && !sim.held);
+    with_regs = 0;                   /* no controller */
+    session(from_phase, 60, 0);
+    CHECK(!sim.delayed && sim.changes == 2);
+    disk_us = 500000;
+    fast = 0;
+    memset(&camera, 0, sizeof camera);
+}
+
+/* One loss of 1.5 s with early rows, and from early rows to complete frames in one loss and back in the next. */
+static unsigned first_delayed;   /* restarts of the start */
+static sim_input early_loss(uint64_t at)
+{
+    sim_input in = one_loss(at);
+    in.mode = 3;
+    return in;
+}
+static sim_input counted_loss(uint64_t at)
+{
+    if (t_s(at) == 30) first_delayed = sim.delayed;
+    return early_us ? early_loss(at) : one_loss(at);
+}
+static sim_input moves_in_losses(uint64_t at)
+{
+    const uint64_t t = t_s(at), ms = at < 100 * S ? 0 : (at - 100 * S) / 1000; /* asked for when the renderer has seen the loss */
+    const int whole = ms >= 60400 && ms < 120400, gone = t == 60 || t == 120;
+    if (ms > 62500 && ms < 119000) CHECK(!sim_stock() && !sim.shm.beam_since && standard_wait > N3_LCD_TARGET - 400 && standard_wait < N3_LCD_TARGET_FIRST + 200);
+    if (ms > 122500 && !sim.shm.stop) CHECK(!sim_stock() && sim.shm.beam_since && fabs(early_wait - early_us) < 1000);
+    return (sim_input){ whole ? 1 : 3, !gone, 0, 0 };
+}
+
+/* A loss of picture hides a correction, or a move to the other phase, in one go and without 60 Hz between. */
+static void test_fast_in_a_loss(void)
+{
+    static const struct { double ppm; unsigned lost_at; int early; unsigned delayed; } T[] = {
+        { -9, 160, 0, 1 }, { 9, 260, 0, 3 }, { -9, 40, 0, 0 }, { 0, 160, 0, 0 }, { -9, 130, -2800, 1 }, { 9, 130, -2800, 3 },
+    };
+    with_regs = fast = 1;
+    for (unsigned i = 0; i < sizeof T / sizeof *T; i++) {
+        srand(5);
+        camera.ppm = T[i].ppm;
+        camera.jitter = 600;
+        lost_at = T[i].lost_at;
+        back_in_loss = 0;
+        early_us = T[i].early;
+        early_from = early_us - 1500;
+        early_to = early_us + 1500;
+        session(counted_loss, 300, 0);
+        const unsigned first = first_delayed;
+        printf("fast_lock, a loss after %u s, %+.0f ppm: %u restarts in it, then %.0f us\n", T[i].lost_at, T[i].ppm, sim.delayed - first, early_us ? early_wait : standard_wait);
+        CHECK(sim.delayed - first == T[i].delayed && sim.longest < 23000);
+    }
+    camera.ppm = 0;
+    for (early_us = -7400; early_us < 3000; early_us += 1500) {
+        early_from = early_us - 1000;
+        early_to = early_us + 1000;
+        session(moves_in_losses, 200, 0);
+        CHECK(sim.changes == sim.delayed + 1 && sim.longest < 23000);
+    }
+    memset(&camera, 0, sizeof camera);
+    early_us = 0;
+    with_regs = fast = 0;
+}
+
+/* What goes wrong with a delayed restart: one fault, and no more of them in this session. */
+static void test_fast_faults(void)
+{
+    with_regs = fast = 1;
+    disk_us = 60000;
+    camera.jitter = 600;
+    camera.ppm = -9;
+    lost_at = 160;
+    begin_at = 0;
+    session(one_loss, 300, 0);       /* without a fault: at the start and in the loss */
+    const unsigned well = sim.delayed;
+    for (int i = 1; i <= 3; i++) {
+        no_start = 1;                /* no VSYNC after the first restart: 60 Hz by the driver, and the slow way from there */
+        begin_at = 4000 * i;
+        session(from_phase, 100, 0);
+        CHECK(sim.delayed == 1 && !no_start && sim.longest < 130000 && sim.said[N3_LCD_LOCKED] > 70 * S && sim.changes > sim.direct);
+    }
+    for (int k = 0; k < 2; k++) {    /* the link fails after each change; k: and no reset helps */
+        fail_every = 1;
+        stubborn = k;
+        session(one_loss, 300, 0);
+        CHECK(sim.delayed == 1 && well > 1 && sim.said[N3_LCD_LOCKED] > 200 * S);
+        CHECK(k || sim.changes == sim.direct);
+    }
+    stubborn = 0;
+    fail_every = 0;
+    slip_every = 1;                  /* a link that is only a little off is reset, as ever */
+    session(one_loss, 300, 0);
+    CHECK(sim.delayed && !sim.slipping);
+    slip_every = 0;
+    for (int i = 0; i < 100; i++) {  /* awake up to 5 ms too late: the output is on at once then, and the phase corrected later */
+        wake_late = 5000;
+        srand(i + 1);
+        begin_at = 160 * i;
+        session(from_phase, 60, 0);
+        CHECK(sim.delayed <= 3 && sim.longest < 28500 && sim.said[N3_LCD_LOCKED] > 35 * S);
+    }
+    int ended = 0;
+    for (int i = 0; i < 100; i++) {  /* or so late that the LCD is dark: the renderer ends the watcher and asks the driver */
+        wake_late = 400000;
+        srand(i + 1);
+        session(from_phase, 60, 0);
+        CHECK(sim.longest < 220000);
+        ended += sim.shm.gone == N3_LCD_GONE;
+    }
+    CHECK(ended > 50);
+    wake_late = 0;
+    disk_us = 500000;
+    memset(&camera, 0, sizeof camera);
+    with_regs = fast = 0;
+}
+
+/* The watcher, the renderer, or both are killed at any moment of a delayed restart, at each word and in the pause. */
+static void test_fast_killed(void)
+{
+    static double dark;              /* longjmp */
+    static int i, who, write;
+    with_regs = fast = 1;
+    disk_us = 60000;
+    for (i = 0; i < 1200; i++) {
+        who = i % 3;                 /* 0 the watcher, 1 the renderer, 2 both */
+        write = i / 3 < 60 ? i / 3 + 1 : 0;
+        srand(i + 1);
+        begin_at = rand() % 16683;
+        later.keep_files = 0;
+        prepare(from_phase, 20, 0);
+        if (who == 1) sim.dead_in_delay = 1 + rand() % 6000;
+        else if (write) sim.dies_at_write = write;
+        else sim.dies_in_delay = 1 + rand() % 6000;
+        if (!setjmp(killed)) {
+            n3_lcd_control(OWNER);
+            CHECK(who == 1 || write);  /* the renderer's end is seen by the watcher; or there were fewer words */
+        } else {
+            sim_other_process();
+        }
+        const int left = !sim.dies_at_write && !sim.dead_at && who != 1;
+        sim.dies_at_write = watcher_lives = sim.dies_in_delay = 0;
+        n3_lcd_marked = 0;
+        if (who == 0) {
+            sim_run(sim_now + 300000);
+            CHECK(!n3_lcd_quiet());  /* the renderer does not wait for the next report */
+            sim_run(sim_now + 2 * S);
+            CHECK(!left || (sim_stock() && sim.lcdc[0] == 1 && !sim.off_at && !n3_lcd_quiet()));
+            dark = fmax(dark, sim.longest);
+            CHECK(sim.longest < 150000);
+            n3_lcd_stop();
+        } else if (who == 2) {       /* nobody is left: the next start, or --lcd-restore before it (test_n3_lcd_restore.c) */
+            if (!left) continue;
+            later.keep_files = 1;
+            later.left_off = sim.lcdc[0] == 0;
+            later.left_tuned = !later.left_off && n3_regs_known(sim.timing[4], sim.timing[9]) == 1;
+            CHECK(files[0].there && files[2].there);
+            session(steady, 5, 0);
+            later.left_off = later.left_tuned = 0;
+        }
+        CHECK(sim_stock() && sim.lcdc[0] == 1 && !sim.off_at && !files[2].there && !sim.shm.owned);
+    }
+    printf("fast_lock, the watcher killed in it: dark for %.0f ms at most\n", dark / 1000);
+    later.keep_files = 0;
+    disk_us = 500000;
+    with_regs = fast = 0;
+}
+
+static sim_input any_order_early(uint64_t at)
+{
+    sim_input in = any_order(at);
+    if (in.mode == 2 && early_us) in.mode = 3;
+    return in;
+}
+
+/* Everything in any order, with kills, faults, slow wake-ups and DJI's side: never dark for long, and 60 Hz at the end. */
+static void test_fast_random(void)
+{
+    unsigned delayed = 0, most = 0, dark = 0;
+    double longest = 0;
+    with_regs = any_time = 1;
+    for (int i = 0; i < 1500; i++) {
+        srand(i + 1);
+        fast = i % 10 != 0;
+        disk_us = (useconds_t)(rand() % 3 ? 40000 : 700000);
+        mode_until = 0;
+        now_is = (sim_input){ 1, 1, rand() % 16000, 0, 0 };
+        early_us = rand() % 2 ? 0 : rand() % 11000 - 8000;
+        early_from = early_us - 1000;
+        early_to = early_us + 1000;
+        camera.ppm = rand() % 80 - 40;
+        camera.jitter = 600;
+        fail_every = rand() % 3 ? 0 : 1 + (unsigned)rand() % 6;
+        slip_every = rand() % 3 ? 0 : 1 + (unsigned)rand() % 6;
+        stubborn = rand() % 8 == 0;
+        no_start = rand() % 10 == 0;
+        wake_late = rand() % 6 ? 0 : 3000 << rand() % 7;
+        later.fails_at = rand() % 6 ? 0 : (100 + (uint64_t)rand() % 200) * S;
+        later.dark_from = rand() % 5 ? 0 : 100 * S + (uint64_t)rand() % (200 * S);
+        if (later.dark_from && rand() % 2) later.dark_from = 100 * S + (uint64_t)rand() % (2 * S); /* around the first restarts */
+        later.dark_to = later.dark_from ? later.dark_from + 100000 + (uint64_t)rand() % (20 * S) : 0;
+        dies_at = rand() % 6 ? 0 : 100 * S + (uint64_t)rand() % (rand() % 2 ? 200 * S : 2 * S);
+        if (dies_at) later.fails_at = 0; /* later than that nobody looks after the link */
+        const uint64_t dead_at = dies_at || rand() % 6 ? 0 : 100 * S + (uint64_t)rand() % (rand() % 2 ? 200 * S : 2 * S);
+        session(any_order_early, 200, dead_at);
+        CHECK(sim_dark() || sim.lcdc[0] == 1);
+        delayed += sim.delayed;
+        if (sim.changes > most) most = sim.changes;
+        if (!later.dark_from && !dead_at) {
+            longest = fmax(longest, sim.longest);
+            dark += sim.longest > 60000;
+            if (sim.longest >= 320000) printf("fast_lock, session %d: dark for %.0f ms; fast %d late %d stubborn %d fails %llu every %u no_start %d dies %llu\n", i, sim.longest / 1000, fast, wake_late, stubborn, (unsigned long long)later.fails_at, fail_every, no_start, (unsigned long long)dies_at);
+        }
+    }
+    printf("fast_lock, 1500 random sessions: %u delayed restarts, at most %u changes; dark for over 60 ms in %u, %.0f ms at most\n", delayed, most, dark, longest / 1000);
+    memset(&later, 0, sizeof later);
+    memset(&camera, 0, sizeof camera);
+    fail_every = slip_every = 0;
+    stubborn = no_start = wake_late = any_time = with_regs = fast = early_us = 0;
+    dies_at = 0;
+    disk_us = 500000;
+}
+
 static void test_not_allowed(void)
 {
     n3_lcd = NULL;
@@ -1263,6 +1722,13 @@ int main(void)
     test_mark();
     test_check();
     test_dark();
+    test_early_rows();
+    test_moves();
+    test_fast_start();
+    test_fast_in_a_loss();
+    test_fast_faults();
+    test_fast_killed();
+    test_fast_random();
     test_not_allowed();
     puts("lcd: ok");
     return 0;

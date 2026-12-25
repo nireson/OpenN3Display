@@ -5,7 +5,7 @@
  *
  * Only one program may write the display's registers. The renderer holds a lock from its start, and the watcher it forks
  * holds the same one: it is free only when both have ended, however they ended, also for a caller that may not see them.
- * After a normal session this reads the timing and writes nothing. */
+ * After a normal session this reads the timing and writes nothing. An output that is off counts as a fault, whoever turned it off. */
 #ifndef N3_LCD_RESTORE_H
 #define N3_LCD_RESTORE_H
 #include <errno.h>
@@ -90,6 +90,8 @@ static int n3_lcd_restore_main(int argc, char **argv)
         }
         usleep(20000);
     }
-    return n3_lcd_restore() ? 0 : 1;
+    if (!n3_lcd_restore()) return 1;
+    (void)unlink(N3_LCD_DELAY_PATH); /* a delayed restart that was cut short: put right just now */
+    return 0;
 }
 #endif
