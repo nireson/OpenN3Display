@@ -188,6 +188,28 @@ def test_the_lcd_step_is_decided_once_at_start() -> None:
     assert re.search(r"n3_lcd_retuned\(\);\s+give_up = \(n3_give_up\)\{0\};", main)
 
 
+def test_every_end_without_a_fault_tells_the_watcher(tmp_path: Path) -> None:
+    """The watcher keeps lcd_step_mark when the renderer just disappears. Two such starts in a row and the LCD stays at 60 Hz
+    until the next install, so an end before the first picture must not look like that."""
+    code = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define NBUFS 4
+#define _exit(c) (printf("exit %d", c), exit(0))
+static int g_stop = 1;
+static uint32_t submitted[NBUFS], recycled;
+static int usleep(unsigned us) { (void)us; return 0; }
+static void n3_lcd_stop(void) { printf("watcher told, "); }
+''' + _func("static _Noreturn void leave(void)") + _func("static int next_surface(") + "int main(void) { return next_surface(9); }"
+    assert _run(tmp_path, code).stdout == "watcher told, exit 0"
+    main = DISP[DISP.index("\nint main("):]
+    waiting = main[main.index("/* Live SHM mode */"):main.index("sdr_shm3_t *shm = link.shm;")]
+    assert "_exit(" not in waiting and waiting.count("leave();") == 3
+    live = main[main.index("sdr_shm3_t *shm = link.shm;"):]
+    assert live.count("_exit(0);") == 1 and live.index("n3_lcd_stop();") < live.index("_exit(0);")
+
+
 def test_a_dead_watcher_is_noticed_and_the_shipped_renderer_can_restore() -> None:
     main = DISP[DISP.index("\nint main("):]
     # a dead watcher has given 60 Hz back before the line that says what the LCD does, and before it is judged

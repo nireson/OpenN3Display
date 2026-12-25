@@ -876,6 +876,13 @@ static int disp_push_counted(void *inst, int8_t plane, void *fb)
     return rc;
 }
 
+/* An end without a fault. Without a word the watcher would take it for a crash and keep lcd_step_mark. */
+static _Noreturn void leave(void)
+{
+    n3_lcd_stop();
+    _exit(0);
+}
+
 static int next_surface(uint32_t frames)
 {
     int slot = frames % NBUFS;
@@ -887,7 +894,7 @@ static int next_surface(uint32_t frames)
         }
         usleep(1000);
     }
-    if (g_stop) _exit(0);
+    if (g_stop) leave();
     fprintf(stderr, "VIDEO0 frame recycle timeout at frame %u\n", frames);
     _exit(1);
 }
@@ -2277,7 +2284,7 @@ int main(int argc, char **argv)
         }
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
             fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
-            _exit(0);
+            leave();
         }
         if (last_word || ((now - t_start) >= 1000000ULL && (now - t_wait_osd) >= 500000ULL)) {
             t_wait_osd = now;
@@ -2301,12 +2308,12 @@ int main(int argc, char **argv)
             (void)disp_push(disp_inst, plane, desc[slot]);
             if (last_word) {
                 for (const uint64_t until = now_us() + WAIT_LAST_WORD_US; !g_signal && now_us() < until; ) usleep(50000);
-                _exit(0);
+                leave();
             }
         }
         usleep(50000);
     }
-    if (g_stop || !link.shm) _exit(0);
+    if (g_stop || !link.shm) leave();
     sdr_shm3_t *shm = link.shm;
     fprintf(stderr, "n3_analog_disp: mapped SHM3 %s in %s (magic=0x%08x commit=%u)\n", shm_path,
             link.st.st_size >= (off_t)sizeof(sdr_shm3_t) ? "the file" : "memory", shm->magic, shm->commit_seq);
