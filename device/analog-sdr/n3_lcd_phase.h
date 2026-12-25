@@ -631,8 +631,8 @@ static int n3_lcd_announce(void)
 
 /* 59.94 Hz with a VSYNC at `grid` and every frame from there, by one to three delayed restarts, after n3_lcd_announce. The renderer
  * draws nothing from before the first until after the last (n3_lcd_quiet), so nothing in between waits for the disk.
- * 1: done. 2: DJI's side has turned the display off meanwhile. 0: the LCD is back at 60 Hz, or nothing was changed. -1: not even that. A fault of the link, a
- * restart after which no VSYNC came, or one that was not possible ends them for this session. */
+ * 1: done. 2: DJI's side has turned the display off meanwhile. 0: the LCD is back at 60 Hz, or nothing was changed. -1: not even that.
+ * A fault of the link, a restart after which no VSYNC came, or one that was not possible ends them for this session. */
 static int n3_lcd_restarts(pid_t owner, int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned, double grid)
 {
     static struct { unsigned delay, off, gap, word; double missing; } log[N3_REGS_RESTARTS];

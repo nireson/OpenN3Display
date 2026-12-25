@@ -367,10 +367,15 @@ static int l_init(vdec_dev *d) {
     return 0;
 }
 static void *lib_decode(void *none);
+/* What DJI's library is given is what ../video0-rx/n3_video0_rx.c gives it: that has run on goggles. */
 static int l_open(const char *name, void *cfg, void **dev) {
     CALL("open");
-    if (!strcmp(name, "/dev/vdec0"))
+    if (!strcmp(name, "/dev/vdec0")) {
         lib.cb = *(vdec_open_cfg *)cfg;
+        CHECK(lib.cb.codec == 0 && lib.cb.one == 1);
+        for (int i = 0; i < 4; i++)
+            CHECK(lib.cb.user[i]);
+    }
     *dev = (void *)name;
     return 0;
 }
@@ -379,6 +384,16 @@ static int l_start(void *dev, void *cfg) {
     if (!strcmp(dev, "/dev/vdec0")) {
         const vdec_start_cfg *c = cfg;
         CHECK(c->no_reorder == 1 && c->stride_align == 256 && c->pool->nframes == VDEC_FRAMES && c->pool->nstrms == VDEC_STRMS);
+        CHECK(c->pool->frames == vd.frame && c->pool->strms == vd.strm && !c->scale_w && !c->scale_h && !c->flag24 && !c->val2c);
+        static const struct { unsigned at, v; } nv12[] = {{0x28, 2}, {0x38, W}, {0x3c, H}, {0x40, 2048}, {0x4c, H}, {0x5c, 2048},
+                                                          {0x60, H * 2048}, {0x68, H / 2}, {0xb0, 2}};
+        for (unsigned i = 0; i < VDEC_FRAMES; i++) {
+            CHECK(VDEC_PTR(vd.frame[i], 0x20) == lib.mem[i]);
+            for (unsigned k = 0; k < sizeof nv12 / sizeof *nv12; k++)
+                CHECK(VDEC_U32(vd.frame[i], nv12[k].at) == nv12[k].v);
+        }
+        for (unsigned i = 0; i < VDEC_STRMS; i++)
+            CHECK(VDEC_PTR(vd.strm[i], 0x20) == lib.strm[i] && VDEC_U32(vd.strm[i], 0x30) == W && VDEC_U32(vd.strm[i], 0x34) == H);
         lib.stop = 0;
         lib.last = -1;
         CHECK(!pthread_create(&lib.thread, NULL, lib_decode, NULL));
@@ -433,6 +448,7 @@ static int l_decstrm(void *dev, void **what) {
         for (unsigned y = 0; lib.no[i] >= 0 && y < H; y++)
             CHECK(lib.mem[i][y * 2048u + 5] == luma_of(lib.no[i], y));
         lib.no[i] = -1;
+        memset(lib.mem[i], 0xee, sizeof lib.mem[i]); /* it is the decoder's again: whoever still reads it shows this */
         lib.spare[lib.nspare++] = what[0];
     } else {
         int key;
