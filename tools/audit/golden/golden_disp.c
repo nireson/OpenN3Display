@@ -208,8 +208,8 @@ static void lat_policy(void)
             const int k = n3_lat_add(&s, cap, (xr() & 63) ? push : cap - 5u);
             h = fnv(h, &k, sizeof k);
         }
-        uint32_t p50 = 0, p95 = 0, p99 = 0;
-        const uint32_t m = n3_lat_report(&s, &p50, &p95, &p99);
+        uint32_t p50 = 0, p95 = 0;
+        const uint32_t m = n3_lat_report(&s, &p50, &p95);
         h = fnv(fnv(fnv(h, &m, 4), &p50, 4), &p95, 4);
     }
     for (int i = 0; i < 20000; i++) {
