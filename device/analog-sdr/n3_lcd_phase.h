@@ -882,6 +882,19 @@ static void n3_lcd_want_beam(int beam, int menu_open)
         __atomic_store_n(&n3_lcd->beam, beam, __ATOMIC_RELEASE);
 }
 
+/* Early rows (n3_beam.h): the phase they need and the range it may move in, both from the end of a field to the VSYNC that
+ * starts showing it. Only the interface so far: the watcher does not know these phases yet, so the LCD keeps the one for
+ * complete frames and the renderer sends complete frames. */
+static void n3_lcd_want_early(int on, int field_to_vsync_us, int menu_open)
+{
+    (void)on; (void)field_to_vsync_us; (void)menu_open;
+}
+
+static void n3_lcd_early_range(int least_us, int most_us)
+{
+    (void)least_us; (void)most_us;
+}
+
 /* What the LCD does, for the log. Only words in memory are read, never the display. locked stays 1 while the picture is gone
  * and the lock is kept. */
 typedef struct {
