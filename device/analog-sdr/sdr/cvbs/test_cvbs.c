@@ -1611,7 +1611,7 @@ static void rd_cfg(cvbs_cfg_t *c)
 static void rd_field(const cvbs_t *d, int idx, void *ctx)
 {
     hash_fields(d, idx, ctx);
-    const int from = g_rd.n_strips == CVBS_STRIPS_LOW && d->rows == 240 ? 216 : d->rows == 240 ? 192 : 216;
+    const int from = d->rows == 240 && g_rd.n_strips == 8 ? 210 : g_rd.n_strips == CVBS_STRIPS_LOW && d->rows == 240 ? 216 : d->rows == 240 ? 192 : 216;
     for (int y = from; g_rd.d && y < g_rd.rows; y++)
         g_rd.bad += d->row_ok[y] != 1 || memcmp(g_rd.row[y], (const uint8_t *)d->fb + y * CVBS_YUV_ROW, CVBS_YUV_ROW) != 0;
     g_rd.fields += g_rd.rows == d->rows;
@@ -1630,7 +1630,8 @@ static void test_rows_done(void)
     static const struct { int pal, strips; double cnr, holes; int deint, smooth; } C[] = {
         { 0, 6, 18, 0, CVBS_DEINT_BOB }, { 0, 6, 20, 21, CVBS_DEINT_BOB }, { 0, 4, 20, 0, CVBS_DEINT_BOB },
         { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE },
-        { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 6, 20, 21, CVBS_DEINT_BOB, 1 }, { 1, 4, 20, 0, CVBS_DEINT_BOB, 1 } };
+        { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 6, 20, 21, CVBS_DEINT_BOB, 1 }, { 1, 4, 20, 0, CVBS_DEINT_BOB, 1 },
+        { 0, 8, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 8, 19, 21, CVBS_DEINT_BOB } };   /* early_rows 3 */
     uint64_t plain = 0;
     bars = BARS;
     g_cfg_fix = rd_cfg;

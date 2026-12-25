@@ -1425,16 +1425,20 @@ static volatile u32 g_tail_overlap = 1u;
  * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
  * splits in two, never three (§11.5, §40.1).
  * old_latency_mode: 0, 1 or 2 in it = Off, Standard or Ultra of the Low Latency Mode there was before, for comparisons.
+ * early_rows: the renderer's (n3_beam.h). With 3 in it eight strips on NTSC, for a push after the first 30 lines.
  * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
 #define PATH_OLD_LATENCY       ODJI_DIR "/old_latency_mode"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
+#define PATH_EARLY_ROWS        ODJI_DIR "/early_rows"
+#define PATH_NO_LCD_STEP       ODJI_DIR "/no_lcd_step"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
  * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
  * always, except with no_bw5_multi (IQ_DC_ACTIVE). */
 #define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
+static int g_race8         = 0;       /* early_rows 3 */
 static int g_old_latency   = -1;      /* old_latency_mode; -1 = not there: the one way of working */
 static int g_di_par        = 0;       /* the decode threads share the deinterlacer's rows (demod_ensure_config) */
 static int g_old_rt        = 0;
@@ -5008,6 +5012,23 @@ static int read_old_latency(void)
     return n == 1 && v >= '0' && v <= '2' ? v - '0' : -1;
 }
 
+/* The renderer reads the same three files: it races the scan with eight strips only if this says so too. */
+static int read_race8(void)
+{
+    char t[16];
+    int v = 0;
+    const s64 fd = sys_open(PATH_EARLY_ROWS, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    const s64 n = sys_read((int)fd, t, sizeof t);
+    sys_close((int)fd);
+    for (s64 i = 0; i < n; i++) {
+        if (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n') continue;
+        if (v || t[i] != '3') return 0;
+        v = 1;
+    }
+    return v && g_old_latency < 0 && !path_exists(PATH_NO_LCD_STEP);
+}
+
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low_latency)
 {
     u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
@@ -5046,7 +5067,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low
     /* PAL: 4 strips; 8 only with the exp_strips8 bench file (§36 W3/W4 rejected 6 / 8 strips on dec_us ~13 ms, measured
      * while 30- and 40-row strips still ran parfor on two threads: §40.2) */
     const int fast = g_locked_ntsc && fast_ntsc(low_latency);
-    c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;
+    c.n_strips   = g_strips8 || (g_race8 && fast) ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;
     c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
     c.chroma_smooth = !low_latency && g_chroma_smooth;
     c.rows_done     = fast && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;
@@ -5848,6 +5869,8 @@ int c_main(int argc, char **argv)
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
     g_old_latency = read_old_latency();
+    g_race8 = read_race8();
+    if (g_race8) out_str("[sdr] " PATH_EARLY_ROWS " 3: 8 decoder strips per NTSC field\n");
     if (g_old_latency >= 0) __atomic_store_n(&g_low_latency, g_old_latency > 0, __ATOMIC_RELAXED);
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);
