@@ -4,13 +4,15 @@
 #
 #   n3_lcd_film.sh [ROUNDS] [DELAY_US]      (over ADB, with n3_lcd_film beside this file)
 #
+# N3_FILM=n3_scan_film runs that tool instead, with its LOOPS and SECONDS. It leaves the LCD's timing alone.
+#
 # The functions are the installed launcher's: all of it up to the line that reads the command.
 ROUNDS="${1:-24}"
 DELAY="${2:--1}"
-FILM="$(dirname "$0")/n3_lcd_film"
+FILM="$(dirname "$0")/${N3_FILM:-n3_lcd_film}"
 LAUNCHER=/data/dji/analog/n3_analog_launcher.sh
 PART=/data/local/tmp/odji/lcd_film_part.sh
-grep -q '^cmd="$1"$' "$LAUNCHER" && [ -x "$FILM" ] || { echo "ERROR: no launcher in /data/dji/analog, or no n3_lcd_film beside this script"; exit 1; }
+grep -q '^cmd="$1"$' "$LAUNCHER" && [ -x "$FILM" ] || { echo "ERROR: no launcher in /data/dji/analog, or no ${FILM##*/} beside this script"; exit 1; }
 sed '/^cmd="$1"$/,$d' "$LAUNCHER" > "$PART"
 . "$PART"
 rm -f "$PART"

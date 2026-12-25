@@ -54,6 +54,7 @@ def _from_analg3n(path: Path) -> bool:
 
 
 @pytest.mark.parametrize("program", ["device/analog-sdr/n3_analog_disp.c", "device/analog-sdr/mod_n3_menu.c", "device/analog-sdr/film/n3_lcd_film.c",
+                                     "device/analog-sdr/film/n3_scan_film.c",
                                      "device/video0-rx/n3_video0_rx.c", "host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp"])
 def test_programs_with_closed_libraries_hold_no_analg3n_code(program: str) -> None:
     """The permission to link them (section 1.1) covers our own code only."""

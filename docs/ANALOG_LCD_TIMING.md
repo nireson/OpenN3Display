@@ -399,6 +399,24 @@ adb shell "chmod 755 /data/local/tmp/odji/n3_lcd_film; sh /data/local/tmp/odji/n
 The two numbers are the round and its delay in ms, the squares under them the next change of the round (the third is the one without a delay). `n3_lcd_film.sh 24 6000` makes all rounds with 6 ms. `film.log` has the time, the gap and the link's word of each
 change. It runs with DJI's UI stopped, refuses beside a session, ends after three faults or two minutes, and gives 60 Hz and the UI back, also when the connection to the PC ends meanwhile (tested with stand-ins on the PC; how the goggles' ADB ends a shell is an `[ASSUMPTION]`). Look for a black picture, a picture that jumps sideways, and lines that stay.
 
+`[LIVE]` 2026-12-25, 72 changes on the bench goggles, no black picture. The picture jumped sideways for 1/60 to 1/30 s, or was scrambled for about 0.07 s, at 19 of 24 changes back to 60 Hz without a delay, and at 9 of 12 with 0 ms, 0 of 12
+with 2 ms, 0 of 12 with 4 ms and 2 of 12 with 6 ms.
+
+### The film of the scan
+
+`n3_scan_film` answers another question, and leaves the LCD's timing alone: how late may a row still be written into the surface that the LCD is drawing? Rows written just ahead of the scan would need no change of the LCD's timing at all.
+Each refresh gets a new surface, and eight blocks in it get their new colour 12, 8, 4, 3, 2, 1.5, 1, 0.5, 0 and -1 ms ahead of the scan (the number in the picture). White and red blocks were in time, black and grey ones too late; -1 ms has to be
+black. The film shows how far ahead of its scan the display reads. `[OFFLINE]`: it ran only on simulated displays.
+
+```powershell
+adb push build/n3_scan_film /data/local/tmp/odji/
+adb push device/analog-sdr/film/n3_lcd_film.sh /data/local/tmp/odji/
+adb shell "chmod 755 /data/local/tmp/odji/n3_scan_film; N3_FILM=n3_scan_film sh /data/local/tmp/odji/n3_lcd_film.sh 2 4" > film.log
+adb shell "rm -f /data/local/tmp/odji/n3_scan_film /data/local/tmp/odji/n3_lcd_film.sh"
+```
+
+`film.log` has the real lead of the rows for each number, and what disturbed it: late rows, late pushes, surfaces shown twice (a short white flash among black blocks), late VSYNC stamps. The same build script makes it.
+
 The logs of the eight sessions before the last are in `/data/local/tmp/odji/old_logs/<number>/`, the highest number the newest, at most
 256 KB a file. The PC app's report takes them along. `[OFFLINE]`
 
