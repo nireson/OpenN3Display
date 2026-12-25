@@ -3310,7 +3310,7 @@ Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner
 
 ## 47. Low latency without a mode (step 1, 2026-12-24)
 
-Branch `feat/always-ll`, on top of the first round of fixes (§46.4). **Nothing of it has run on goggles.** How it works, numbers and switches: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md). What to check: [AGENT_KT §7.2](AGENT_KT.md), item 12.
+Branch `feat/always-ll`, on top of the first round of fixes (§46.4). Written before it had run on goggles; **the first runs were on 2026-12-25** `[LIVE]`: tethered, 10 and 20 MHz, one camera. Still open: a menu session, a picture that really breaks up, PAL. How it works, numbers and switches: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md). What to check: [AGENT_KT §7.2](AGENT_KT.md), item 12.
 
 The owner wants no separate mode. About 10 of the 32 ms from antenna to light in Off were the wait for an LCD out of step `[MODEL]`, and the LCD in step needs none of the other things the mode did to the picture.
 
@@ -3324,7 +3324,7 @@ The owner wants no separate mode. About 10 of the 32 ms from antenna to light in
 | Nothing reacted when the lock did harm, or to a dead watcher | Give-up rule, `n3_lcd_check`, marks for a crash, `--lcd-restore` |
 | Saved Quality decoder ignored at the start, tile in the menu | No tile, `set-preset 0` for the bench |
 
-- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms the p95 fits in 366 of 369 windows of 2 s near the transmitter, and in 137 of 178 on a weak signal. Some of the last 5 % still miss: at that limit about as many refreshes repeat a picture as at 60 Hz `[MODEL]`.
+- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms the p95 fits in 366 of 369 windows of 2 s near the transmitter, and in 137 of 178 on a weak signal. Some of the last 5 % still miss: at that limit about as many refreshes repeat a picture as at 60 Hz `[MODEL]`. **Since 2026-12-25 the limit is 2.9 ms**, after the first live runs: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
 - **Why the drift is measured** `[MODEL]`: a camera 30 ppm off left the old range after 57 s, was too late from 82 s on, and a correction was allowed only at 120 s. All drift numbers come from one camera (-8.4 to -8.9 ppm, `[LIVE]`).
 - **Found when the parts were joined** `[OFFLINE]`: the MP4 recorder is the renderer's binary started again, so it took the lock that tells the restore "a renderer or its watcher still runs". A recorder still closing its file after a `SIGKILL` of the renderer and its watcher would have left the LCD at 59.94 Hz. It takes no lock now.
 - **Repaired after three reviews of the joined branch** `[OFFLINE]`, each with a test that fails without the repair:

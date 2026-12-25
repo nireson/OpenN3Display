@@ -32,10 +32,11 @@ _Static_assert(sizeof(n3_lcd_req) == 0x420, "N3 display timing ioctl size");
 #define N3_LCD_RELOCK_MOVED_US 10000000u
 #define N3_LCD_CHANGES 40u
 /* Mean time from a push to the next VSYNC. VIDEO0 takes a push for that refresh until 1.25 ms before it. With the full picture
- * 5 % of the pushes come 0.9-1.0 ms after the median or later. The 1.45 ms left here reach the 95th percentile in 366 of 369 windows
- * of 2 s near the transmitter and in 137 of 178 on a weak signal; 0.3 ms more would add only 4 of those (logs of Off with Quad).
- * Some of the last 5 % still miss: at this limit about as many refreshes repeat a picture as at 60 Hz (calculated). */
-#define N3_LCD_PHASE_MIN 2700.0
+ * 5 % of the pushes come 0.9-1.0 ms after the median or later, and some of them miss. LIVE, missed in reports of 2 s in step: 26 in
+ * 302 from 3.5 ms on, 13 in 76 from 3.0 to 3.5, 17 in 26 below, all 17 in one run. One reading back in the range starts
+ * the count of N3_LCD_OUT_US anew, so a correction comes when the mean is some 0.2 ms below this limit: with 2700 at 2540 (LIVE), with
+ * 2900 at about 2750 (MODEL). Not higher: a lock may begin 0.4 ms below N3_LCD_TARGET, and would be corrected for nothing. */
+#define N3_LCD_PHASE_MIN 2900.0
 #define N3_LCD_TARGET 3300.0       /* for a camera without drift */
 #define N3_LCD_TARGET_FIRST 4500.0 /* and while the drift is not known */
 /* The LCD's clock and the camera's differ by some ppm, that is us a second. A lock starts so far from the end the phase drifts to
@@ -70,9 +71,13 @@ _Static_assert(sizeof(n3_lcd_req) == 0x420, "N3 display timing ioctl size");
 #define N3_LCD_REGS_SHIFT 200.0
 /* A weak signal can be too short of steady pictures to measure a phase for the next lock: after a correction, or when Ultra gives
  * way to complete frames (n3_beam.h). But the phase of the lock just left is known, and at 60 Hz it falls by 1 ms a second: the
- * lock comes when the count says so. A wrong one is corrected once the phase can be measured. */
+ * lock comes when the count says so. A wrong one is corrected once the phase can be measured.
+ * The first lock is counted too, from the last look at 60 Hz: its moment is half a second long and comes once in 17 s. LIVE one lock
+ * took 32 s, with some 20 pictures missing about when the first moment came (it matches in time, not proven). */
 #define N3_LCD_COUNT_AGE_US 120000000u /* how old the last measured phase may be: the camera drifts 0.4 ms a minute */
 #define N3_LCD_COUNT_NEAR 100.0
+#define N3_LCD_COUNT_RIGHT 500.0 /* the first phase measured in a counted lock is so near to the count: it was right */
+#define N3_LCD_NOT_COUNTED 1e9
 #define N3_LCD_STABLE_US 600000u /* n3_lcd_angle has some 30 fields of a steady picture then */
 #define N3_LCD_FITS_US 9000000u /* only samples of the new camera by then */
 #define N3_LCD_SETTLE_US 700000u /* n3_lcd_angle looks 600 ms back: only VSYNCs of the new timing */
@@ -786,6 +791,8 @@ static void n3_lcd_control(pid_t owner)
     double known = 0;       /* the phase as last measured in a lock, */
     uint64_t known_at = 0, left_at = 0; /* when that was, 0: not known; and when that lock was left to be counted from there */
     int left_beam = 0;      /* it is Beam's phase, from the end of a field */
+    int at_60 = 0;          /* no lock was left: both are of the last look at 60 Hz, at the phase wanted now */
+    double counted_to = N3_LCD_NOT_COUNTED; /* the phase that a counted lock should have, until one is measured in it */
     uint64_t moved_at = 0; /* since when `retuned` is set */
     uint32_t trouble = 0;   /* the count when it began */
     uint64_t look_at = now_us() + 1000000u; /* for the controller, when it could not be used so far */
@@ -833,7 +840,9 @@ static void n3_lcd_control(pid_t owner)
             int two = 2;
             (void)__atomic_compare_exchange_n(&n3_lcd->retuned, &two, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             drift.known = 0;
-            left_at = 0;
+            counted_to = N3_LCD_NOT_COUNTED;
+            left_at = stable_since = 0; /* the fields of the last 0.6 s are the other camera's */
+            hits = 0;
             tries = too_fast = 0;
             __atomic_store_n(&n3_lcd->drift_known, 0, __ATOMIC_RELAXED);
             n3_lcd_aim(&drift, &target, &most);
@@ -883,6 +892,7 @@ static void n3_lcd_control(pid_t owner)
         }
         if (signal_state < 2 && at > good + N3_LCD_NEW_US) {
             left_at = 0; /* the camera may have restarted, at another phase */
+            counted_to = N3_LCD_NOT_COUNTED;
             if (owned) n3_lcd_moved();
         } else if (signal_state < 2 && owned && !back && beam != 1 && !menu && !moved && drift.known && known_at && at - good >= N3_LCD_GAP_US &&
                    at - locked_at >= N3_LCD_RELOCK_US && (drift.ppm < 0 ? known - least : longest - known) < fabs(drift.ppm) * N3_LCD_SOON_S) {
@@ -938,10 +948,13 @@ static void n3_lcd_control(pid_t owner)
                 if (!drift_since) drift_since = at;
             } else {
                 drift_since = 0;
-                /* The other camera fits this lock too: its phase counts from now on. */
-                if (moved_at && at - moved_at >= N3_LCD_FITS_US && at - stable_since >= N3_LCD_FITS_US)
-                    __atomic_store_n(&n3_lcd->retuned, 0, __ATOMIC_RELEASE);
+                /* The other camera fits this lock too: its phase counts from now on. That of a counted lock does at once when the count
+                 * was right: a weak signal may never be steady for 9 s, and without a known drift no loss hides a correction. */
+                int one = 1; /* not another channel, reported just now */
+                if (moved_at && ((at - moved_at >= N3_LCD_FITS_US && at - stable_since >= N3_LCD_FITS_US) || fabs(phase - counted_to) < N3_LCD_COUNT_RIGHT))
+                    (void)__atomic_compare_exchange_n(&n3_lcd->retuned, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             }
+            counted_to = N3_LCD_NOT_COUNTED;
             const int explained = beam != 1 && drift.from_at && drift.seconds >= N3_LCD_DRIFT_S;
             const double ppm = explained ? drift.moved / drift.seconds : 0;
             /* The range for early rows is narrower: such a camera would leave it in under two minutes. */
@@ -971,6 +984,7 @@ static void n3_lcd_control(pid_t owner)
             /* the driver's pause moves the phase */
             left_at = count && known_at && at - known_at < N3_LCD_COUNT_AGE_US && n3_regs_lcdc && !n3_lcd_by_driver ? now_us() : 0;
             left_beam = beam;
+            at_60 = 0;
         }
         if (beam != wanted) {
             if (!back) left_at = 0;
@@ -1030,15 +1044,19 @@ static void n3_lcd_control(pid_t owner)
                 if (earlier > 0 && __atomic_load_n(&n3_lcd->trouble, __ATOMIC_ACQUIRE) - trouble >= N3_LCD_TROUBLES) careful = 1;
                 earlier = beam == 1 && !careful ? n3_lcd_earlier() : 0;
                 trouble = __atomic_load_n(&n3_lcd->trouble, __ATOMIC_ACQUIRE);
-                if (beam == 1) aim = N3_LCD_BEAM_TARGET - earlier;
-                if (beam > 1) aim = n3_lcd_aim_now(&drift, beam, target);
-            } else if (left_at && (at > left_at + 20000000u || moved || beam)) {
-                left_at = 0; /* another camera, or its moment has passed */
-            } else if (left_at && at < good + N3_LCD_NEW_US) {
+                known = phase;
+                known_at = left_at = at;
+                left_beam = 0;
+                at_60 = 1;
+            } else if (left_at && (at > left_at + 20000000u || (!at_60 && (moved || beam)))) {
+                left_at = 0; /* another camera, or its moment has passed. `moved` is always set before the first lock */
+            } else if (left_at && at < good + N3_LCD_NEW_US && !n3_lcd_other_shown(at)) {
                 counted = 1;
-                phase = fmod(4 * N3_LCD_STOCK_US + known - N3_LCD_REGS_SHIFT - (left_beam ? (double)__atomic_load_n(&n3_lcd->lag, __ATOMIC_ACQUIRE) : 0) -
+                phase = fmod(4 * N3_LCD_STOCK_US + known - (at_60 ? 0 : N3_LCD_REGS_SHIFT) - (left_beam ? (double)__atomic_load_n(&n3_lcd->lag, __ATOMIC_ACQUIRE) : 0) -
                              (double)(at - left_at) * ((N3_LCD_NTSC_US - N3_LCD_STOCK_US) / N3_LCD_NTSC_US - (drift.known ? drift.ppm / 1e6 : 0)), N3_LCD_STOCK_US);
             }
+            if (beam == 1) aim = N3_LCD_BEAM_TARGET - earlier;
+            if (beam > 1) aim = n3_lcd_aim_now(&drift, beam, target);
             /* It falls by 1 ms a second. */
             const double over = remainder(phase - aim - (n3_regs_lcdc && !n3_lcd_by_driver ? N3_LCD_REGS_SHIFT : N3_LCD_DRIVER_SHIFT), N3_LCD_STOCK_US);
             /* The mark comes up to 2 s before the change: the disk may take its time. */
@@ -1048,7 +1066,8 @@ static void n3_lcd_control(pid_t owner)
                 break;
             }
             hits = measured && over > -400.0 && over < (beam == 1 ? 400.0 : N3_LCD_COUNT_NEAR) ? hits + 1 : 0;
-            const int due = hits >= 2 || (counted && fabs(over) < N3_LCD_COUNT_NEAR);
+            /* A counted one is as late as a measured one, but never made right after a wait for the disk: the next look counts anew. */
+            const int due = hits >= 2 || (counted && over > -400.0 && over < N3_LCD_COUNT_NEAR && now_us() - at < 45000u);
             if (due && !n3_regs_lcdc && n3_lcd_find_controller()) {
                 hits = 0; /* found just now: its change moves the phase by less, so the moment is another one */
             } else if (due && n3_lcd_live(owner)) {
@@ -1060,6 +1079,7 @@ static void n3_lcd_control(pid_t owner)
                 known_at = left_at = 0;
                 drift.from_at = 0;
                 next = at + 1000000u;
+                counted_to = counted ? aim + over : N3_LCD_NOT_COUNTED;
                 if (counted) n3_lcd_moved(); /* if it was wrong, do not wait two minutes */
             }
         }

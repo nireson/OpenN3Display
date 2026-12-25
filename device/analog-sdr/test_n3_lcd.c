@@ -1022,6 +1022,7 @@ static void test_drift(void)
                    sim.least, sim.closest, sim.missed, sim.pushes);
             CHECK(sim.changes >= T[i].least && sim.changes <= T[i].most + (with_regs ? 0 : 2));
             CHECK(sim.least > 2200 && sim.missed * 60 < sim.pushes);
+            CHECK(fabs(T[i].ppm) > 10 || sim.least > 2700); /* below that, live, some 25 refreshes a minute repeated a picture */
             CHECK(T[i].stays ? sim.said[N3_LCD_LOCKED] > 800 * S && !sim.said[N3_LCD_DRIFTS] : sim.said[N3_LCD_DRIFTS] > 700 * S);
         }
     }
@@ -1084,6 +1085,112 @@ static void test_first_lock_and_new_cameras(void)
     camera.busy_us = 3500;
     session(steady, 200, 0);
     CHECK(sim.changes == 2);
+    memset(&camera, 0, sizeof camera);
+    with_regs = 0;
+}
+
+/* The picture is gone for lost_s from lost_from on, s of the session, about when the first lock is due. What else happens then: */
+static enum { ONLY_LOST, OTHER_CHANNEL, OTHER_CAMERA, MENU_INSTEAD, PAL_INSTEAD } in_loss; /* OTHER_CAMERA: on the same channel */
+static double lost_from, lost_s;
+static int loss_mode = 1;
+static sim_input loss_at_first_lock(uint64_t at)
+{
+    const double t = (double)(at - 100 * S) / 1e6;
+    const int in = t >= lost_from && t < lost_from + lost_s, after = t >= lost_from + lost_s;
+    const int field = !in || in_loss == MENU_INSTEAD ? 1 : in_loss == PAL_INSTEAD ? 2 : 0;
+    const int other = after && (in_loss == OTHER_CHANNEL || in_loss == OTHER_CAMERA);
+    if (field == 2 && t > lost_from + 0.1) CHECK(sim_stock()); /* no change in front of it */
+    return (sim_input){ loss_mode, field, other ? 15000 : 9000, (in || after) && in_loss == OTHER_CHANNEL, in && in_loss == MENU_INSTEAD };
+}
+/* How much later the first lock comes, s, when the loss begins `from` s after the moment it comes at without one. */
+static double first_lock_later(double from, double length, uint64_t seconds)
+{
+    lost_from = 1000;
+    session(loss_at_first_lock, 30, 0);
+    const double due = (double)(sim.first_lock - 100 * S) / 1e6;
+    lost_from = due + from;
+    lost_s = length;
+    session(loss_at_first_lock, seconds, 0);
+    return sim.first_lock ? (double)(sim.first_lock - 100 * S) / 1e6 - due : 1e9;
+}
+static int first_wait_fits(void) { return standard_wait > N3_LCD_TARGET_FIRST - 700 && standard_wait < N3_LCD_TARGET_FIRST + 300; }
+static void test_first_lock_in_a_loss(void)
+{
+    for (with_regs = 0; with_regs < 2; with_regs++) {
+        srand(8);
+        camera.jitter = 600;
+        camera.ppm = -8.5;
+        in_loss = ONLY_LOST;             /* live a first lock took 32 s: 21 pictures were missing about when it was due */
+        for (double from = -0.8; from < 0.05; from += 0.05) CHECK(first_lock_later(from, 0.35, 30) < 0.8 && sim.changes == 2 && first_wait_fits());
+        for (double from = -2.3; from < -0.2; from += 0.3) CHECK(first_lock_later(from, 2.5, 30) < 2.8 && sim.changes == 2 && first_wait_fits());
+        CHECK(first_lock_later(-3.4, 3.6, 40) > 15 && sim.changes == 2 && first_wait_fits()); /* maybe another camera by then: measured again */
+        in_loss = OTHER_CHANNEL;         /* nor counted from the last fields before a channel change */
+        CHECK(first_lock_later(-0.4, 0.35, 30) > 2 && sim.changes == 2 && first_wait_fits());
+        in_loss = OTHER_CAMERA;          /* nobody says so: a wrong lock, corrected after 10 s */
+        CHECK(first_lock_later(-0.4, 0.35, 45) < 0.8 && sim.changes == 4 && standard_wait > N3_LCD_PHASE_MIN && sim.out_of_range < 13 * S);
+        in_loss = MENU_INSTEAD;
+        CHECK(first_lock_later(-0.4, 0.4, 30) < 0.8 && sim.changes == 2);
+        in_loss = PAL_INSTEAD;
+        CHECK(first_lock_later(-0.4, 0.6, 30) > 0.15 && sim.changes == 2);
+        in_loss = ONLY_LOST;             /* and with early rows */
+        loss_mode = 3;
+        early_us = -2800;
+        early_from = -4300;
+        early_to = -1000;
+        for (double from = -0.5; from < 0; from += 0.1) CHECK(first_lock_later(from, 0.35, 30) < 0.8 && sim.changes == 2 && early_wait > -3400 && early_wait < -2300);
+        early_us = early_from = early_to = 0;
+        loss_mode = 1;
+    }
+    memset(&camera, 0, sizeof camera);
+    with_regs = 0;
+}
+
+/* The picture is there for 0.8 of every 2 s: the locks are counted, and no 9 s without a loss ever show that one was right. */
+static unsigned back_shown, back_hidden; /* corrections with the picture on, and in a loss */
+static int was_stock;
+static sim_input mostly_lost(uint64_t at)
+{
+    const int stock = sim_stock(), ends = sim.end - at < S / 10 || at >= sim.end;
+    if (stock && !was_stock && !ends) *(at - sim.last_picture < 250000 ? &back_shown : &back_hidden) += 1;
+    was_stock = stock;
+    return (sim_input){ 1, at % (2 * S) < 800000, begin_at, 0, 0 };
+}
+/* The menu is open for the last 5 s before the first lock is due, and closed again at menu_to. */
+static double menu_from, menu_to;
+static sim_input menu_before_lock(uint64_t at)
+{
+    const double t = (double)(at - 100 * S) / 1e6;
+    return (sim_input){ 1, 1, 9000, 0, t >= menu_from && t < menu_to };
+}
+static void test_counted_locks(void)
+{
+    with_regs = 1;
+    srand(10);
+    camera.jitter = 600;
+    camera.ppm = -8.5;
+    disk_us = 60000;                 /* a slower one makes the change when the picture is back */
+    back_shown = back_hidden = 0;
+    for (int i = 0; i < 20; i++) {
+        begin_at = i * 834;
+        was_stock = 1;
+        session(mostly_lost, 300, 0);
+        CHECK(sim.shm.drift_known && sim.changes == 4 && sim.least > 2700);
+    }
+    printf("counted locks: %u corrections in a loss, %u with the picture on\n", back_hidden, back_shown);
+    CHECK(back_hidden >= 20 && !back_shown);
+    menu_from = menu_to = 1000;
+    session(menu_before_lock, 30, 0);
+    const double due = (double)(sim.first_lock - 100 * S) / 1e6;
+    for (int slow = 0; slow < 2; slow++) {  /* no phase from before the wait for the disk */
+        disk_us = slow ? 1500000 : 500000;
+        for (double to = -2.5; to < 0.55; to += 0.1) {
+            menu_from = due - 5;
+            menu_to = due + to;
+            session(menu_before_lock, 60, 0);
+            CHECK(sim.changes == 2 && sim.least > 3600 && !sim.out_of_range);
+        }
+    }
+    disk_us = 500000;
     memset(&camera, 0, sizeof camera);
     with_regs = 0;
 }
@@ -1883,6 +1990,8 @@ int main(void)
     test_phase_error();
     test_drift();
     test_first_lock_and_new_cameras();
+    test_first_lock_in_a_loss();
+    test_counted_locks();
     test_correction_in_a_loss();
     test_short_losses_and_other_line_counts();
     test_menu_and_limits();

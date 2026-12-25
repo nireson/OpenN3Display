@@ -6,8 +6,9 @@ NTSC cameras, 20 to 24 December 2026, unless a line says otherwise. **Live PAL v
 diary is in the history of this file (pull request 57, commit `8c9f919`).
 
 **There is no Low Latency Mode any more.** What it did for the LCD is now the normal way of working for every steady NTSC picture, with
-the picture settings the user chose. `[OFFLINE]` **This normal way has not run on goggles yet, not once.** The `[LIVE]` numbers on this page
-come from its parts and from the old modes *Standard* and *Ultra*, which a bench file still starts ([below](#for-the-bench)).
+the picture settings the user chose. `[LIVE]` **This normal way first ran on goggles on 2026-12-25**: six runs of 1 to 4 minutes, started from the
+PC over USB, NTSC, one camera, Quad at 10 MHz, and Quad and Dual at 20 MHz. Still open: a session from the menu, a picture that really breaks up, PAL. `[LIVE]` numbers without that
+date come from its parts and from the old modes *Standard* and *Ultra*, which a bench file still starts ([below](#for-the-bench)).
 
 Labels as in [ENGINEERING_PLAYBOOK §1](ENGINEERING_PLAYBOOK.md): `[LIVE]` seen on the goggles, `[OFFLINE]` tested on a PC, `[MODEL]`
 simulated or calculated, `[ASSUMPTION]` not checked. Unless a line says otherwise, `[LIVE]` here means started from the PC over
@@ -23,7 +24,7 @@ Read the numbers with these boundaries in mind:
 
 ## What runs
 
-There is nothing to choose. All of it `[OFFLINE]`:
+There is nothing to choose. The NTSC column ran on goggles on 2026-12-25 `[LIVE]`, the rest is `[OFFLINE]`:
 
 | | Steady NTSC | PAL, or a standard not known yet |
 | --- | --- | --- |
@@ -98,15 +99,22 @@ same 148.5 MHz pixel clock, the LCD runs at exactly 60000/1001 Hz and the wait s
 
 The rate alone is not enough: a first test at 59.939 Hz without a chosen phase had a *longer* median wait (12.15 ms). So the watcher (`n3_lcd_phase.h`)
 measures the phase over 0.6 s, waits at 60 Hz, where it moves by 1 ms a second, until a push will come 4.5 ms before its VSYNC, and then changes the timing.
-The first lock therefore takes up to about 17 s. `[OFFLINE]` from here to the end of this section, on a simulated display:
+The first lock therefore takes up to about 17 s. The moment for it is half a second long. `[LIVE]` In one of six starts on 2026-12-25 it took 32 s: some 20 pictures were missing at about
+that moment (it matches in time, not proven), and the watcher waited for the next one. Now it counts on from its last look when the phase cannot be measured, as it does after a correction, for at most 3 s without a
+picture. `[OFFLINE]` No loss of up to 2.5 s cost a round any more. The price: another camera on the same channel that takes over within such a loss gets a wrong phase more often. That is corrected after about 10 s. The first phase measured in such a
+lock tells: within 0.5 ms of the count it was right, and the lock is treated like a measured one.
+`[OFFLINE]` from here to the end of this section, on a simulated display:
 
 - **The camera's clock drifts against the LCD's.** The owner's camera does by about -8.5 ppm `[LIVE]`, that is 0.5 ms a minute: the VSYNC comes nearer. The watcher measures this in the lock.
   Later locks start 3.3 ms before the VSYNC plus what the drift takes in five minutes, 8.4 ms at most.
-- **Lower limit 2.7 ms.** A push needs 1.25 ms before its VSYNC; the rest is for late ones. The upper limit follows the drift.
+- **Lower limit 2.9 ms**, 2.7 until 2026-12-25. A push needs 1.25 ms before its VSYNC; the rest is for late ones. The upper limit follows the drift.
+  `[LIVE]` Pictures missed in the reports of 2 s in step, all six runs of that day: 26 in 302 from 3.5 ms on, 13 in 76 from 3.0 to 3.5, 17 in 26 below 3.0, all 17 in one run. The one correction seen came at a mean of 2.54 ms, because a single
+  reading back in the range starts the 6 s anew. `[MODEL]` With 2.9 it comes at about 2.75: some 30 % fewer missed pictures in a flight of 5 minutes, for 0.2 ms more delay on average (0.3 at -7 ppm). A limit of 3.0 is too near to the target
+  of 3.3 for a camera without drift: a lock may begin 0.4 ms below it.
 - **A correction** is two changes, back to 60 Hz and a new lock. It comes when the phase was outside for 6 s, and at least 60 s after a lock if the drift explains it, 120 s if
   not, 10 s with another camera. A signal that breaks for less than 3 s now and then does not hold it up. When one is due within two minutes and the picture is gone for 0.5 to 3 s,
   the change back to 60 Hz is made then, unseen. The new lock follows up to some 17 s later, with the picture on.
-- **At the lower limit the lock is about as good as 60 Hz, not better** `[MODEL]`: some pushes later than the 95th percentile still miss, near the transmitter about 1.6 % of all at 2.7 ms, 0.4 % at 3.3
+- **Just before a correction the lock is about as good as 60 Hz, not better** `[MODEL]`: some pushes later than the 95th percentile still miss, near the transmitter about 1.6 % of all at 2.7 ms, 0.4 % at 3.3
   and 0.07 % at 4.2; weak 3.9, 2.0 and 1.0 %.
 - **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change. That is known after 20 s in step.
 - **A camera that sends 262 or 263 lines a field** (about 1900 ppm off) is known after 4 s in step. It may be there for a moment only, at a switch between two cameras, so the watcher tries again a
@@ -123,9 +131,9 @@ not predict a flight.
 
 | Camera, ppm | Changes | Out of step in all | Least mean push to VSYNC | Pushes that missed their refresh |
 | ---: | ---: | ---: | ---: | ---: |
-| -50 | 2, then 60 Hz | 855 s | 2.32 ms | 25 of 2623 |
-| -30 | 10 | 47 s | 2.38 ms | 161 of 51061 |
-| -9 | 6 | 33 s | 2.60 ms | 206 of 51917 |
+| -50 | 2, then 60 Hz | 858 s | 2.47 ms | 19 of 2445 |
+| -30 | 10 | 54 s | 2.64 ms | 143 of 50678 |
+| -9 | 6 | 33 s | 2.75 ms | 159 of 51911 |
 | 0 | 2 | 8 s | 4.56 ms | 0 of 53432 |
 | +9 | 6 | 15 s | 3.36 ms | 34 of 53004 |
 | +30 | 10 | 31 s | 3.25 ms | 22 of 52061 |
@@ -315,10 +323,10 @@ The difference, 4.5 ms, has an error of about 5 ms. **Off was not counted in thi
 
 ## Not tested, or open
 
-- **Everything under "What runs", "When the lock does harm" and "After a crash" on goggles.** The list: [AGENT_KT §7.2](AGENT_KT.md), item 12.
+- **Everything under "When the lock does harm" and "After a crash" on goggles, and "What runs" beyond the six runs of 2026-12-25.** The list: [AGENT_KT §7.2](AGENT_KT.md), item 12.
 - Live PAL. Its strips and I/Q cut points ran on synthetic signals only.
 - More than one N3, and more than one camera's drift. The register words and the DSI version are from a single unit.
-- More changes a session than before. No correction for drift has been seen on goggles yet: the runs ended before one was due.
+- More changes a session than before. One correction for drift has been seen on goggles (2026-12-25, after 3 minutes, in step again after 12 s), with the lower limit of 2.7 ms.
 - Heat and battery with the LCD in step for a whole flight.
 - **The phases for early rows and `fast_lock`:** never on goggles.
 
@@ -344,7 +352,7 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 `exp_race` (`n3_vsync.h`) works only with `no_lcd_step` or `old_latency_mode` 0. `exp_di_par` and `exp_ll_adaptive` are gone: what they did is normal now.
 `set-low-latency 0` in `analog.cmd` is the normal way, `1` the old BOB without filters, so an older renderer still works.
 
-A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this form has not run on goggles; the numbers are made up):
+A line every 2 s in the renderer's log says what the LCD does (`[LIVE]` in this form since 2026-12-25; the numbers here are made up):
 
 `state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 vsync_late_us=60 lat_p99_us=2100 ant=QUAD ants=QUAD4R load=62%`
 
