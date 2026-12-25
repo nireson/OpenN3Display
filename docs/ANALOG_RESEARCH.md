@@ -3238,7 +3238,7 @@ On goggles since 2026-12-24, §46.2. Branch `test/release-candidate`. The mode i
 | `iq_cut_at_need` with the look-ahead of `n3_iq_dc.h` | Unchanged. The loop cuts again when the detector held the awaited sample back. No wait ran out and no byte changed, NTSC and PAL, detector on and off (`test_iq_need_cut.py`, now on Windows too) |
 | Quad runs as Dual in Low Latency | Taken out again on 2026-12-24: Quad stays on ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md)). In the runs of §46.2 it was so, only at 10 MHz. At 20 MHz Dual is the same request as Quad, so there the change would only have given it a wrong name |
 | `exp_di_par` with `cfg.rows_done` | The last rows are copied by the thread that finished them: a second parallel job inside the first would have locked up |
-| Row cap of the decoder's own thread (§41) | Not used in the last strip of Low Latency: its threads take single rows until none are left, so a late helper costs less time. Matters only at 20 MHz with several antennas |
+| Row cap of the decoder's own thread (§41) | Not used in the last strip of Low Latency: its threads take single rows until none are left, so a late helper costs less time. Since 2026-12-24 this applies in Low Latency at 10 and 20 MHz in every antenna mode on the four-chain ring; live only at 20 MHz with four antennas |
 | LCD watcher | Changed: with the mode Off it writes nothing, and the link's interrupt stays off while the link fails |
 | Ultra after a change from an NTSC to a PAL drone | Changed: only NTSC fields wait at row 560 for the early start. PAL ones did too, for up to 45 s, and were shown later |
 
@@ -3303,3 +3303,5 @@ starts refused before, 0 of 60 after; a real second start is still refused, afte
   `[OFFLINE]` On the times of the owner's clip: speed 0.998 at 20, 26 and 31 ms a picture, with 39, 32 and 28 pictures/s shown. `Replay:` lines give speed and decode time. **Not yet run on the goggles.** Smooth replay needs the hardware decoder.
 
 Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner_test_2026-12-24` (`FIXLIST.md`, `study.json`; the recording is private).
+
+`[OFFLINE]` **First round of fixes, joined on 2026-12-24** (branch `feat/round1`): Quad kept in Low Latency, Quad's detector in every antenna mode, 20 MHz on the selected antennas, the menu's status texts, kept logs, replay and recorder. Whole test suite: 1,660 passed, 4 skipped (they need Linux; one group checks that the recorder's shared rows give the same bytes). Radio hook `418c1975`, 23,705 of 24,576 B. **Nothing of it has run on goggles.**

@@ -73,7 +73,7 @@ grep ' /vendor ' /proc/mounts
      - Healthy lock: `59.4–60.0 FPS`, `hsync=100%`, `holes` flat or 0, `conc=0%`, `dec_us ~6.5 ms`.
      - Note `analog.cmd` accepts runtime commands (`set-preset 0|1`, `set-auto-level 0|1`, `readmem 712070a0 8` for L1C `0xc001` produced/consumed counters).
    - **Remember known bench limits (`docs/ANALOG_RESEARCH.md` §18, §20.3):**
-     - `bw=4` (10 MHz) is default and stable across cold starts; live switching to `bw=5` (20 MHz) stalled L1C `0xc001` ~1 in 3–5 switches and was removed. `set-bw` only picks the next start; the shipped hooks run 20 MHz (`docs/ANALOG_RESEARCH.md` §39.4, §42; several antennas there are opt-in, checklist in `docs/AGENT_KT.md` §7.2 item 8).
+     - `bw=4` (10 MHz) is default and stable across cold starts; live switching to `bw=5` (20 MHz) stalled L1C `0xc001` ~1 in 3–5 switches and was removed. `set-bw` only picks the next start; the shipped hooks run 20 MHz (`docs/ANALOG_RESEARCH.md` §39.4, §42; the selected antennas run there, the file `no_bw5_multi` puts one antenna back; checklist in `docs/AGENT_KT.md` §7.2 item 10).
      - Keep `N3_FAST_GAIN_BENCH` disabled and `shadd16` enabled. The DC tracker is on by default with the shipped hook (`dcfit=1` in `[perf]`); never turn it on with an older `s2_ap_hook.bin` (`docs/ANALOG_RESEARCH.md` §33.7).
 
 ## 4. Mandatory End-of-Session Stock Restore & Verification

@@ -253,7 +253,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 | Version | `0.6.2` (`pyproject.toml`, `src/openn3display/__init__.py`) |
 | Radio hooks | `s2_ap_hook.bin` 24,549 / 24,576 B ITCM, `s2_cp_hook_n3.bin` 6,904 / 6,912 B, both RAM-only |
 | Antenna default | `QUAD4R` at 10 MHz: coherent 4-antenna MRC on the CP, int8 I/Q to the A55 (`ANT_DEFAULT = ANT_QUAD`, ANALOG_RESEARCH §39.1). Falls back to `DUAL` without `ODJI_CAP_QUAD`, and to one antenna after repeated rate refusals (§39.3) |
-| Bandwidth | 10 MHz default. 20 MHz from **Settings > Receiver > Bandwidth**, next start, one antenna, pair-averaged (§39.4). Several antennas there: opt-in on `dev`, not in v0.6.2 (§42) |
+| Bandwidth | 10 MHz default. 20 MHz from **Settings > Receiver > Bandwidth**, next start, one antenna, pair-averaged (§39.4). Not in v0.6.2: the selected antennas run there, the file `no_bw5_multi` puts one antenna back (§45.1) |
 | Picture defaults | `sat=100`, `weak_adapt=1`, `chroma_smooth=0`, despiker `DSP_MIN=0.14f` / `DSP_RUN=4`, single-line burst clamp on (§39.5) |
 | Goggles UI | Barlow font (OFL-1.1), tile menu, status corners (ANALOG_RESEARCH §38) |
 | Live 4-mode matrix | 10 MHz QUAD4R / DUAL / AUTO and 20 MHz AUTO: 60.0 fps, `hsync=100%`, `ovr=0`, `rtdrop=0` (A1 5865 MHz, §39.6) |
@@ -333,7 +333,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **A refusal at 20 MHz**, if one ever comes: the log gives its rate and a retune cures it without a radio reset. None has come so far.
    - [ ] **Started from the goggles menu:** such a session runs the `/vendor/odji_*` programs with the hooks from `/data`, so it needs the native menu installed again from this branch (writes `/vendor`, ask the owner). Until then do not start Analog from the menu while the new hooks are on: the old daemon would run with them.
    - [ ] PAL, a start in black and white, recording: test, or list them as not tested.
-   - [ ] **Before the opt-in files go:** Quad at 20 MHz loses to Auto at 20 MHz in none of those cases.
+   - [ ] **Before a release:** Quad at 20 MHz loses to Auto at 20 MHz in none of those cases. Otherwise 20 MHz ships with one antenna (what `no_bw5_multi` does).
 11. **Release candidate: the repaired QUAD as the normal QUAD** (ANALOG_RESEARCH §45, §46), branch `test/release-candidate`. On goggles on 2026-12-24, results §46.2. It joins items 7 to 10 and pull request 57; one plan with commands and pass values: `goggles_run/README.md` in `C:\Development\OpenN3Display-bw20-research-2026-12` (not in git). **Rule: QUAD at least as good as DUAL on strong, weak and moving signals, and 10 minutes at 60 shown frames.** DUAL does not become the default instead.
    - [x] First run: QUAD, DUAL and AUTO at 10 MHz, a minute each: at least 59 shown frames, no lost data.
    - [x] 10 minutes of QUAD on a strong signal, and about 6 on a weak one (the measurement ended early).
@@ -349,3 +349,6 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] A change to another channel with a camera on it: `recalibrating` some 9 s later, or none if its phase fits.
    - [ ] Ultra on a signal too weak to measure a phase: Standard locks by counting (simulated display only so far).
    - [ ] A PAL camera: Standard and Ultra at 50.0 fps, the LCD stays at 60 Hz and no `LCDPHASE locked`.
+   - [ ] Quad and Dual at 10 MHz in Standard and in Ultra (commands: `goggles_run/README_round1.md` part 1, same folder as item 11): `lat_us` p50 of Quad at most 0.3 ms above Dual, `early` at least 90 %, `late` near 0. The 2 ms allowed between fields (`BEAM_JITTER_US`) was never measured on the four-chain ring, which Dual now uses too.
+   - [ ] MP4 recording with Quad in Standard and in Ultra: `lost=0`, `rtdrop` and shown frames as without recording.
+   - [ ] The Low Latency tile's texts, the `state:` line, and `old_logs` after a start over USB and one from the goggles' menu.
