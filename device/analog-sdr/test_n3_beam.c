@@ -382,8 +382,181 @@ static void test_field_kind(void)
     CHECK(beam_can_send(240, 1) && !beam_can_send(240, 0) && !beam_can_send(480, 0) && !beam_can_send(288, 1));
 }
 
+/* ---- early rows ---- */
+#define PERIOD 16683u
+/* Field n ends here; the LCD is `after` us behind it. The first rows are there `ahead` us before the VSYNC. */
+static uint64_t e_end(uint32_t n) { return T0 + n * (uint64_t)PERIOD; }
+static int e_after, e_ahead = 3500;
+
+static early_reason e_step(early_state *e, uint32_t n, int off, int held)
+{
+    uint64_t v;
+    const uint64_t shown = e_end(n) + (uint64_t)(int64_t)e_after, now = shown - (uint64_t)e_ahead;
+    const early_reason r = early_decide(e, n, now, shown - 3u * PERIOD, held, &v);
+    if (r == EARLY_GO) CHECK(v > shown - 1500 && v < shown + 1500 && e->sent == n);
+    early_field(e, n, 1, e_end(n) + (uint64_t)(int64_t)off);
+    return r;
+}
+
+static uint32_t e_start(early_state *e, int level)
+{
+    memset(e, 0, sizeof *e);
+    e->level = level;
+    e_after = early_levels[level].vsync_us;
+    e_ahead = 3500;
+    uint32_t n = 1;
+    while (e_step(e, n, 0, 1) != EARLY_GO) { CHECK(n < 10); n++; }
+    CHECK(n == 2 + EARLY_STEADY);                     /* the first starts the clock */
+    return n + 1;
+}
+
+static void test_early_signal(void)
+{
+    for (int level = 1; level <= 3; level++) {
+        early_state e;
+        uint32_t n = e_start(&e, level);
+        /* poor fields: each alone ends at another time. All the others go out early, and so does it. */
+        for (int every = 100; every >= 10; every -= 45)
+            for (int i = 0; i < 400; i++, n++) CHECK(e_step(&e, n, i % every == 5 ? 5000 : i % 7 * 100, 1) == EARLY_GO);
+        /* two in a row are a loss of samples */
+        CHECK(e_step(&e, n, 5000, 1) == EARLY_GO && e_step(&e, n + 1, 5000, 1) == EARLY_GO);
+        n += 2;
+        CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+        n++;
+        for (int i = 0; e_step(&e, n, 0, 1) != EARLY_GO; i++, n++) CHECK(i < 8);
+        n++;
+        /* a field that never came */
+        n++;
+        CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+        n++;
+        for (int i = 0; e_step(&e, n, 0, 1) != EARLY_GO; i++, n++) CHECK(i < 8);
+        n++;
+        /* PAL, and another channel */
+        early_field(&e, n, 0, e_end(n));
+        n++;
+        CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+        n = e_start(&e, level);
+        early_restart(&e);
+        CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+    }
+}
+
+static void test_early_lcd(void)
+{
+    for (int level = 1; level <= 3; level++) {
+        early_state e;
+        uint64_t v;
+        uint32_t n = e_start(&e, level);
+        /* the phase of complete frames, and one the watcher still has to correct */
+        e_after = 5200;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_PHASE && !e.in_phase);
+        e_after = early_levels[level].least_us - EARLY_BELOW_US + 50;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_GO && e.in_phase);
+        e_after = early_levels[level].least_us - EARLY_BELOW_US - 50;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_PHASE);
+        e_after = early_levels[level].most_us + EARLY_ABOVE_US + 50;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_PHASE);
+        e_after = early_levels[level].vsync_us;
+        CHECK(early_decide(&e, n, e_end(n), 0, 1, &v) == EARLY_PHASE && !v && !e.in_phase); /* at 60 Hz */
+        early_field(&e, n, 1, e_end(n));
+        n++;
+        /* the push has to reach its VSYNC */
+        e_ahead = (int)BEAM_LATCH_US;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_GO);
+        e_ahead = (int)BEAM_LATCH_US - 1;
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_MARGIN);
+        e_ahead = 3500;
+        /* one may take the place of the waiting one, not the next again */
+        CHECK(e_step(&e, n++, 0, 2) == EARLY_GO && e_step(&e, n++, 0, 2) == EARLY_QUEUE);
+        CHECK(e_step(&e, n++, 0, 1) == EARLY_GO && e_step(&e, n++, 0, 3) == EARLY_QUEUE);
+        /* complete before it could be decided: counts as not early, once */
+        const uint32_t fields = e.fields, late = e.count[EARLY_MARGIN];
+        early_field(&e, n, 1, e_end(n));
+        CHECK(e.fields == fields + 1 && e.count[EARLY_MARGIN] == late + 1);
+    }
+}
+
+static void test_early_rows_of(void)
+{
+    early_state e = { .level = 3 };
+    const uint64_t v = T0;
+    CHECK(early_scan(v, 0) == v && early_scan(v, 1155) == v + PERIOD);
+    CHECK(early_old_at(&e, v, 540) == early_scan(v, 540) - 800);
+    early_drawn(&e, v, 100, 116, early_scan(v, 100) - 700);
+    CHECK(e.left_us == 700 && !e.torn);
+    early_drawn(&e, v, 116, 132, early_scan(v, 120));                /* 116 to 119 were passed */
+    CHECK(e.torn == 4 && e.left_us < 0);
+    CHECK(!early_hold_until(&e, v, 1000));
+    e.hold = 100;
+    CHECK(!early_hold_until(&e, v, EARLY_HOLD_FROM - 1) && early_hold_until(&e, v, 800) == early_scan(v, 700));
+    CHECK(early_old_at(&e, v, 800) > early_scan(v, 1155) && early_old_at(&e, v, 600) < early_scan(v, 600));
+}
+
+static int e_report(early_state *e, uint32_t early_share, uint32_t repeats, int good)
+{
+    e->fields = 120;
+    e->early = 120 * early_share / 100;
+    return early_report(e, 1, 120, repeats, good);
+}
+
+static void test_early_weak(void)
+{
+    static const uint32_t limit[4] = { 0, 85, 65, 40 };
+    for (int level = 1; level <= 3; level++) {
+        early_state e = { .level = level };
+        for (int i = 0; i < 50; i++) CHECK(!e_report(&e, limit[level], 2, 1));
+        for (int i = 0; i < 4; i++) CHECK(!e_report(&e, limit[level] - 2, 0, 1));
+        CHECK(!e_report(&e, 100, 0, 1) && !e.low);                   /* 8 s are not 10 */
+        for (int i = 0; i < 4; i++) CHECK(!e_report(&e, limit[level] - 2, 0, 0));
+        CHECK(e_report(&e, limit[level] - 2, 0, 0) && e.whole && e.moves == 1);
+        /* back after 3 good minutes in a row, and only unseen */
+        early_back(&e, 1);
+        CHECK(e.whole);
+        for (int i = 0; i < 89; i++) CHECK(!early_report(&e, 1, 120, 0, 1));
+        CHECK(!early_report(&e, 1, 120, 0, 0));
+        for (int i = 0; i < 89; i++) CHECK(!early_report(&e, 1, 120, 0, 1));
+        early_back(&e, 1);
+        CHECK(e.whole);
+        early_report(&e, 1, 120, 0, 1);
+        early_back(&e, 0);
+        CHECK(e.whole);
+        early_back(&e, 1);
+        CHECK(!e.whole);
+        /* never a second time */
+        for (int i = 0; i < 50; i++) CHECK(!e_report(&e, 0, 50, 0));
+        CHECK(!e.whole && e.moves == 1 && !early_give_way(&e));
+    }
+    /* repeated pictures: more than complete frames had */
+    early_state e = { .level = 2 };
+    for (int i = 0; i < 4; i++) CHECK(!e_report(&e, 100, 6, 1));
+    CHECK(e_report(&e, 100, 6, 1));
+    memset(&e, 0, sizeof e);
+    e.level = 2;
+    for (int i = 0; i < 6; i++) CHECK(!early_report(&e, 1, 120, 10, 1)); /* the menu was open, no early field: 8 % */
+    for (int i = 0; i < 20; i++) CHECK(!e_report(&e, 100, 8, 1));
+    for (int i = 0; i < 4; i++) CHECK(!e_report(&e, 100, 12, 1));
+    CHECK(e_report(&e, 100, 12, 1));
+    memset(&e, 0, sizeof e);
+    CHECK(!early_report(&e, 1, 120, 100, 1) && !early_give_way(&e)); /* without the file */
+}
+
+static void test_early_number(void)
+{
+    static const struct { const char *text; int v; } C[] = {
+        { "1", 1 }, { "2\n", 2 }, { " 3\r\n", 3 }, { "0", 0 }, { "4", 0 }, { "", 0 }, { "\n", 0 }, { "3 1", 0 }, { "3x", 0 },
+        { "-1", 0 }, { "03", 0 }, { "33", 0 }, { "on", 0 }, { "9999999999", 0 } };
+    for (unsigned i = 0; i < sizeof C / sizeof *C; i++) CHECK(early_number(C[i].text, (int)strlen(C[i].text), 1, 3) == C[i].v);
+    CHECK(early_number("20", 2, 20, 400) == 20 && early_number("400\n", 4, 20, 400) == 400);
+    CHECK(!early_number("19", 2, 20, 400) && !early_number("401", 3, 20, 400));
+}
+
 int main(void)
 {
+    test_early_signal();
+    test_early_lcd();
+    test_early_rows_of();
+    test_early_weak();
+    test_early_number();
     test_entry();
     test_field_kind();
     test_arrival();

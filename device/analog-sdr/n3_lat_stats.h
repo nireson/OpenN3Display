@@ -175,6 +175,21 @@ static inline void n3_miss_push(n3_miss *m, uint64_t pushed, uint64_t ended, int
     m->fields++;
 }
 
+/* The same for a field that went out before it was complete (n3_beam.h). It says nothing about the usual time. */
+static inline void n3_miss_early(n3_miss *m, uint64_t pushed, uint64_t ended)
+{
+    if (!ended || ended - pushed > 100000u) { m->shown = -1; return; }
+    const int next = m->shown >= 0 && m->period > N3_MISS_IN_STEP_US && ended - m->ended < N3_MISS_NEXT_US;
+    m->ended = ended;
+    if (m->edges < N3_MISS_SURE) { m->shown = -1; return; }
+    const int64_t is = n3_miss_refresh(m, (double)pushed);
+    if (next) {
+        if (is > m->shown + 1) m->missed += (uint32_t)(is - m->shown - 1);
+        m->fields++;
+    }
+    if (is > m->shown) m->shown = is;
+}
+
 /* Give the LCD's 60 Hz back when the lock does harm. Cautious, since that costs a timing change and holds until the next
  * channel: only after N3_GIVE_UP_REPORTS reports in a row (10 s) with the LCD in step in which
  *   - every one missed 1 refresh in 20, all together 1 in 10, and twice what 60 Hz would miss: with the LCD drifting through
