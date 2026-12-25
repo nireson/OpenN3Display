@@ -1488,6 +1488,20 @@ static sim_input counted_loss(uint64_t at)
     if (t_s(at) == 30) first_delayed = sim.delayed;
     return early_us ? early_loss(at) : one_loss(at);
 }
+/* The live picture gives way to a clip, at once or a moment later: that is a picture too. */
+static unsigned clip_later;
+static sim_input clip_after(uint64_t at)
+{
+    const uint64_t from = (100 + lost_at) * S;
+    if (at > from + 3 * S && at < from + 20 * S) CHECK(sim_stock());
+    return (sim_input){ early_us ? 3 : 1, at >= from && at < from + clip_later ? 0 : at >= from && at < from + 20 * S ? 2 : 1, 0, 0 };
+}
+static sim_input clip_and_move(uint64_t at)
+{
+    sim_input in = clip_after(at);
+    if (at >= (100 + lost_at) * S + 100000) in.mode = 1; /* and complete frames are wanted meanwhile */
+    return in;
+}
 static sim_input moves_in_losses(uint64_t at)
 {
     const uint64_t t = t_s(at), ms = at < 100 * S ? 0 : (at - 100 * S) / 1000; /* asked for when the renderer has seen the loss */
@@ -1517,6 +1531,14 @@ static void test_fast_in_a_loss(void)
         const unsigned first = first_delayed;
         printf("fast_lock, a loss after %u s, %+.0f ppm: %u restarts in it, then %.0f us\n", T[i].lost_at, T[i].ppm, sim.delayed - first, early_us ? early_wait : standard_wait);
         CHECK(sim.delayed - first == T[i].delayed && sim.longest < 23000);
+    }
+    camera.ppm = -9;                 /* a clip begins when a correction is due: the way back to 60 Hz, without a dark LCD */
+    for (int i = 0; i < 4; i++) {
+        early_us = i ? -2800 : 0;
+        lost_at = i ? 130 : 160;
+        clip_later = i == 3 ? 700000 : 0; /* while the mark is on its way to the disk */
+        session(i == 2 ? clip_and_move : clip_after, 300, 0);
+        CHECK(sim.delayed && sim.delayed <= 3 && sim.longest < 23000);
     }
     camera.ppm = 0;
     for (early_us = -7400; early_us < 3000; early_us += 1500) {

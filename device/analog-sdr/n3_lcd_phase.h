@@ -529,6 +529,13 @@ static int n3_lcd_other_standard(uint64_t at)
     return last >= first + N3_LCD_OTHER_US && at < last + N3_LCD_SAY_GONE_US;
 }
 
+/* A picture of another standard or a clip is shown now. It is a picture too, so nothing is hidden behind the loss of the camera's. */
+static int n3_lcd_other_shown(uint64_t at)
+{
+    const uint64_t last = __atomic_load_n(&n3_lcd->other_at, __ATOMIC_ACQUIRE);
+    return last && at < last + N3_LCD_FRESH_US;
+}
+
 static void n3_lcd_because(int why, uint64_t at)
 {
     if (__atomic_load_n(&n3_lcd->why, __ATOMIC_RELAXED) == why) return;
@@ -843,7 +850,8 @@ static void n3_lcd_control(pid_t owner)
         const char *back = NULL; /* why to go back to 60 Hz now */
         int count = 0;           /* and the next lock may be counted from there */
         int shift = 0;           /* or a delayed restart while there is no picture */
-        const int lost_now = signal_state < 2 && owned && !moved && at <= good + N3_LCD_NEW_US && known_at && at - known_at < N3_LCD_COUNT_AGE_US;
+        const int lost_now = signal_state < 2 && owned && !moved && at <= good + N3_LCD_NEW_US && known_at && at - known_at < N3_LCD_COUNT_AGE_US &&
+                             !n3_lcd_other_shown(at);
         if (owned && stay) {
             back = n3_lcd_why_word[stay];
         } else if (beam != wanted && lost_now && beam != 1 && wanted != 1 && n3_lcd_may_restart(fd, &stock, n3_lcd_known(&tuned))) {
@@ -881,7 +889,7 @@ static void n3_lcd_control(pid_t owner)
         }
         const uint64_t vsync = shift ? n3_lcd_last_vsync(now_us()) : 0;
         /* The disk may have taken its time: not when the picture is there again. */
-        if (shift && vsync && n3_lcd_signal(__atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE), now_us(), 1) < 2) {
+        if (shift && vsync && n3_lcd_signal(__atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE), now_us(), 1) < 2 && !n3_lcd_other_shown(now_us())) {
             /* The last push or end of a field before that VSYNC, as counted: the camera goes on at its pace. */
             const double lag = __atomic_load_n(&n3_lcd->lag, __ATOMIC_ACQUIRE);
             const double event = (double)vsync - known - (drift.known ? drift.ppm * ((double)vsync - (double)known_at) / 1e6 : 0);
