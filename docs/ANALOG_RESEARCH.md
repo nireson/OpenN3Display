@@ -3088,7 +3088,7 @@ A healthy renderer shows 60 with `scale_us` near 2 ms. Its two scaling helpers r
 | Cheaper decoder: despiker skips clean blocks, half-precision row renderer, integer H-sync measurement, vector carrier table | on | 23 to 38 % less work a field. **Same bytes** in 210 fields of emulated ARM with FP16 |
 | Cheaper detector (`sdr/n3_iq_dc.h`): most step fits end early | on | 11 to 14 % fewer cycles. Same bytes in 22.3 million samples. Not a proof: with DC steps every 60 to 300 samples it misses about 1 in 10,000 |
 | `[perf]` `rtd=` and `cpu%=`: decode thread, helper 1, helper 2, I/Q | on | - |
-| `exp_di_par`: deinterlacer on three threads | opt-in | Same bytes |
+| `exp_di_par`: deinterlacer on three threads | opt-in (since §47 normal for NTSC, no file) | Same bytes |
 | `exp_iq_lift`: lifts weak sync tips (§44.4) | opt-in, 10 MHz QUAD only, not with `no_iq_dc` | Refused lines on weak recordings 20 to 16 % and 21 to 14 % |
 | `exp_old_rt`: the old limits | opt-in | For comparison only |
 
@@ -3133,7 +3133,7 @@ Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 
 | Decode thread CPU | - | 53 / 61 % | - | 52 / 57 % |
 
 - **Cause confirmed:** with `exp_old_rt` all 15 drops of the run were in the decode thread, none in the helpers or the I/Q thread.
-- **`exp_di_par` is not needed.** It works (decode thread 51 instead of 61 %, no drops) and stays an option.
+- **`exp_di_par` is not needed.** It works (decode thread 51 instead of 61 %, no drops) and stays an option. (Normal for NTSC since §47: the LCD in step has a deadline for each picture.)
 - **12 minutes of QUAD with cs1:** 59.3 to 60.4 shown frames, sync 100 % in 600 readings, 0 drops, holes, freezes and lost I/Q. The signal was strong, not weak as planned.
 - 14 radio starts (11 new, 3 dev) without a `site=5`. On 2026-12-23 it was 3 of 11 with the new files.
 
@@ -3305,3 +3305,30 @@ starts refused before, 0 of 60 after; a real second start is still refused, afte
 Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner_test_2026-12-24` (`FIXLIST.md`, `study.json`; the recording is private).
 
 `[OFFLINE]` **First round of fixes, joined on 2026-12-24** (branch `feat/round1`): Quad kept in Low Latency, Quad's detector in every antenna mode, 20 MHz on the selected antennas, the menu's status texts, kept logs, replay and recorder. Whole test suite: 1,660 passed, 4 skipped (they need Linux; one group checks that the recorder's shared rows give the same bytes). Radio hook `418c1975`, 23,705 of 24,576 B. **Nothing of it has run on goggles.**
+
+---
+
+## 47. Low latency without a mode (step 1, 2026-12-24)
+
+Branch `feat/always-ll`, on top of the first round of fixes (§46.4). **Nothing of it has run on goggles.** How it works, numbers and switches: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md). What to check: [AGENT_KT §7.2](AGENT_KT.md), item 12.
+
+The owner wants no separate mode. About 10 of the 32 ms from antenna to light in Off were the wait for an LCD out of step `[MODEL]`, and the LCD in step needs none of the other things the mode did to the picture.
+
+| Before | Now |
+|---|---|
+| Off, Standard, Ultra in the menu, four settings locked | One way of working, nothing locked. The bench file `old_latency_mode` starts the old ones |
+| LCD in step only in Standard and Ultra | With every steady NTSC picture |
+| Six strips and early last rows only with BOB and without filters | With the user's deinterlacer and filters, Chroma smooth too |
+| `exp_di_par` | Normal for NTSC |
+| Phase 3.7 ms before the VSYNC, range 2 to 6, a correction after 120 s at the earliest | Target and range follow the measured drift, lower limit 2.7 ms, corrections from 60 s on, cameras over 33 ppm off stay at 60 Hz |
+| Nothing reacted when the lock did harm, or to a dead watcher | Give-up rule, `n3_lcd_check`, marks for a crash, `--lcd-restore` |
+| Saved Quality decoder ignored at the start, tile in the menu | No tile, `set-preset 0` for the bench |
+
+- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms, 366 of 369 windows of 2 s near the transmitter fit, and 137 of 178 on a weak signal.
+- **Why the drift is measured** `[MODEL]`: a camera 30 ppm off left the old range after 57 s, was too late from 82 s on, and a correction was allowed only at 120 s. All drift numbers come from one camera (-8.4 to -8.9 ppm, `[LIVE]`).
+- **Found when the parts were joined** `[OFFLINE]`: the MP4 recorder is the renderer's binary started again, so it took the lock that tells the restore "a renderer or its watcher still runs". A recorder still closing its file after a `SIGKILL` of the renderer and its watcher would have left the LCD at 59.94 Hz. It takes no lock now.
+- **Later, or not at all:** early rows for everyone, a race with the scan, and a fast lock by a delayed restart of the output. Each needs a film first; the last could leave a dark LCD that every check calls healthy.
+
+**Tests** `[OFFLINE]`, Windows, 2026-12-24, all test files on the joined branch: **1,681 passed, 5 skipped** (they need Linux or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. **They have not run on Linux yet**; the CI does that.
+
+Files: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `de634c97`, `n3_analog_launcher.sh` `35ec3008`. The radio hooks are those of the first round (`418c1975`, `540be1be`).

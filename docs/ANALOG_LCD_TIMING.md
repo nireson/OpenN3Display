@@ -1,9 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Analog Low Latency Mode and LCD timing on Goggles N3
+# Low latency and the LCD's timing on Goggles N3
 
-How Low Latency Mode works, why, its limits, and what was measured. One Goggles N3 (`e3t_zv300`, firmware `01.00.0900`),
+How Analog keeps its delay short, why, the limits, and what was measured. One Goggles N3 (`e3t_zv300`, firmware `01.00.0900`),
 NTSC cameras, 20 to 24 December 2026, unless a line says otherwise. **Live PAL video was never tested.** The full bench
 diary is in the history of this file (pull request 57, commit `8c9f919`).
+
+**There is no Low Latency Mode any more.** What it did for the LCD is now the normal way of working for every steady NTSC picture, with
+the picture settings the user chose. `[OFFLINE]` **This normal way has not run on goggles yet, not once.** The `[LIVE]` numbers on this page
+come from its parts and from the old modes *Standard* and *Ultra*, which a bench file still starts ([below](#for-the-bench)).
 
 Labels as in [ENGINEERING_PLAYBOOK §1](ENGINEERING_PLAYBOOK.md): `[LIVE]` seen on the goggles, `[OFFLINE]` tested on a PC, `[MODEL]`
 simulated or calculated, `[ASSUMPTION]` not checked. Unless a line says otherwise, `[LIVE]` here means started from the PC over
@@ -17,50 +21,70 @@ Read the numbers with these boundaries in mind:
 - Results of different sessions were not paired. Compare two schedules against the signal's own field clock: the last
   samples of a field arrive in USB packets about 1 ms apart, so the arrival time itself moves by ±0.6 ms.
 
-## The three modes
+## What runs
 
-Settings > **Low Latency Mode**, saved as `low_latency=0/1/2` in `analog.conf`. Older builds read 2 as 1.
+There is nothing to choose. All of it `[OFFLINE]`:
 
-| | Off (default) | Standard | Ultra |
-| --- | --- | --- | --- |
-| Decoder | the user's settings | HYBRID, BOB | as Standard |
-| Scaling | cubic | bilinear, both directions | as Standard |
-| LCD, stable NTSC | stock 60 Hz | 59.94006 Hz, phase follows the submission | 59.94006 Hz, phase follows the end of the field |
-| Submission to `VIDEO0` | complete field | complete field | upper 560 rows, the others drawn ahead of the LCD scan |
-| NTSC strips, lines | 64/64/64/48 | 64/64/32/32/24/24 | as Standard |
-| Antennas | as selected | as selected | as selected |
-| Locked in the menu | – | Status, Decoder, Streak filter, Chroma smooth | as Standard |
+| | Steady NTSC | PAL, or a standard not known yet |
+| --- | --- | --- |
+| Decoder | HYBRID, with the user's deinterlacer (ADAPTIVE by default) and filters | the same |
+| Strips, lines | 64/64/32/32/24/24, the last strip's rows handed over while it is drawn | four, handed over whole |
+| ADAPTIVE's rows | shared over the decode threads | on the decode thread |
+| Scaling, submission to `VIDEO0` | cubic, complete pictures | the same |
+| LCD | 59.94006 Hz, in step with the camera | stock 60 Hz |
+| Antennas, status line, colour | as set | as set |
 
-- The user's own settings are kept and return with Off. The mode changes between two fields, so the decoder keeps its
-  lock, colour and levels `[LIVE, R1, -47 dB]`: 16 new locks in a test of 21 changes before, 0 now. One of five changes from Ultra to Off
-  still skipped two fields (55 ms), the return of the LCD to 60 Hz.
-- **Quad** stays on since 2026-12-24. Before, it ran as Dual at 10 MHz, because it took about 3 ms more to decode `[LIVE]`, measured with
-  the decoder of that time. At 20 MHz Quad in Standard had 0.13 ms more `lat_us` (median) than Dual at 10 MHz `[LIVE]`. **Quad at 10 MHz in Low Latency has
-  not run on goggles:** it passes with at most 0.3 ms more `lat_us` than Dual and no more late fields. `lat_us` leaves out the time of the I/Q detector.
-- **Filters** `[LIVE]`, in the closing decode / USB to `VIDEO0`, median, strong signal: Streak filter +532 / +938 µs, Mono comb
-  in monochrome +346 / +316 µs, Weak-signal adapt +8 / +8 µs, Chroma smooth within the variation. Chroma smooth
-  finishes strip borders after the render, so the mode skips it. Fades were not compared.
-- PAL gets the decoder and scaler settings of the mode but keeps four strips of 72 lines and the stock LCD timing `[OFFLINE]`.
+- **Back to 60 Hz:** PAL or a replayed clip (after 1 s), no picture for 45 s, a camera that drifts too fast,
+  the give-up rule, or a panel that took a change badly. The picture then runs as before, only not in step.
+- **`analog.conf`:** an old `low_latency=` gives one line in the log and nothing else. A saved `preset=` is not read: Quality (the older decoder, about 36
+  pictures/s) runs only after `set-preset 0` in `analog.cmd`, until the next start. The Decoder tile is gone.
+- **The picture against the old Off** `[OFFLINE]`: not the same bytes, because the line grid is fitted again for each strip. On a clean signal at most 0.0075 % of
+  the bytes are more than two codes off, at CNR 10 dB up to 1.26 %, at 6 dB up to 12 %. Neither is better: 48 cases against the clean picture differ by
+  -0.008 dB PSNR on average, -0.1 dB at worst.
 
-Previews: [main menu](screenshots/analog-low-latency-1.png), [Settings, Off](screenshots/analog-low-latency-2.png),
-[Standard](screenshots/analog-low-latency-3.png), [Ultra](screenshots/analog-low-latency-4.png).
+**What it should bring** `[MODEL]`, calculated from logs, from the antenna to light on the LCD, without the camera and the LCD's response:
 
-## Changes that are on in every mode
+| | Typical |
+| --- | ---: |
+| The old Off with Quad: 4.4 ms computing after the field, then 10.4 ms waiting for the LCD, on average | 32.5 ms |
+| In step | about 24 ms, with Chroma smooth about 25 |
+
+The first lock starts 0.8 ms later than these assume, and the drift moves the wait by a few ms over a lock. A calculation is not a measurement: only a film
+can say what a pilot gets.
+
+## Changes that are on for every picture
 
 Times are `[LIVE]`. "Same bytes" is `[OFFLINE]`.
 
 | Change | Effect | Where |
 | --- | --- | --- |
-| NTSC strips of 64/64/64/48 lines instead of four of 60 | median 3.18 to 2.64 ms from the last samples to `VIDEO0` (bench renderer, BOB). The line grid is refitted after each strip, so about 1 % of the bytes moved by more than two codes | `cvbs.c` `strip_rows` |
-| The three scaler threads share the last rows, and a field is drawn as soon as the renderer wakes | decoded field to `VIDEO0`: p50 -0.17 ms, p95 -0.10 ms (Low Latency). Same bytes | `tail_take` |
+| The three scaler threads share the last rows, and a field is drawn as soon as the renderer wakes | decoded field to `VIDEO0`: p50 -0.17 ms, p95 -0.10 ms (Standard). Same bytes | `tail_take` |
 | The I/Q thread first publishes the sample the decoder waits for | about -0.08 ms at p50 and p95. Same bytes | `iq_cut_at_need` |
 | The interpolated FP16 samples are used again in the comb | USB to `VIDEO0`: median -56 µs, p95 -121 µs. Same bytes; 183,296 B more decoder state. In the merged decoder the lines `hx` of ANALOG_RESEARCH §44 do this | `hx` |
-| The status line's blends are kept between pictures | decoded field to `VIDEO0`, normal mode: p50 -0.54 ms, p95 -0.80 ms. Single slow pictures remain (17.9 ms cached, 13.5 ms uncached). About 700 KB | `n3_ui_cache.h` |
+| The status line's blends are kept between pictures | decoded field to `VIDEO0`: p50 -0.54 ms, p95 -0.80 ms. Single slow pictures remain (17.9 ms cached, 13.5 ms uncached). About 700 KB | `n3_ui_cache.h` |
 
-`[LIVE]` Strips and shared rows together, Off, one 50 s run, old and new in turn every second: p50 4.07 to 3.76 ms and p95 4.86 to
-4.41 ms from the signal's field clock to `VIDEO0`.
+What the filters cost `[LIVE]`, in the closing decode / USB to `VIDEO0`, median, strong signal: Streak filter +532 / +938 µs, Mono comb in monochrome
++346 / +316 µs, Weak-signal adapt +8 / +8 µs, Chroma smooth within the variation. This was with whole last strips. `[OFFLINE]` Chroma smooth finishes a strip's
+borders after the render; its last rows now go out early too, with the same bytes.
 
-## Standard: the LCD in step with the camera
+## The end of the field
+
+The last strip can only start when the field has ended, so a shorter one is ready sooner. 24 lines is the least that three
+threads still share, and the old Ultra's 560 rows need exactly 128 lines, so the first two strips stay at 64.
+
+| Strips, Dual, µs `[LIVE]`, BOB, no filters | Standard: last samples to `VIDEO0` p50 / p95 | Ultra: last samples to lower rows drawn p50 / p95 | Decoding per field |
+| --- | ---: | ---: | ---: |
+| 64/64/64/48 (the old Off) | 2202 / 2432 | 2890 / 3082 | 7163-7302 |
+| **64/64/32/32/24/24** | **1503 / 1707** | **1498 / 1778** | 7380-7484 |
+| 8 of 30 (`exp_strips8`) | 1568 / 1826 | 1860 / 2124 | 7542-7688 |
+
+The rows of the last strip also go to the renderer while the strip is decoded (`cfg.rows_done`, `tail_follow`) `[LIVE]`: 0.37 ms sooner at the
+submission in Standard, with the same bytes. The LCD's phase follows, so this becomes latency.
+`[LIVE]` In Off, 64/64/64/48 instead of four strips of 60, together with the shared last rows: p50 4.07 to 3.76 ms, p95 4.86 to 4.41 ms from the signal's
+field clock to `VIDEO0` (one 50 s run, old and new in turn every second).
+**How long six strips take with ADAPTIVE, all filters and Quad is not measured**, above all at 20 MHz.
+
+## The LCD in step with the camera
 
 The camera sends 59.94 fields/s and the stock LCD runs at 60 Hz, so a finished field waits between 0 and one whole
 refresh, and every 16.5 s a picture is shown twice or left out. With 2145 x 1155 total pixels instead of 2200 x 1125, at the
@@ -71,19 +95,64 @@ same 148.5 MHz pixel clock, the LCD runs at exactly 60000/1001 Hz and the wait s
 | 60 Hz | 7.81 / 15.66 ms |
 | 59.940059 Hz, phase chosen | 2.86 / 4.79 ms |
 
-The rate alone is not enough: a first test at 59.939 Hz without a chosen phase had a *longer* median wait (12.15 ms). So
-`n3_lcd_phase.h` waits at 60 Hz, where the phase moves by 1 ms a second, and changes the timing when a push will come
-3.7 ms before its VSYNC.
+The rate alone is not enough: a first test at 59.939 Hz without a chosen phase had a *longer* median wait (12.15 ms). So the watcher (`n3_lcd_phase.h`)
+measures the phase over 0.6 s, waits at 60 Hz, where it moves by 1 ms a second, until a push will come 4.5 ms before its VSYNC, and then changes the timing.
+The first lock therefore takes up to about 17 s. `[OFFLINE]` from here to the end of this section, on a simulated display:
 
-**With the mode Off nothing of this runs.** `[OFFLINE]` The watcher process looks once, read-only, whether a killed session left
-the other timing behind, and then waits without the display registers mapped. It starts its work with the first field shown in
-Standard or Ultra and keeps looking at the panel's link until Analog ends, also after a change back to Off. (In pull request 57
-itself it masked the link's interrupt and watched the link in every session.)
+- **The camera's clock drifts against the LCD's.** The owner's camera does by about -8.5 ppm `[LIVE]`, that is 0.5 ms a minute: the VSYNC comes nearer. The watcher measures this in the lock.
+  Later locks start 3.3 ms before the VSYNC plus what the drift takes in five minutes, 8.4 ms at most.
+- **Lower limit 2.7 ms.** A push needs 1.25 ms before its VSYNC; the rest is for late ones. The upper limit follows the drift.
+- **A correction** is two changes, back to 60 Hz and a new lock. It comes when the phase was outside for 6 s, and at least 60 s after a lock if the drift explains it, 120 s if
+  not, 10 s with another camera. One that is due within two minutes is made during a loss of picture of 0.5 to 3 s, where nobody sees it.
+- **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change.
+- **At most 40 changes a session.** After that 60 Hz until Analog starts again.
+- **While the menu is open** no phase is judged and no lock begins. Going back to 60 Hz still works.
+- **Display turned off by DJI's side:** the watcher only looks whether it is on again, writes nothing, and locks again afterwards.
 
-A separate process (`n3_lcd_watch`) owns the timing. It only starts from the known stock timing, checks what it wrote,
-and gives 60 Hz back when the mode ends, the signal is gone for 45 s, or the renderer ends or is killed. `[LIVE]` for a
-normal exit, a `SIGKILL` and forced PAL. Phase limits are 2 to 6 ms (Ultra 0 to 7.5 ms). Outside them for 6 s it
-recalibrates, at most every 120 s, or about 9 s after a channel change or more than 3 s without a picture.
+15 minutes with cameras of different clocks `[MODEL]`: jitter ±0.6 ms, one push in 20 up to 2.5 ms late. That share is an `[ASSUMPTION]`, so the last column compares cameras and does
+not predict a flight.
+
+| Camera, ppm | Changes | Out of step in all | Least mean push to VSYNC | Pushes that missed their refresh |
+| ---: | ---: | ---: | ---: | ---: |
+| -50 | 2, then 60 Hz | 855 s | 2.32 ms | 25 of 2623 |
+| -30 | 10 | 47 s | 2.38 ms | 161 of 51091 |
+| -9 | 6 | 33 s | 2.60 ms | 206 of 51947 |
+| 0 | 2 | 8 s | 4.56 ms | 0 of 53462 |
+| +9 | 6 | 15 s | 3.36 ms | 34 of 53034 |
+| +30 | 10 | 31 s | 3.25 ms | 22 of 52091 |
+| +50 | 2, then 60 Hz | 835 s | 4.53 ms | 0 of 3870 |
+
+### When the lock does harm
+
+The renderer counts the refreshes that passed without a new picture because a push came late (`missed=`, `n3_miss` in `n3_lat_stats.h`). It gives the lock up, until the next
+channel change, after five reports in a row (10 s) in step in which either
+
+- every report missed at least 1 refresh in 20, all together 1 in 10, and at least twice what 60 Hz would miss with the same lateness, or
+- `rt_drops` of the receiver rose in every report, at least twice as fast as at 60 Hz. This needs five reports at 60 Hz first, so it cannot fire when the LCD locks in the first 10 s.
+
+`[ASSUMPTION]` The thresholds are chosen, not measured. On a weak signal the pushes scatter: in 32 of 178 windows of 2 s in the logs of a weak session they came more than 2.4 ms after the median
+`[LIVE]`. No phase limit helps there; this rule has to.
+
+### Who gives 60 Hz back
+
+A separate process (`n3_lcd_watch`) owns the timing. It only starts from the known stock timing and checks what it wrote. Until the first steady NTSC field it writes nothing, unless a killed
+session left the other timing behind. With `no_lcd_step` it does not run.
+
+| What ends | 60 Hz comes from | |
+| --- | --- | --- |
+| Analog, normally | the watcher, before the renderer ends | `[LIVE]`, in the old modes |
+| the renderer, killed | the watcher, after at most 0.7 s `[MODEL]` | `[LIVE]`, in the old modes |
+| the watcher, killed | the renderer, with its next 2 s report (`n3_lcd_check`). There are reports only while pictures are shown | `[OFFLINE]` |
+| both | `n3_analog_launcher.sh`, in the stop or the next start: it runs `n3_analog_disp --lcd-restore` (`n3_lcd_restore.h`) | `[OFFLINE]` |
+
+- **One writer at a time.** The renderer and its watcher hold a lock file (`lcd_watch.lock`), and the restore takes it alone. It waits 2 s for both to end, else it leaves the display alone, and it is
+  given up after 3 s, so DJI's UI comes back in any case. After a normal session it only reads.
+- It is skipped with an older renderer in `/vendor`, which does not know the option. Then the timing stays until Analog starts again or the power is off.
+- A watcher that hangs without ending is not noticed.
+
+**After a crash.** `lcd_step_mark` is written and synced before each change, and removed a minute after it or at a clean stop. A start that finds it stays at 60 Hz for that session. The next start in a row
+that finds it, or a link that three restarts of the display did not cure, writes `lcd_step_off`: 60 Hz until another version is installed (installing the same one again does not count).
+So **switching the goggles off within a minute after a change costs the next session its low latency**, unless that runs the clean stop. Not known yet.
 
 ## Blackouts at a timing change
 
@@ -104,6 +173,8 @@ host has the version found on the N3. Nothing is stored: a power cycle removes i
 
 The controller's change is not shown to be better than the driver's with a quiet renderer: another film (240 fps) had 1 blackout
 in 440 of those. Most changes show a glitch of about one film frame. Rates are for comparison: in use, changes are minutes apart.
+`[MODEL]` With the owner's camera a flight of 15 minutes has about 6 changes. At the rates here and below, about 1 such flight in 100 sees a black flash,
+and about 6 in 100 need a link reset. The count of blackouts is small: up to five times as many would still fit it.
 
 What can go wrong, and what the watcher does about it at every pass (45 ms):
 
@@ -125,52 +196,44 @@ still for 41 ms, median), the driver's two kernel threads go above the decoder, 
 scheduling and take their priority back by themselves after 60 to 100 ms. `[LIVE]` In 198 changes each, gaps over 24.5 ms fell from 24
 to 2. That it blanks less often is `[ASSUMPTION]`: this part was not filmed.
 
-## Ultra
+## The old modes, for comparisons
 
-Ultra (called *Beam* in the code and the log) is for a pilot who accepts a tear now and then for an earlier picture. A
-surface goes to `VIDEO0` with its upper 560 rows drawn, about 3 ms before the field ends. The LCD needs 8.1 ms to reach row
-560, and the renderer draws the others in that time. The rules are in `n3_beam.h`, the sending in `beam_send`.
+`old_latency_mode` ([below](#for-the-bench)) starts one of the three modes there were before. The receiver's side equals them `[OFFLINE]`. The LCD's side of Standard does not quite: it has the
+new target and limits instead of 3.7 ms and 2 to 6 ms, and both measure the phase over 0.6 s instead of 3.
+
+| | 0, Off | 1, Standard | 2, Ultra |
+| --- | --- | --- | --- |
+| Decoder | the user's settings | HYBRID, BOB, no Streak filter or Chroma smooth | as Standard |
+| Scaling | cubic | bilinear, both directions | as Standard |
+| LCD, stable NTSC | stock 60 Hz, never touched | in step, phase follows the submission | in step, phase follows the end of the field |
+| Submission to `VIDEO0` | complete picture | complete field | upper 560 rows, the others drawn ahead of the LCD scan |
+| NTSC strips, lines | 64/64/64/48 | 64/64/32/32/24/24 | as Standard |
+| Status line | as set | not drawn | not drawn |
+
+With 1 and 2 the give-up rule is off. The menu shows Status, Streak filter and Chroma smooth as set, although they have no effect then.
+
+### Ultra: rows ahead of the scan
+
+*Beam* in the code and the log. A surface goes to `VIDEO0` with its upper 560 rows drawn, about 3 ms before the field ends. The LCD needs 8.1 ms to reach row
+560, and the renderer draws the others in that time. The price is a tear now and then. The rules are in `n3_beam.h`, the sending in `beam_send`. The code stays for later steps.
 
 - **Complete frames instead**, from the next field on: with a menu, message or card on the picture, an unknown VSYNC, too little time
   before the scan, or a frame still waiting in `VIDEO0`. Ultra comes back after four complete fields, the last three of them good.
-- **A field that does not end in time** is replaced by the newest complete one, and Ultra stays off for a second. Until then
-  the lower rows show the field before: the tearing the menu warns of.
-- `[LIVE]` **A surface the display keeps one refresh too long** no longer stops Ultra: the next field goes out early and takes its
-  place, so one field is not shown. It happened 5 times in 5.2 minutes, each without a pause. Why the display does it is not known.
-- `[LIVE]` **One field with poor sync**, as after a sudden change of light, is accepted if it ends on time. Before, each cost about
-  20 fields (0.33 s) one refresh late; with one forced every 300 fields, none in 9 events now. With a real torch one of 11 light changes
-  still caused a pause of 12 fields, when the receiver lost two fields.
+- **A field that does not end in time** is replaced by the newest complete one, and Ultra stays off for a second.
+- `[LIVE]` **A surface the display keeps one refresh too long:** the next field goes out early and takes its place, so one field is not shown. 5 times in 5.2 minutes. Why the display does it is not known.
+- `[LIVE]` **One field with poor sync** is accepted if it ends on time: with one forced every 300 fields, no pause in 9 events (before, about 20 fields each). With a real torch one of 11 light
+  changes still caused a pause of 12 fields, when the receiver lost two fields.
 - `[LIVE]` **Two fields may end up to 2 ms more or less than one period apart**, since two antennas deliver in 1 ms steps. With
   1.4 ms Ultra fell back 23 times in about a minute, with 2 ms 2 times.
-- `[LIVE]` **Phase:** the VSYNC comes about 1.5 ms after the end of the field, 1 ms earlier than in the first version. In four locks each way
-  a field ended 1.78 ms before its VSYNC instead of 2.80 (Standard: 5.15 instead of 5.58, from the last strip's rows).
-  16 minutes had no late field and no VSYNC gap. After three fields without enough time, later locks use the first phase.
-- **The price:** a complete frame in this phase misses the VSYNC and waits for the next, 17 to 19 ms after the end of the field.
-- `[LIVE]` **Recording** does not end Ultra: both formats copy the receiver's complete field, never the surface on the LCD. An MP4 + HUD
-  clip of 161 s on an SD card (untethered, opened from the goggles' menu) lost no picture in Standard or Ultra (about 20 s of it in Ultra). AVI with Ultra was not measured. With the
-  mode off, recording to the SD card loses pictures, on `dev` too (issue 68).
+- `[LIVE]` **Phase:** the VSYNC comes about 1.5 ms after the end of the field. In four locks each way a field ended 1.78 ms before its VSYNC, 2.80 in the first version (Standard: 5.15 and 5.58, from the last
+  strip's rows). 16 minutes had no late field and no VSYNC gap. After three fields without enough time, later locks use the first phase.
+- **A complete frame in this phase** misses the VSYNC and waits for the next, 17 to 19 ms after the end of the field.
+- `[LIVE]` **Weak signal.** Anything drawn stops the early rows, and below -62 dB the HUD shows its left corner. In 18 minutes 95 % of the fields went early at -60 dB, 80 % at -62, 54 % at -63 and
+  15 % at -64. So Ultra runs as Standard when the mean of the last 2 s is below -62 dB, or at the first loss of sync below that. It returns after 30 s at the earliest, once the signal has had sync at -61 dB or
+  better for 3 s. Each way moves the LCD to the other phase: about 12 s at 60 Hz to Standard, 2 s back.
 
-**Weak signal** `[LIVE]`. Below -62 dB the HUD shows its left corner, and anything drawn stops the early rows. In 18 minutes 95 % of the
-fields went early at -60 dB, 80 % at -62, 54 % at -63 and 15 % at -64. So Ultra runs as Standard when the mean of the last
-2 s is below -62 dB, or at the first loss of sync below that. It returns after 30 s at the earliest, once the signal has had sync at -61 dB or
-better for 3 s. `[OFFLINE]` The Low Latency tile then says "Ultra, weak", and its helper line whether Standard runs or still waits for the
-LCD. `[LIVE]` Each way moves the LCD to the other phase: about 12 s at 60 Hz to Standard, 2 s back. If the signal is too weak to measure a phase, the lock is counted from the phase just left. That count
-is `[MODEL]`, shown on the simulated display only, and a camera that restarts in under 3 s can make it wrong until the phase is measured.
-
-## The end of the field
-
-The last strip can only start when the field has ended, so a shorter one is ready sooner. 24 lines is the least that three
-threads still share, and Ultra's 560 rows need exactly 128 lines, so the first two strips stay at 64.
-
-| Strips, Dual, µs `[LIVE]` | Standard: last samples to `VIDEO0` p50 / p95 | Ultra: last samples to lower rows drawn p50 / p95 | Decoding per field |
-| --- | ---: | ---: | ---: |
-| 64/64/64/48 | 2202 / 2432 | 2890 / 3082 | 7163-7302 |
-| **64/64/32/32/24/24** | **1503 / 1707** | **1498 / 1778** | 7380-7484 |
-| 8 of 30 (`exp_strips8`) | 1568 / 1826 | 1860 / 2124 | 7542-7688 |
-
-In both modes the rows of the last strip also go to the renderer while the strip is decoded (`cfg.rows_done`, `tail_follow`) `[LIVE]`: 0.37 ms
-sooner at the submission in Standard, 0.35 ms in Ultra, with the same bytes. In Standard the LCD phase follows, so this
-becomes latency. In Ultra the phase counts from the end of the field, so there it is only reserve.
+`[LIVE]` **Recording** never uses the surface on the LCD: both formats copy the receiver's complete field. An MP4 + HUD clip of 161 s on an SD card lost no picture in Standard or Ultra, which send
+single fields. The normal way sends whole 480-line pictures, as Off did, and Off lost 16 % of one clip (issue 68, ANALOG_RESEARCH §46.4). The repair has not run on goggles.
 
 ## Glass to glass
 
@@ -181,18 +244,16 @@ becomes latency. In Ultra the phase counts from the end of the field, so there i
 | Standard | 12 14 13 12 14 12 | 53.5 ms |
 | Ultra | 10 13 11 11 12 13 12 12 | 49 ms |
 
-The difference, 4.5 ms, has an error of about 5 ms. **Off was not counted in this session**, so these figures give no gain over
-Off.
+The difference, 4.5 ms, has an error of about 5 ms. **Off was not counted in this session, and the normal way of today never**, so these figures give no gain. If they are right, camera and LCD response take about
+31 ms, and nothing in the goggles alone gets under 30 ms with this camera. They were never measured alone.
 
 ## Not tested, or open
 
-- `[OFFLINE]` Live PAL. Its strips, mode changes and I/Q cut points ran on synthetic signals only.
-- Opened from the goggles' own menu, only part of the list was seen: [AGENT_KT §7.2](AGENT_KT.md), item 12.
-- If the renderer **and** its watcher are both killed while the LCD runs at 59.94 Hz, that timing stays until Analog starts again or the
-  goggles are switched off. The launcher does not notice.
-- More than one N3. The register words and the DSI version are from a single unit.
-- About once a minute Ultra fell back for 0.2 s because the display queue was busy, before the rule that replaces a late surface.
-  Whether the earlier phase makes that more frequent is open.
+- **Everything under "What runs", "When the lock does harm" and "After a crash" on goggles.** The list: [AGENT_KT §7.2](AGENT_KT.md), item 12.
+- Live PAL. Its strips and I/Q cut points ran on synthetic signals only.
+- More than one N3, and more than one camera's drift. The register words and the DSI version are from a single unit.
+- More changes a session than before. No correction for drift has been seen on goggles yet: the runs ended before one was due.
+- Heat and battery with the LCD in step for a whole flight.
 
 ## For the bench
 
@@ -200,22 +261,37 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 
 | Switch | Effect | Read |
 | --- | --- | --- |
-| `exp_beam_early` | Ultra's phase earlier by the µs written in it (0 to 3000; 0: the first phase). Without the file 1000 | before a lock |
-| `no_beam_replace` | a busy queue ends the early rows, as before | with every report |
-| `no_ultra_hold` | Ultra stays Ultra on a weak signal | at start |
+| `old_latency_mode` with 0, 1 or 2 in it | the old Off, Standard or Ultra, in the receiver and the renderer. Anything else in it is ignored | at start |
+| `no_lcd_step` | the LCD stays at 60 Hz and is never touched, all the rest as always. Also for a panel that dislikes the change | at start |
+| `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
+| `exp_beam_early` | the old Ultra's phase earlier by the µs written in it (0 to 3000; 0: the first phase). Without the file 1000 | before a lock |
+| `no_beam_replace` | a busy queue ends the old Ultra's early rows, as before | with every report |
+| `no_ultra_hold` | the old Ultra stays Ultra on a weak signal | at start |
 | `no_tail_overlap`, or `set-tail-overlap 0` in `analog.cmd` | the last strip goes to the renderer whole | at start / at once |
 
-In the renderer's log, `LCDPHASE` lines report each lock, return to 60 Hz and link reset. While Ultra runs, a `beam:` line every 2 s
-counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`) and gives the least time left before the scan.
-A `state:` line every 2 s, in every mode, names the mode, what it does (`doing=`: `runs`, `waits`, `no_picture`, `menu`, `held`,
-`held_waits`, `pal`, `gave_up`), `lcd_locked=`, the antenna setting and the antennas in use. Its `vsync_wait_us=` is the mean time from the end of a field to the
-VSYNC that shows it `[MODEL]`; `lat_us` stops at the push and leaves that wait out. A change made in the menu is logged as `menu: name = value`.
-The Low Latency tile says the same as `doing=`; nothing is drawn outside the menu, because that stops Ultra's early rows. While the menu is
-open Ultra is "ready", not running. `[OFFLINE]` The `state:` and `menu:` lines and the tile's texts have not run on the goggles.
+`exp_race` (`n3_vsync.h`) works only with `no_lcd_step` or `old_latency_mode` 0. `exp_di_par` and `exp_ll_adaptive` are gone: what they did is normal now.
+`set-low-latency 0` in `analog.cmd` is the normal way, `1` the old BOB without filters, so an older renderer still works.
+
+A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this form has not run on goggles; the numbers are made up):
+
+`state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 lat_p99_us=2100 ant=QUAD ants=QUAD4R`
+
+| Key | Meaning |
+| --- | --- |
+| `timing=` | `whole`: in step, complete pictures. `early`: the old Ultra's early rows. `stock60`: 60 Hz |
+| `why=` | `locked`, `waits` (for the phase), `menu`, `no_picture` (the lock may still be kept), `not_ntsc`, `camera_drifts`, `missed`, `overload`, `change_limit`, `output_off`, `panel_link`, `crash_mark`, `lcd_step_off`, `no_lcd_step`, `no_mark` (the mark cannot be written), `gave_up` |
+| `phase_us=` | mean time from a push to its VSYNC, as last measured in a lock |
+| `drift_ppm=` | below 0 the VSYNC comes nearer. `na` until a lock has lasted 20 s |
+| `lcd_changes=` | timing changes in this session |
+| `missed=` | refreshes that a late push missed in these 2 s. `na` with the menu open, without NTSC, or just after a change |
+| `vsync_wait_us=` | mean time from the end of a field to the VSYNC that shows it `[MODEL]`. `lat_us` stops at the push and leaves that wait out |
+| `lat_p99_us=` | the 99th percentile that belongs to `lat_us` |
+
+`LCDPHASE` lines report each lock, each return to 60 Hz with its reason, and link resets. With the old Ultra a `beam:` line every 2 s counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`)
+and gives the least time left before the scan. A change made in the menu is logged as `menu: name = value`.
 
 The logs of the eight sessions before the last are in `/data/local/tmp/odji/old_logs/<number>/`, the highest number the newest, at most
 256 KB a file. The PC app's report takes them along. `[OFFLINE]`
-`exp_race` (`n3_vsync.h`) times its own pushes and waits while Low Latency Mode is on.
 
 ## Tried and dropped
 
@@ -243,7 +319,7 @@ From `/proc/display`, the device tree and static reading of the stock libraries 
 `[LIVE]`.
 
 - `VOP0` drives the panel: 148.5 MHz, 1920 x 1080 active; horizontal front/back/sync 190/88/2 and vertical 12/31/2, total
-  2200 x 1125. The mode changes only the front porches, to 135 and 42.
+  2200 x 1125. The change to 59.94 Hz alters only the front porches, to 135 and 42.
 - `ioctl 0xc4204423` sets and `0xc4204424` reads a detailed timing: 0x420 bytes, 13 timing words at +0x18. It works
   on a running port and restores the numbers, not the profile name.
 - The pixel clock's PLL also is a possible parent of the eMMC and DSU clocks: do not change it.
