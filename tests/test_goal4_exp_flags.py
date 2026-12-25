@@ -147,42 +147,8 @@ def test_raw_decoder_defaults_stay_off() -> None:
 def test_decoder_config_gets_the_flags_as_0_or_1() -> None:
     cfg = _function(DAEMON, "demod_ensure_config")
     assert "c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);" in cfg
-    assert "c.chroma_smooth = !low_latency && g_chroma_smooth;" in cfg    # Low Latency Mode forces it off
+    assert "c.chroma_smooth = !low_latency && g_chroma_smooth;" in cfg    # the old Low Latency Mode forces it off
     assert cfg.index("c.ext_magic") < cfg.index("c.weak_adapt")
-
-
-def test_low_latency_uses_bob_unless_the_bench_file_keeps_the_deinterlacer(tmp_path: Path) -> None:
-    """exp_ll_adaptive, off by default. The LCD follows full NTSC frames then, as it follows single fields; no PAL ones."""
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if not compiler:
-        pytest.skip("Host C compiler unavailable")
-    assert re.search(r"^static int g_ll_adaptive\s*= 0;", DAEMON, re.M)
-    assert '#define PATH_EXP_LL_ADAPTIVE   ODJI_DIR "/exp_ll_adaptive"' in DAEMON
-    assert "g_ll_adaptive = path_exists(PATH_EXP_LL_ADAPTIVE) ? 1 : 0;" in _function(DAEMON, "c_main")
-    pick = re.search(r"c\.deint      = [^;]+;", _function(DAEMON, "demod_ensure_config"))[0]
-    lcd = re.search(r"const int lcd_field = [^;]+;", DISP)[0]
-    code = r'''
-#include <stdio.h>
-enum { CVBS_DEINT_BOB, CVBS_DEINT_ELA, CVBS_DEINT_WEAVE, CVBS_DEINT_ADAPTIVE };
-#define SHM3_FMT_FIELD 1u
-#define video_locked(shm) locked
-static int g_ll_adaptive;
-static int deint_of(int low_latency, int deint) { struct { int deint; } c; ''' + pick + r''' return c.deint; }
-static int lcd(int live_low_latency, int locked, unsigned sfmt, unsigned sh) { ''' + lcd + r''' return lcd_field; }
-int main(void)
-{
-    for (g_ll_adaptive = 0; g_ll_adaptive < 2; g_ll_adaptive++)
-        for (int low = 0; low < 2; low++) for (int d = 0; d < 4; d++) printf("%d", deint_of(low, d));
-    printf(" ");
-    static const unsigned pic[][2] = { { 1, 240 }, { 0, 480 }, { 1, 288 }, { 0, 576 }, { 0, 240 }, { 1, 480 } };
-    for (int i = 0; i < 6; i++) printf("%d%d%d ", lcd(1, 1, pic[i][0], pic[i][1]), lcd(0, 1, pic[i][0], pic[i][1]), lcd(1, 0, pic[i][0], pic[i][1]));
-    return 0;
-}'''
-    src, exe = tmp_path / "ll.c", tmp_path / "ll.exe"
-    src.write_text(code, encoding="utf-8")
-    subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", str(src), "-o", str(exe)], check=True, timeout=90)
-    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout.split()
-    assert out == ["0123000001230123", "100", "100", "000", "000", "000", "000"]
 
 
 def test_decoder_ignores_the_fields_without_the_magic() -> None:

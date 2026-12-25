@@ -774,7 +774,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t 
 #define PATH_ANALOG_ST "b"
 #define ANALG3N_VERSION "10.10.10-longer"
 ''' + helpers + _func("static const char *ant_chain_name(u32 idx)") + r'''
-static u32 g_rf_bw = 5u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
+static u32 g_rf_bw = 5u, g_rt_drops = ~0u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
 static int g_rf_hooked = 1;
 static char g_dvr_clip_path[128], g_scan_mask_hex[24] = "ffffffffffffffffffffff";
 static volatile u32 g_st_on_time;

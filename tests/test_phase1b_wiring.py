@@ -40,9 +40,9 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
     for field, source in (("despike", "g_despike"), ("mono_comb", "g_mono_comb"), ("contrast", "g_contrast"),
                           ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness")):
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
-    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC in Low Latency Mode: 6), 8 strips only with the
+    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC: 6), 8 strips only with the
     # exp_strips8 bench file since the parfor row-threshold fix (ANALOG_RESEARCH §40.2, tests/test_parfor_plan.py)
-    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
+    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : fast \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
@@ -168,7 +168,7 @@ def test_di_us_times_every_native_render() -> None:
     timed = _function(DAEMON, "render_native_timed")
     slice_ = _function(DAEMON, "native_slice")
     assert "cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);" in slice_
-    # exp_di_par: over the decode threads; otherwise all rows here, in one call. Timed either way.
+    # NTSC: over the decode threads; otherwise all rows here, in one call. Timed either way.
     assert "if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);" in timed
     assert timed.index("else                     native_slice(0, r1 - r0, 0, &j);") < timed.index("g_di_us_acc +=")
     assert DAEMON.count("cvbs_render_native_rows(") == 1            # only there

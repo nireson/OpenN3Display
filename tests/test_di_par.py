@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""exp_di_par: the deinterlacer rows of a strip (cvbs_render_native_rows) go through parfor_dispatch.
+"""NTSC: the deinterlacer rows of a strip (cvbs_render_native_rows) go through parfor_dispatch.
 
 render_native_timed and native_slice are compiled verbatim with the real decoder and the signals of
 test_cvbs_quality.c. Whatever order and size of row batches the pool uses, the picture must be the one a single
-call gives, no row outside the strip may be written, and without the flag file the pool must not be used."""
+call gives, no row outside the strip may be written, and with g_di_par 0 (PAL; test_one_way.py) the pool is not used."""
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -83,7 +82,7 @@ def _func(sig: str) -> str:
     return DAEMON[a:DAEMON.index("\n}\n", a) + 3]
 
 
-def test_any_split_gives_the_same_picture_and_the_flag_is_needed(tmp_path: Path) -> None:
+def test_any_split_gives_the_same_picture(tmp_path: Path) -> None:
     gcc = shutil.which("gcc") or shutil.which("cc")
     if not gcc:
         pytest.skip("Host C compiler unavailable")
@@ -102,11 +101,3 @@ def test_any_split_gives_the_same_picture_and_the_flag_is_needed(tmp_path: Path)
     out = subprocess.run([str(exe)], check=True, timeout=240, capture_output=True, text=True).stdout
     fields, bad, wrong_calls = (int(v) for v in out.split()[-3:])
     assert fields > 40 and bad == 0 and wrong_calls == 0, out
-
-
-def test_flag_is_off_by_default_and_read_before_the_threads_start() -> None:
-    assert '#define PATH_EXP_DI_PAR        ODJI_DIR "/exp_di_par"' in DAEMON
-    assert re.search(r"^static int g_di_par\s*= 0;", DAEMON, re.M)
-    main = _func("int c_main(")
-    assert main.index("g_di_par = path_exists(PATH_EXP_DI_PAR) ? 1 : 0;") < main.index("spawn_worker_thread(par_helper_0")
-    assert len(re.findall(r"\bg_di_par = ", DAEMON)) == 1    # fixed for a run: no command changes it
