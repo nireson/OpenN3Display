@@ -21,8 +21,8 @@ daemon_running() { return 1; }
 mark_is_ours() { [ -e "$1" ]; }
 disp_can_restore() { [ ! -e old ]; }
 wait_glasses_stopped() { echo "ui stops for $cmd"; [ ! -e stuck ]; }
-lcd_restore() { echo "restore after $(cat "$DISP_PID")" | sed 's/[0-9][0-9]*/PID/'; }
-restore_glasses_ui() { echo "ui starts"; }
+lcd_restore() { echo restored >> did.txt; echo "restore after $(cat "$DISP_PID")" | sed 's/[0-9][0-9]*/PID/'; }
+restore_glasses_ui() { echo ui >> did.txt; echo "ui starts"; }
 
 cmd="$1"
 echo "the launcher ran"
@@ -45,6 +45,12 @@ def _film(tmp: Path, *files: str, film: str = "exit 0", args: str = "") -> list[
 def test_the_ui_and_60_hz_come_back_after_the_film(tmp_path: Path, film: str, said: str) -> None:
     assert _film(tmp_path, film=film, args="8 4000") == [
         "lock", "ui stops for lcd-film", "film 8 4000", f"LCDFILM exit {said}", "restore after PID", "ui starts", "unlock"]
+
+
+def test_the_ui_and_60_hz_come_back_when_nobody_reads_any_more(tmp_path: Path) -> None:
+    """The PC's end of the ADB connection is gone: the next line would end the film, and then the script, with SIGPIPE."""
+    _film(tmp_path, film="sleep 1\necho a line\necho a line\necho the film ends by itself >> did.txt", args="| head -n 1")
+    assert (tmp_path / "did.txt").read_text().splitlines() == ["the film ends by itself", "restored", "ui"]
 
 
 def test_no_film_beside_a_session_or_the_ui(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ if disp_running || daemon_running || mark_is_ours "$MENU_SESSION"; then
     exit 3
 fi
 disp_can_restore || { echo "ERROR: $DISP_BIN has no --lcd-restore: update Analog first"; exit 1; }
-trap '' INT TERM HUP
+trap '' INT TERM HUP PIPE  # PIPE: the PC may be gone while the film still writes
 if wait_glasses_stopped; then
     "$FILM" "$ROUNDS" "$DELAY" </dev/null 2>&1 &
     echo "$!" > "$DISP_PID"
