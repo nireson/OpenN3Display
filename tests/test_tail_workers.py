@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The last rows of a field, with the code under test cut out of n3_analog_disp.c. After the commit three threads take them
-from tail_rows. In Low Latency with NTSC the renderer scales them while the decoder draws them (tail_follow; off with
+from tail_rows. With NTSC the renderer scales them while the decoder draws them (tail_follow; off with
 no_tail_overlap or set-tail-overlap 0; the decoder's side is test_rows_done in sdr/cvbs/test_cvbs.c)."""
 from __future__ import annotations
 
