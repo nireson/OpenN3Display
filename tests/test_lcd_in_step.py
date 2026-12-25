@@ -186,3 +186,15 @@ def test_the_lcd_step_is_decided_once_at_start() -> None:
     assert ".filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt," in view
     assert "n3_lcd_video(2);" in main and "n3_lcd_menu(ic.menu.page != MP_CLOSED);" in main
     assert re.search(r"n3_lcd_retuned\(\);\s+give_up = \(n3_give_up\)\{0\};", main)
+
+
+def test_a_dead_watcher_is_noticed_and_the_shipped_renderer_can_restore() -> None:
+    main = DISP[DISP.index("\nint main("):]
+    # a dead watcher has given 60 Hz back before the line that says what the LCD does, and before it is judged
+    report = main[main.index("report:;"):]
+    assert (report.index("n3_lcd_check();") < report.index("n3_lcd_say(&lcd);") < report.index('"state: timing=')
+            < report.index("lcd_judge(&give_up"))
+    assert report.index("t_report = now;") < report.index("n3_lcd_stop();")
+    # n3_analog_launcher.sh asks only a binary with this name in it for 60 Hz
+    shipped = (ROOT.parent / "prebuilt" / "analog" / "n3_analog_disp").read_bytes()
+    assert b"lcd-restore-v1" in shipped and b"--lcd-restore" in shipped
