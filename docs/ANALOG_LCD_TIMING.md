@@ -103,11 +103,18 @@ The first lock therefore takes up to about 17 s. `[OFFLINE]` from here to the en
   Later locks start 3.3 ms before the VSYNC plus what the drift takes in five minutes, 8.4 ms at most.
 - **Lower limit 2.7 ms.** A push needs 1.25 ms before its VSYNC; the rest is for late ones. The upper limit follows the drift.
 - **A correction** is two changes, back to 60 Hz and a new lock. It comes when the phase was outside for 6 s, and at least 60 s after a lock if the drift explains it, 120 s if
-  not, 10 s with another camera. One that is due within two minutes is made during a loss of picture of 0.5 to 3 s, where nobody sees it.
-- **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change.
+  not, 10 s with another camera. A signal that breaks for less than 3 s now and then does not hold it up. When one is due within two minutes and the picture is gone for 0.5 to 3 s,
+  the change back to 60 Hz is made then, unseen. The new lock follows up to some 17 s later, with the picture on.
+- **At the lower limit the lock is about as good as 60 Hz, not better** `[MODEL]`: some pushes later than the 95th percentile still miss, near the transmitter about 1.6 % of all at 2.7 ms, 0.4 % at 3.3
+  and 0.07 % at 4.2; weak 3.9, 2.0 and 1.0 %.
+- **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change. That is known after 20 s in step, and after 4 s with a
+  camera that sends 262 or 263 lines a field (about 1900 ppm off).
 - **At most 40 changes a session.** After that 60 Hz until Analog starts again.
 - **While the menu is open** no phase is judged and no lock begins. Going back to 60 Hz still works.
-- **Display turned off by DJI's side:** the watcher only looks whether it is on again, writes nothing, and locks again afterwards.
+- **Display turned off by DJI's side:** only the one word that says so is read, nothing is written, and the watcher locks again afterwards. That holds at the start, at the end and in `--lcd-restore` too.
+  Only the way back from 59.94 Hz at the end of a session asks the driver, which may turn the display on. Should it go off within 60 ms after a change, the watcher does that too.
+- **The VSYNCs are stamped by a thread above the renderer** (`SCHED_FIFO 21`), as before only for Ultra. Else the stamps of VSYNCs that come while the renderer draws, about 8 to 10 ms after the end of a field `[MODEL]`, would be late,
+  and the wider range reaches that far.
 
 15 minutes with cameras of different clocks `[MODEL]`: jitter ±0.6 ms, one push in 20 up to 2.5 ms late. That share is an `[ASSUMPTION]`, so the last column compares cameras and does
 not predict a flight.
@@ -115,23 +122,24 @@ not predict a flight.
 | Camera, ppm | Changes | Out of step in all | Least mean push to VSYNC | Pushes that missed their refresh |
 | ---: | ---: | ---: | ---: | ---: |
 | -50 | 2, then 60 Hz | 855 s | 2.32 ms | 25 of 2623 |
-| -30 | 10 | 47 s | 2.38 ms | 161 of 51091 |
-| -9 | 6 | 33 s | 2.60 ms | 206 of 51947 |
-| 0 | 2 | 8 s | 4.56 ms | 0 of 53462 |
-| +9 | 6 | 15 s | 3.36 ms | 34 of 53034 |
-| +30 | 10 | 31 s | 3.25 ms | 22 of 52091 |
+| -30 | 10 | 47 s | 2.38 ms | 161 of 51061 |
+| -9 | 6 | 33 s | 2.60 ms | 206 of 51917 |
+| 0 | 2 | 8 s | 4.56 ms | 0 of 53432 |
+| +9 | 6 | 15 s | 3.36 ms | 34 of 53004 |
+| +30 | 10 | 31 s | 3.25 ms | 22 of 52061 |
 | +50 | 2, then 60 Hz | 835 s | 4.53 ms | 0 of 3870 |
 
 ### When the lock does harm
 
-The renderer counts the refreshes that passed without a new picture because a push came late (`missed=`, `n3_miss` in `n3_lat_stats.h`). It gives the lock up, until the next
+The renderer counts the refreshes that passed without a new picture because a push came late (`missed=`, `n3_miss` in `n3_lat_stats.h`). In step, that is every refresh that repeats a picture. It gives the lock up, until the next
 channel change, after five reports in a row (10 s) in step in which either
 
 - every report missed at least 1 refresh in 20, all together 1 in 10, and at least twice what 60 Hz would miss with the same lateness, or
 - `rt_drops` of the receiver rose in every report, at least twice as fast as at 60 Hz. This needs five reports at 60 Hz first, so it cannot fire when the LCD locks in the first 10 s.
 
 `[ASSUMPTION]` The thresholds are chosen, not measured. On a weak signal the pushes scatter: in 32 of 178 windows of 2 s in the logs of a weak session they came more than 2.4 ms after the median
-`[LIVE]`. No phase limit helps there; this rule has to.
+`[LIVE]`. No phase limit helps there; this rule has to. `[MODEL]` On a weak signal it can also fire in the last minutes of a lock, where a correction would have helped: in 11 to 25 of 100 simulated sessions
+of 15 minutes at -9 and -4 ppm. Even so, fewer pictures were repeated than at 60 Hz.
 
 ### Who gives 60 Hz back
 
@@ -150,9 +158,11 @@ session left the other timing behind. With `no_lcd_step` it does not run.
 - It is skipped with an older renderer in `/vendor`, which does not know the option. Then the timing stays until Analog starts again or the power is off.
 - A watcher that hangs without ending is not noticed.
 
-**After a crash.** `lcd_step_mark` is written and synced before each change, and removed a minute after it or at a clean stop. A start that finds it stays at 60 Hz for that session. The next start in a row
+**After a crash.** `lcd_step_mark` is written and synced before each change, and removed a minute after it or at a clean stop, also one before the first picture. Only the last change of a session does not wait for the sync: the launcher
+would give up on the watcher after 2 s. A start that finds it stays at 60 Hz for that session. The next start in a row
 that finds it, or a link that three restarts of the display did not cure, writes `lcd_step_off`: 60 Hz until another version is installed (installing the same one again does not count).
 So **switching the goggles off within a minute after a change costs the next session its low latency**, unless that runs the clean stop. Not known yet.
+**Open, for the owner to decide:** the memory lasts one session. Goggles that hung at every change would do so in every second session `[MODEL]`, because the good session at 60 Hz in between removes the mark.
 
 ## Blackouts at a timing change
 
@@ -198,8 +208,9 @@ to 2. That it blanks less often is `[ASSUMPTION]`: this part was not filmed.
 
 ## The old modes, for comparisons
 
-`old_latency_mode` ([below](#for-the-bench)) starts one of the three modes there were before. The receiver's side equals them `[OFFLINE]`. The LCD's side of Standard does not quite: it has the
-new target and limits instead of 3.7 ms and 2 to 6 ms, and both measure the phase over 0.6 s instead of 3.
+`old_latency_mode` ([below](#for-the-bench)) starts one of the three modes there were before. The receiver's side equals them `[OFFLINE]`. The LCD's side does not:
+Standard has the new target and limits instead of 3.7 ms and 2 to 6 ms. Standard and Ultra measure the phase over 0.6 s instead of 3, correct it by the new rules, stop at 40 changes and stay at 60 Hz after a crash mark. In all three
+the VSYNCs are stamped by the higher thread, so that `missed=` can be compared. **For a comparison take 0**, whose LCD is never touched, or the binaries of round 1.
 
 | | 0, Off | 1, Standard | 2, Ultra |
 | --- | --- | --- | --- |
@@ -274,7 +285,7 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 
 A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this form has not run on goggles; the numbers are made up):
 
-`state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 lat_p99_us=2100 ant=QUAD ants=QUAD4R`
+`state: timing=whole why=locked phase_us=4310 drift_ppm=-9 lcd_changes=1 missed=0 vsync_wait_us=5900 vsync_late_us=60 lat_p99_us=2100 ant=QUAD ants=QUAD4R`
 
 | Key | Meaning |
 | --- | --- |
@@ -283,8 +294,9 @@ A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this
 | `phase_us=` | mean time from a push to its VSYNC, as last measured in a lock |
 | `drift_ppm=` | below 0 the VSYNC comes nearer. `na` until a lock has lasted 20 s |
 | `lcd_changes=` | timing changes in this session |
-| `missed=` | refreshes that a late push missed in these 2 s. `na` with the menu open, without NTSC, or just after a change |
+| `missed=` | refreshes that a late push missed in these 2 s. At 60 Hz near the transmitter about 0 to 2 `[MODEL]`. `na` with the menu open, without NTSC, or just after a change |
 | `vsync_wait_us=` | mean time from the end of a field to the VSYNC that shows it `[MODEL]`. `lat_us` stops at the push and leaves that wait out |
+| `vsync_late_us=` | the latest VSYNC stamp of these 2 s against their own pace. Above about 500 the stamps wait for a busy core, and `phase_us` and `missed` are not exact |
 | `lat_p99_us=` | the 99th percentile that belongs to `lat_us` |
 
 `LCDPHASE` lines report each lock, each return to 60 Hz with its reason, and link resets. With the old Ultra a `beam:` line every 2 s counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`)

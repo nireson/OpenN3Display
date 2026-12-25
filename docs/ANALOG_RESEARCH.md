@@ -3324,11 +3324,19 @@ The owner wants no separate mode. About 10 of the 32 ms from antenna to light in
 | Nothing reacted when the lock did harm, or to a dead watcher | Give-up rule, `n3_lcd_check`, marks for a crash, `--lcd-restore` |
 | Saved Quality decoder ignored at the start, tile in the menu | No tile, `set-preset 0` for the bench |
 
-- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms, 366 of 369 windows of 2 s near the transmitter fit, and 137 of 178 on a weak signal.
+- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms the p95 fits in 366 of 369 windows of 2 s near the transmitter, and in 137 of 178 on a weak signal. Some of the last 5 % still miss: at that limit about as many refreshes repeat a picture as at 60 Hz `[MODEL]`.
 - **Why the drift is measured** `[MODEL]`: a camera 30 ppm off left the old range after 57 s, was too late from 82 s on, and a correction was allowed only at 120 s. All drift numbers come from one camera (-8.4 to -8.9 ppm, `[LIVE]`).
 - **Found when the parts were joined** `[OFFLINE]`: the MP4 recorder is the renderer's binary started again, so it took the lock that tells the restore "a renderer or its watcher still runs". A recorder still closing its file after a `SIGKILL` of the renderer and its watcher would have left the LCD at 59.94 Hz. It takes no lock now.
+- **Repaired after three reviews of the joined branch** `[OFFLINE]`, each with a test that fails without the repair:
+  - Ends before the first picture looked like a crash to the watcher: after one real crash the next start wrote `lcd_step_off`.
+  - The thread that stamps the VSYNCs had the renderer's priority. With the wider range the VSYNC falls into the drawing of the next field's first strip, and a stamp 3 ms late looks like another camera. It now runs above the renderer in every mode.
+  - `missed=` compared each push with the usual one, so when the usual one came too late nothing was missed: 1 of 700 repeated pictures was counted.
+  - A signal that broke for 0.3 s every 4 s never got its correction. A camera with 262 or 263 lines a field used up all 40 changes; now one lock of 4 s, then 60 Hz.
+  - With the display off, start, end and `--lcd-restore` read the panel link's registers. A session that began with the display off changed the timing by the driver to its end.
+  - The end of a session waited for the disk before it gave 60 Hz back. The mark stayed for good with the display off or the watcher gone.
+- **Not changed:** the memory of a crash lasts one session (the contract; the owner decides). The give-up rule does not try a correction first. Goggles whose display words differ still correct the drift by the driver's change, about 24 ms without a VSYNC each time.
 - **Later, or not at all:** early rows for everyone, a race with the scan, and a fast lock by a delayed restart of the output. Each needs a film first; the last could leave a dark LCD that every check calls healthy.
 
-**Tests** `[OFFLINE]`, Windows, 2026-12-24, all test files on the joined branch: **1,681 passed, 5 skipped** (they need Linux or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. **They have not run on Linux yet**; the CI does that.
+**Tests** `[OFFLINE]`, Windows, 2026-12-24, all test files on the joined branch: **1,681 passed, 5 skipped** (they need Linux or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. **They have not run on Linux yet**; the CI does that. After the repairs all test files that touch the renderer, the LCD, the bundle or these docs ran again: 1,027 passed, 5 skipped, and both display tests through the adapter.
 
-Files: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `de634c97`, `n3_analog_launcher.sh` `35ec3008`. The radio hooks are those of the first round (`418c1975`, `540be1be`).
+Files, after the reviews: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `033e27b3`, `n3_analog_launcher.sh` `35ec3008`. The radio hooks are those of the first round (`418c1975`, `540be1be`).
