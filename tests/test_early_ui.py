@@ -66,6 +66,7 @@ static struct { int on; } g_race;
 static struct { int cap; } g_dl;
 static struct { int strip_on; } g_rc = {0};
 static struct { int status_line; } view;
+static struct { uint32_t sent; } early; /* no early rows here */
 static int old_latency = -1;
 static ui_list ui;
 static struct ui_cache status_cache;
@@ -120,7 +121,7 @@ int main(void)
         const int slot = n & 1, h = n / 40 % 3 == 1 ? 240 : 480, idle = !pick(25);
         const uint32_t fmt = SHM3_FMT_YUV | (h == 240 ? SHM3_FMT_FIELD | (n & 1 ? SHM3_FMT_PARITY : 0u) : 0u), last_commit = mem.commit_seq;
         uint64_t prestage_us = 0;
-        const int early = 0;
+        const int by_beam_cut = 0;
         if (n % 64 == 0) ic.aspect_16_9 ^= 1;
         clock_us += idle ? 60000 : 16683;       /* a gap: that list is too old */
         /* the field being decoded */
@@ -132,6 +133,7 @@ int main(void)
         for (int i = 0; i < SHM3_MAX_W * h / 2; i++) px[i] = rnd() * 2654435761u;
         memset(ion_va[slot], 0x77, OUT);
         const int pending_slot = slot, strips = 6;
+        const sdr_shm3_slot_t *const building = b;
         struct { uint32_t gen, slot; int surf; } g_raced = { 0, 0, -1 };
 #define g_rc g_raced
         for (int k = pick(3); k <= strips; k++) {
@@ -201,9 +203,9 @@ def _code(disp: str = DISP) -> str:
         overlay = _between("/* What goes on top of the picture:", "/* Dispatch half the rows")
         stage = _between("/* Pre-stage ready YUV rows", "/* SHM3_FLAG_TAIL: from the last quarter")
         finish = _between("static void render_yuv_finish(", "#define NBUFS 4")
-        turn = _between("            const live_overlay *const with_rows", "            if (!early && !g_race.on && !g_dl.cap)")
+        turn = _between("            const live_overlay *const with_rows", "            const int may = ")
         commit = _between("            int staged_ok = (staged.gen", "            frame_scale = now_us() - start_scale;")
-        after = _between("        early_ui_make(&ui,", "        frames++;\n")
+        after = _between("        early_ui_make(&ui, old_latency", "        frames++;\n")
     finally:
         DISP = keep
     code = HARNESS
@@ -243,7 +245,9 @@ def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str) -> None:
 def test_wiring() -> None:
     main = DISP[DISP.index("int main(int argc"):]
     assert "early_ui_make(&ui, old_latency < 0 && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in main
-    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);\n            if (!rc && lcd_field)") < main.index("early_ui_make(&ui,")
+    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);\n            if (!rc && lcd_field)") < main.index("early_ui_make(&ui, old_latency")
+    # and after a field that went out early the list for the next one is made all the same
+    assert "early_ui_make(&ui, ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in _between("            if (went_early) {", "            }\n")
     # every search in the cache for another list makes the early one useless: its parts are the other list's then
     live = main[main.index("ui_draw(&ui, &view);\n        if (!(sfmt"):]
     assert len(re.findall(r"early_ui\.made = 0;[^\n]*\n\s+if \(view\.status_line\) ui_cache_find\(&status_cache, &ui\);", live)) == 2

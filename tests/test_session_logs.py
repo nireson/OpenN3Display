@@ -163,7 +163,7 @@ def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
 def test_the_state_line_says_what_the_lcd_does() -> None:
     """state: one line a report, from words in memory only."""
     keys = ("timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s "
-            "vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s")
+            "vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s")
     line = DISP[DISP.index(f'"state: {keys}\\n"'):]
     assert "n3_regs" not in line[:line.index("restage_n = 0;")]
     # the figure counts both ways a field reaches the LCD: whole, and with its upper rows first (Ultra)
