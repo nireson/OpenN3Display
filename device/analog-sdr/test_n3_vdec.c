@@ -5,6 +5,7 @@
  * The decoder's process is a thread here. Its socket, its memory and DJI's library are the fakes below, the same on every
  * host. So this proves the code of both sides, not the real system calls and not DJI's library.
  * License: GPL-3.0-or-later, see LICENSE. */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
