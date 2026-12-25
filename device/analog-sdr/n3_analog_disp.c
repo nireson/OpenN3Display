@@ -349,6 +349,7 @@ typedef struct {
 typedef struct {
     yuv_overlay strip;
     const ui_list *ui;
+    const ui_list *under; /* the list the staged rows were drawn with; NULL: none */
 } live_overlay;
 
 static void compose_live_row(uint8_t *out, int y, int chroma, const void *context)
@@ -356,6 +357,81 @@ static void compose_live_row(uint8_t *out, int y, int chroma, const void *contex
     const live_overlay *overlay = context;
     if (overlay->strip.count) compose_yuv_row(out, y, chroma, &overlay->strip);
     ui_compose(out, y, chroma, overlay->ui);
+}
+
+/* The menu closed, the list of the picture before is drawn together with the rows of the next one while that is still being
+ * decoded. So nothing drawn delays the picture, and its values are one picture old. When it lies on other rows than the new
+ * list (a message comes or goes), the rows of both are drawn again once the picture is complete. The menu and cards keep the
+ * way of before: rows only above them until the picture is complete. */
+#define EARLY_UI_AGE_US 40000u /* no older list: two fields and a bit */
+static struct {
+    ui_list list;
+    uint64_t made; /* 0: none */
+} early_ui;
+
+/* What may be drawn with the rows now, NULL: nothing. */
+static const live_overlay *early_ui_now(uint64_t now)
+{
+    static live_overlay on_top = { .ui = &early_ui.list };
+    return early_ui.made && now - early_ui.made < EARLY_UI_AGE_US ? &on_top : NULL;
+}
+
+static int ui_same_rows(const ui_list *a, const ui_list *b)
+{
+    if (a->areas != b->areas) return 0;
+    for (unsigned i = 0; i < a->areas; i++)
+        if (a->area[i].first != b->area[i].first || a->area[i].end != b->area[i].end) return 0;
+    return 1;
+}
+
+/* After a picture went out: its list is the one for the next. usable 0: the menu is open, or the picture is not YUV. */
+static void early_ui_make(const ui_list *l, int usable, int status_line, struct ui_cache *cache)
+{
+    early_ui.made = 0;
+    if (!usable || overlay_first_row(l->area, l->areas, DISP_H) < DISP_H / 2) return;
+    early_ui.list = *l;
+    if (status_line) {
+        ui_cache_find(cache, &early_ui.list);
+        ui_cache_build(cache);
+    }
+    early_ui.made = now_us();
+}
+
+/* The staged rows (all above `below`) that have to be drawn again with overlay->ui: from y[i][0] to y[i][1], none twice.
+ * Returns how many such parts there are. */
+#define OVERLAY_PARTS (OVERLAY_MAX_RECTS + 2 * UI_AREAS)
+static int overlay_again(const live_overlay *overlay, int below, int y[OVERLAY_PARTS][2])
+{
+    const overlay_rect *area[3] = { overlay->strip.rect, overlay->ui->area, overlay->under ? overlay->under->area : NULL };
+    unsigned count[3] = { overlay->strip.count, overlay->ui->areas, overlay->under ? overlay->under->areas : 0 };
+    int n = 0;
+    if (overlay->under == overlay->ui) count[1] = count[2] = 0;
+    for (int k = 0; k < 3; k++)
+        for (unsigned i = 0; i < count[k]; i++) {
+            int y0 = ((int)area[k][i].first * 3) & ~1, y1 = ((int)area[k][i].end * 3 + 1) & ~1;
+            if (y1 > below) y1 = below;
+            if (y0 >= y1) continue;
+            for (int j = 0; j < n; j++) {
+                if (y[j][1] < y0 || y[j][0] > y1) continue;
+                if (y[j][0] < y0) y0 = y[j][0];
+                if (y[j][1] > y1) y1 = y[j][1];
+                n--;
+                y[j][0] = y[n][0];
+                y[j][1] = y[n][1];
+                j = -1; /* it may touch one of the earlier ones now */
+            }
+            y[n][0] = y0;
+            y[n++][1] = y1;
+        }
+    return n;
+}
+
+/* Rows in them. */
+static int overlay_again_rows(const live_overlay *overlay, int below)
+{
+    int y[OVERLAY_PARTS][2], rows = 0;
+    for (int n = overlay_again(overlay, below, y); n-- > 0;) rows += y[n][1] - y[n][0];
+    return rows;
 }
 
 /* Dispatch half the rows to a persistent helper below the decoder's RT
@@ -528,12 +604,12 @@ static void render_nv12(const uint32_t *src, unsigned height, unsigned stride,
     pthread_mutex_unlock(&j->lock);
 }
 
-/* Output rows that may be pre-staged: everything above the topmost area of the menu or
+/* Output rows that may be pre-staged without a list (early_ui_now): everything above the topmost area of the menu or
  * HUD in the last frame (ui_rows), and never below this. Rows staged under the menu had to
  * be scaled a second time with it, on one thread: scale_us 12.1 ms against 1.4 ms with it
  * closed, 16.0 of the 16.7 ms frame in all (bench, 2026-12-14). */
 #define PRESTAGE_ROWS 1010
-/* More rows than this under an area that is new in this frame: scale the whole picture
+/* More rows than this to draw again with what is new in this frame: scale the whole picture
  * again on all threads instead of the second pass on one. */
 #define RESTAGE_MAX (DISP_H / 4)
 
@@ -549,9 +625,10 @@ static void render_yuv_split(const cubic_geometry *g, int par, const uint32_t *s
                              int y0, int y1, cubic_overlay ov_fn, const live_overlay *overlay, int share);
 
 /* Pre-stage ready YUV rows of shm->build_slot onto pending ION buffer while s2_sdr_daemon decodes.
- * only_gen != 0 (exp_race, the surface is already on VIDEO0): rows of that field only (gen, slot). */
-static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max_rows,
-                                 uint8_t *dst, yuv_stage_t *st, uint32_t only_gen, uint32_t only_slot)
+ * only_gen != 0 (exp_race, the surface is already on VIDEO0): rows of that field only (gen, slot).
+ * overlay: drawn on them (early_ui_now), NULL: nothing. */
+static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max_rows, uint8_t *dst, yuv_stage_t *st,
+                                 uint32_t only_gen, uint32_t only_slot, const live_overlay *overlay)
 {
     if (!shm || shm->magic != SDR_SHM3_MAGIC || !dst) return 0;
     uint32_t b = __atomic_load_n(&shm->build_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
@@ -585,13 +662,15 @@ static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max
     const uint32_t commit0 = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
     int y = st->done_y;
     const int chunk = g_prestage_par && parallel_count == 2 ? PRESTAGE_PAR_CHUNK : PRESTAGE_CHUNK;
+    const int drawn_from = overlay ? overlay_first_row(overlay->ui->area, overlay->ui->areas, DISP_H) : DISP_H;
     while (y < upto) {
         const int y1 = upto - y > chunk ? y + chunk : upto;
+        const cubic_overlay ov_fn = y1 > drawn_from ? compose_live_row : NULL;
         if (chunk > PRESTAGE_CHUNK)
-            render_yuv_split(g, par, shm->pixels[b], (int)(2u * sl->stride), dst, y, y1, NULL, NULL, 0);
+            render_yuv_split(g, par, shm->pixels[b], (int)(2u * sl->stride), dst, y, y1, ov_fn, overlay, 0);
         else
             cubic_render_rows(g, &yuv_cache, (const uint8_t *)shm->pixels[b], (int)(2u * sl->stride),
-                              dst, DISP_STRIDE, y, y1, NULL, NULL);
+                              dst, DISP_STRIDE, y, y1, ov_fn, overlay);
         y = y1;
         if (__atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE) != commit0) break;   /* finish it on all cores */
     }
@@ -605,7 +684,7 @@ static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int aspect_16_9, int max
     return dt;
 }
 
-/* Lowest output row that may be pre-staged when nothing is drawn over the picture. */
+/* Lowest output row that may be pre-staged when nothing is drawn over the picture, or a list is drawn with the rows. */
 static int prestage_rows(const sdr_shm3_t *shm)
 {
     return shm->flags & SHM3_FLAG_TAIL ? DISP_H : PRESTAGE_ROWS;
@@ -614,7 +693,8 @@ static int prestage_rows(const sdr_shm3_t *shm)
 /* SHM3_FLAG_TAIL: from the last quarter of a field on, stay here and scale each row as it comes, until the commit.
  * A turn of the main loop for every few rows would take longer than the rows. Returns the time spent scaling. */
 #define TAIL_WAIT_US 6000u
-static uint64_t tail_follow(const sdr_shm3_t *shm, uint32_t commit, int aspect_16_9, int max_rows, uint8_t *dst, yuv_stage_t *st)
+static uint64_t tail_follow(const sdr_shm3_t *shm, uint32_t commit, int aspect_16_9, int max_rows, uint8_t *dst, yuv_stage_t *st,
+                            const live_overlay *overlay)
 {
     uint64_t work = 0;
     if (!st->gen || !(shm->flags & SHM3_FLAG_TAIL)) return 0;
@@ -626,7 +706,7 @@ static uint64_t tail_follow(const sdr_shm3_t *shm, uint32_t commit, int aspect_1
         const uint32_t pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE) != commit) break;
         const int before = st->done_y;
-        work += try_prestage_yuv(shm, aspect_16_9, max_rows, dst, st, gen, slot);
+        work += try_prestage_yuv(shm, aspect_16_9, max_rows, dst, st, gen, slot, overlay);
         if (!st->gen) break;
         if (st->done_y != before) continue;
         const uint64_t now = now_us();
@@ -713,20 +793,10 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
 
     if (y_from < DISP_H) render_yuv_split(g, par, src, pitch, dst, y_from, DISP_H, ov_fn, overlay, share);
 
-    if (ov_fn && y_from > 0) {
-        for (unsigned ri = 0; ri < overlay->strip.count + overlay->ui->areas; ++ri) {
-            const overlay_rect *area = ri < overlay->strip.count ? &overlay->strip.rect[ri]
-                                                                 : &overlay->ui->area[ri - overlay->strip.count];
-            int oy0 = ((int)area->first * 3) & ~1;
-            int oy1 = ((int)area->end * 3 + 1) & ~1;
-            if (oy0 < 0) oy0 = 0;
-            if (oy1 > y_from) oy1 = y_from;
-            if (oy0 < oy1) {
-                cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE,
-                                  oy0, oy1, ov_fn, overlay);
-            }
-        }
-    }
+    int again[OVERLAY_PARTS][2];
+    const int parts = overlay_again(overlay, y_from, again);
+    for (int i = 0; i < parts; i++)
+        cubic_render_rows(g, &yuv_cache, (const uint8_t *)src, pitch, dst, DISP_STRIDE, again[i][0], again[i][1], ov_fn, overlay);
 }
 
 #define NBUFS 4
@@ -940,7 +1010,7 @@ static int beam_send(const sdr_shm3_t *shm, uint32_t commit, yuv_stage_t *st, vo
         now = now_us();
         if (complete || now >= deadline) break;
         yuv_stage_t next = *st;
-        t->work += try_prestage_yuv(shm, st->aspect, prestage_rows(shm), dst, &next, 0u, 0u);
+        t->work += try_prestage_yuv(shm, st->aspect, prestage_rows(shm), dst, &next, 0u, 0u, NULL);
         if (next.gen == st->gen && next.slot == st->slot) *st = next; /* else the commit came just now */
         now = now_us();
         if (now >= deadline) continue;
@@ -2451,10 +2521,12 @@ int main(int argc, char **argv)
                 g_rc.aborts++;
                 staged.gen = 0; staged.done_y = 0;
             }
-            prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, early ? BEAM_CUT : ui_rows, ion_va[pending_slot], &staged,
-                                            g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot);
+            const live_overlay *const with_rows = early_ui_now(now_us());
+            const int most_rows = with_rows ? prestage_rows(shm) : ui_rows;
+            prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, early ? BEAM_CUT : most_rows, ion_va[pending_slot], &staged,
+                                            g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot, with_rows);
             if (!early && !g_race.on && !g_dl.cap)
-                prestage_us += tail_follow(shm, last_commit, ic.aspect_16_9, ui_rows, ion_va[pending_slot], &staged);
+                prestage_us += tail_follow(shm, last_commit, ic.aspect_16_9, most_rows, ion_va[pending_slot], &staged, with_rows);
             if (early && staged.gen && staged.gen != beam.decided && staged.done_y == BEAM_CUT && beam_can_send(staged.h, !!(staged.fmt & SHM3_FMT_FIELD))) {
                 sent = beam_send(shm, last_commit, &staged, disp_inst, plane, pending_slot, ion_va[pending_slot], &by_beam);
                 n3_lcd_trouble(beam.trouble);
@@ -2539,7 +2611,10 @@ int main(int argc, char **argv)
         const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
         uint64_t start_blit = now_us(), frame_scale = 0;
         ui_draw(&ui, &view);
-        if (view.status_line) ui_cache_find(&status_cache, &ui);
+        if (!(sfmt & SHM3_FMT_YUV)) {
+            early_ui.made = 0;
+            if (view.status_line) ui_cache_find(&status_cache, &ui);
+        }
         picture_only = beam_on && !ui.areas && !strip_visible(strip);
         if (sent) { /* on the LCD already */
             if (lcd_field) n3_lcd_submitted(0, sts);
@@ -2572,9 +2647,15 @@ int main(int argc, char **argv)
             int staged_ok = (staged.gen != 0u && staged.gen == sgen && staged.slot == sidx &&
                              staged.w == sw && staged.h == sh && staged.stride == sstride &&
                              staged.fmt == sfmt && staged.aspect == ic.aspect_16_9);
-            live_overlay overlay = { .strip = { .canvas = work_canvas }, .ui = &ui };
+            live_overlay overlay = { .strip = { .canvas = work_canvas }, .ui = &ui, .under = early_ui.made ? &early_ui.list : NULL };
+            if (staged_ok && early_ui_now(start_blit) && ui_same_rows(&early_ui.list, &ui)) {
+                overlay.ui = &early_ui.list; /* it is on the staged rows already */
+            } else {
+                early_ui.made = 0; /* the cache is this list's now */
+                if (view.status_line) ui_cache_find(&status_cache, &ui);
+            }
             ui_rows = overlay_first_row(ui.area, ui.areas, prestage_rows(shm));
-            if (staged_ok && staged.done_y - ui_rows > RESTAGE_MAX) staged_ok = 0;
+            if (staged_ok && overlay_again_rows(&overlay, staged.done_y) > RESTAGE_MAX) staged_ok = 0;
             int y_from = staged_ok ? staged.done_y : 0;
             if (!staged_ok) restage_n++;
             if (strip_visible(strip)) {
@@ -2650,7 +2731,8 @@ int main(int argc, char **argv)
             if (g_vs_want) vsync_note_push(now_us());
         }
         n3_lat_add(&g_lat, sts, now_us());
-        if (view.status_line) ui_cache_build(&status_cache);
+        early_ui_make(&ui, old_latency < 0 && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);
+        if (view.status_line && !early_ui.made) ui_cache_build(&status_cache);
         frames++;
 
 report:;

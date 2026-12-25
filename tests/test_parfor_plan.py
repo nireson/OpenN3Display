@@ -303,7 +303,7 @@ def test_prestage_par_is_opt_in_and_shares_the_finish_split() -> None:
     assert "#define PRESTAGE_PAR_CHUNK (3 * PRESTAGE_CHUNK)" in DISP
     stage = _func(DISP, "static uint64_t try_prestage_yuv(")
     assert "const int chunk = g_prestage_par && parallel_count == 2 ? PRESTAGE_PAR_CHUNK : PRESTAGE_CHUNK;" in stage
-    assert "render_yuv_split(g, par, shm->pixels[b], (int)(2u * sl->stride), dst, y, y1, NULL, NULL, 0);" in stage
+    assert "render_yuv_split(g, par, shm->pixels[b], (int)(2u * sl->stride), dst, y, y1, ov_fn, overlay, 0);" in stage
     assert "!= commit0) break;" in stage   # still looks at commit_seq after every chunk
     finish = _func(DISP, "static void render_yuv_finish(")
     assert "render_yuv_split(g, par, src, pitch, dst, y_from, DISP_H, ov_fn, overlay, share);" in finish

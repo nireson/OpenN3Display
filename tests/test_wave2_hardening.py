@@ -439,13 +439,15 @@ def test_rows_under_the_menu_or_hud_are_scaled_once() -> None:
     on one thread (scale_us 1.4 -> 12.1 ms, work_us 16.0 ms of a 16.7 ms frame)."""
     disp = _read("n3_analog_disp.c")
     call = disp[disp.index("prestage_us += try_prestage_yuv("):]
-    assert "ui_rows," in call[:call.index(";")]
+    assert "early ? BEAM_CUT : most_rows," in call[:call.index(";")]
+    # Below the menu only with the list that is drawn on the rows at once (test_early_ui.py).
+    assert "const int most_rows = with_rows ? prestage_rows(shm) : ui_rows;" in disp
     live = disp[disp.index("if (sfmt & SHM3_FMT_YUV) {\n            if (sw"):]
     live = live[:live.index("} else if")]
     # The limit comes from what is on screen now, before the receiver's strip at row 0 is added.
     assert (live.index("ui_rows = overlay_first_row(ui.area, ui.areas,") < live.index("SHM3_OVL_H, 0, SHM3_OVL_W"))
     # A panel that just opened over many prepared rows: start again on all threads.
-    drop = live.index("staged.done_y - ui_rows > RESTAGE_MAX")
+    drop = live.index("overlay_again_rows(&overlay, staged.done_y) > RESTAGE_MAX")
     assert live.index("ui_rows = overlay_first_row(") < drop < live.index("int y_from = staged_ok")
     stage = disp[disp.index("static uint64_t try_prestage_yuv("):]
     assert stage.index("if (upto > max_rows) upto = max_rows;") < stage.index("cubic_render_rows(")
