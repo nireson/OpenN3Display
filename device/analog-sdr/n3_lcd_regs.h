@@ -69,6 +69,12 @@ static int n3_regs_now(void)
     return -1;
 }
 
+/* The output is off. A change made here ends with it on, so DJI's side has turned it off. */
+static int n3_regs_dark(void)
+{
+    return n3_regs_lcdc && n3_regs_get(n3_regs_lcdc, N3_LCDC_ON) != 1u;
+}
+
 static int n3_regs_known(uint32_t htotal, uint32_t vtotal)
 {
     for (int k = 0; k < N3_REGS_TIMINGS; ++k)

@@ -369,11 +369,10 @@ static void test_vsync_grid(void)
     n3_lcd_want_beam(0, 0);
     CHECK(s.beam == 0);
     s.good = 1;
-    s.put_index = 0;
-    n3_lcd_submitted(5, 7);
-    s.beam = 1;
-    n3_lcd_submitted(5, 7);
-    CHECK(s.push[0] == 5 && s.push[1] == 7);
+    s.put_index = s.field_index = 0;
+    n3_lcd_submitted(9, 7);
+    n3_lcd_submitted(0, 8);                                      /* sent by Beam, before the field had ended */
+    CHECK(s.push[0] == 9 && s.put_index == 1 && s.field[0] == 7 && s.field[1] == 8);
 }
 #endif
 
