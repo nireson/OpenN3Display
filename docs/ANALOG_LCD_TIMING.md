@@ -130,6 +130,33 @@ not predict a flight.
 | +30 | 10 | 31 s | 3.25 ms | 22 of 52061 |
 | +50 | 2, then 60 Hz | 835 s | 4.53 ms | 0 of 3870 |
 
+### Phases for early rows
+
+`n3_lcd_want_early` asks for another phase: the mean time from the end of a field to the VSYNC that begins to show it, +3000 to -8000 µs. Below 0 the VSYNC comes first, and the rows below the scan are
+drawn while it runs. `n3_lcd_early_range` names the range around it. The rules are those of complete frames, with three differences. All `[OFFLINE]`, on the simulated display:
+
+- With a known drift a lock begins up to half a life (150 s) to one side of the wanted time, never closer than 0.2 ms to an end of the range.
+- A camera that would cross the range in less than two minutes (over 15 ppm for a range of 2 ms) gets complete frames until the next channel change.
+- The phase leaves the range by up to 0.3 ms before it is corrected, 0.85 ms with a camera 30 to 50 ppm off: 6 s outside, seen through a mean that is itself up to 0.2 ms off.
+
+A move from one kind of phase to another is a correction: two changes of the 40.
+
+### fast_lock: in step in under a second
+
+**Not proven on the panel. Film it first ([below](#the-film-before-fast_lock)).** A frame begins when the controller's output is turned on. With the bench file `fast_lock` the watcher turns the output off in the gap after a
+picture, writes the timing, and turns it on up to 6 ms late, so that the VSYNC comes at the right moment. One such restart moves the phase by up to 6 ms, so up to three are made, some 0.1 s apart. The longest time from VSYNC to
+VSYNC is 22.5 ms `[MODEL]`. None of 375 changes *by the driver* with less than 24.5 ms was black `[LIVE]`, but the driver may treat the panel's link otherwise.
+
+- **At the start** the first pictures are drawn and held back until the camera's phase is known, 0.35 s, and the LCD is in step. In step 0.6 s after the first field in the simulation, plus what the disk needs to sync
+  `lcd_step_mark` beyond that. After 0.9 s the picture is shown in any case, and the lock comes the slow way.
+- **In flight** only while the picture is gone: a correction that is due soon, or a move to another phase. All else goes the slow way, also a new camera.
+- **One fault ends it for the session:** the link's error word, no VSYNC after a restart, or no gap found. The driver then gives 60 Hz if needed.
+- **A dark LCD must not last.** The renderer pushes nothing during the restarts. The watcher says in shared memory when it turns the output off (`dark_by`), and takes that back when a VSYNC has come. If none came for 60 ms, the renderer kills the
+  watcher and asks the driver for 60 Hz. With watcher or renderer killed at any moment the LCD was dark for 46 ms at most, with a watcher that slept too long for 80 ms `[MODEL]`. If both are killed inside the pause, the LCD stays dark until the launcher's
+  `--lcd-restore` or the next start: both count an output that is off as a fault.
+- **DJI's side turns the display off:** outside the pause it is only looked at, as ever. The watcher reads the output's word back right after it turned the output on, so if it is off later, that was DJI's side. Inside the pause of up to 6 ms the two
+  cannot be told apart, and the display is turned on again.
+
 ### When the lock does harm
 
 The renderer counts the refreshes that passed without a new picture because a push came late (`missed=`, `n3_miss` in `n3_lat_stats.h`). In step, that is every refresh that repeats a picture. It gives the lock up, until the next
@@ -266,6 +293,7 @@ The difference, 4.5 ms, has an error of about 5 ms. **Off was not counted in thi
 - More than one N3, and more than one camera's drift. The register words and the DSI version are from a single unit.
 - More changes a session than before. No correction for drift has been seen on goggles yet: the runs ended before one was due.
 - Heat and battery with the LCD in step for a whole flight.
+- **The phases for early rows and `fast_lock`:** never on goggles.
 
 ## For the bench
 
@@ -275,6 +303,7 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | --- | --- | --- |
 | `old_latency_mode` with 0, 1 or 2 in it | the old Off, Standard or Ultra, in the receiver and the renderer. Anything else in it is ignored | at start |
 | `no_lcd_step` | the LCD stays at 60 Hz and is never touched, all the rest as always. Also for a panel that dislikes the change | at start |
+| `fast_lock` | the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
 | `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
 | `exp_beam_early` | the old Ultra's phase earlier by the µs written in it (0 to 3000; 0: the first phase). Without the file 1000 | before a lock |
 | `no_beam_replace` | a busy queue ends the old Ultra's early rows, as before | with every report |
@@ -300,8 +329,25 @@ A line every 2 s in the renderer's log says what the LCD does (`[OFFLINE]`, this
 | `vsync_late_us=` | the latest VSYNC stamp of these 2 s against their own pace. Above about 500 the stamps wait for a busy core, and `phase_us` and `missed` are not exact |
 | `lat_p99_us=` | the 99th percentile that belongs to `lat_us` |
 
+With `fast_lock` each restart has a line, `LCDPHASE delayed restart 1: output off 4966 us (asked 4966), 21421 us from VSYNC to VSYNC, link word 0x0, still 4754 us to the phase`, and the result one:
+`locked 59.94006 Hz before the first picture, 533 ms after its first field` or `phase set while the picture was gone`. `no more delayed restarts in this session` names the fault.
+
 `LCDPHASE` lines report each lock, each return to 60 Hz with its reason, and link resets. With the old Ultra a `beam:` line every 2 s counts the fields sent early, the others by reason (`wait`, `phase`, `margin`, `queue`, `late`)
 and gives the least time left before the scan. A change made in the menu is logged as `menu: name = value`.
+
+### The film before fast_lock
+
+`n3_lcd_film` shows a picture for a phone at 240 fps and changes the timing 0.6 s apart: from 60 to 59.94 Hz with a delay, from 59.94 Hz to itself with a delay, and back to 60 Hz without one. The delay is 0, 2, 4 and 6 ms in turn. It is not in the
+bundle. `[OFFLINE]`: it was built, and its changes ran on the simulated display.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_lcd_film.ps1
+adb push build/n3_lcd_film device/analog-sdr/n3_lcd_film.sh /data/local/tmp/odji/
+adb shell "chmod 755 /data/local/tmp/odji/n3_lcd_film; sh /data/local/tmp/odji/n3_lcd_film.sh 24" > film.log
+```
+
+The two numbers are the round and its delay in ms, the squares under them the next change of the round (the third is the one without a delay). `n3_lcd_film.sh 24 6000` makes all rounds with 6 ms. `film.log` has the time, the gap and the link's word of each
+change. It runs with DJI's UI stopped, refuses beside a session, ends after three faults or two minutes, and gives 60 Hz and the UI back. Look for a black picture, a picture that jumps sideways, and lines that stay.
 
 The logs of the eight sessions before the last are in `/data/local/tmp/odji/old_logs/<number>/`, the highest number the newest, at most
 256 KB a file. The PC app's report takes them along. `[OFFLINE]`
