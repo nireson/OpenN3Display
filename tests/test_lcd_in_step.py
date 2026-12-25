@@ -96,7 +96,7 @@ int main(void)
     CHECK(gave_up < 0);
     /* the count starts with the first status; then drops in every report, none at 60 Hz */
     memset(&g, 0, sizeof g); drops = 50; drops_before = -1;
-    lcd.locked = 0; lcd.changes = 2;
+    lcd.locked = 0; lcd.changes = 2; before = lcd;
     for (int i = 0; i < 8; i++) report(0);
     CHECK(!g.free_drops);
     lcd.locked = 1; lcd.changes = 3;
@@ -104,6 +104,7 @@ int main(void)
     for (int i = 0; i < 5; i++) { drops += 3; CHECK(gave_up < 0); report(0); }
     CHECK(gave_up == N3_LCD_OVERLOAD);
     /* a timing change: the VSYNCs stamped before it are not used */
+    CHECK(disp_vsync(NULL, NULL, NULL) == 7);
     miss_follow(0);
     CHECK(!miss.edges);
     miss_follow(1);
@@ -179,6 +180,9 @@ def test_the_lcd_step_is_decided_once_at_start() -> None:
     assert "yuv_geom[par].hlinear = yuv_geom[par].vlinear = old_latency > 0;" in main
     assert "const int ultra = old_latency == 2;" in main
     # the comparison with round 1 is not cut short, and clips and the menu are told to the watcher
-    assert "if (old_latency < 0) lcd_judge(" in main
+    assert "if (old_latency < 0) lcd_judge(&give_up, &lcd, &lcd_before, ic.read.seq ? ic.read.rt_drops : -1, &rt_drops_before);" in main
+    view = _func("static ui_view ui_now(")
+    assert ".status_line = ic->show_osd && old_latency < 1 && !searching," in view          # Standard and Ultra had none
+    assert ".filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt," in view
     assert "n3_lcd_video(2);" in main and "n3_lcd_menu(ic.menu.page != MP_CLOSED);" in main
     assert re.search(r"n3_lcd_retuned\(\);\s+give_up = \(n3_give_up\)\{0\};", main)
