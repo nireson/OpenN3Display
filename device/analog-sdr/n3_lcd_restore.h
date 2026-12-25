@@ -78,7 +78,8 @@ static int n3_lcd_restore_main(int argc, char **argv)
     int asked = 0;
     for (int i = 1; i < argc; ++i) asked |= !strcmp(argv[i], "--lcd-restore");
     if (!asked) {
-        (void)n3_lcd_lock_file(LOCK_SH);
+        /* Not the recorder (--avc): it touches no display register, and may still close its file after the renderer's end. */
+        if (argc < 2 || strncmp(argv[1], "--avc", 5)) (void)n3_lcd_lock_file(LOCK_SH);
         return -1;
     }
     prctl(PR_SET_NAME, "n3_lcd_restore", 0, 0, 0); /* one that hangs must not pass for a renderer */

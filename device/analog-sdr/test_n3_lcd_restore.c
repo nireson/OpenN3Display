@@ -159,6 +159,8 @@ int main(void)
     after_session(0, 0, 0); /* a normal start: only the lock */
     CHECK(run(NULL) == -1 && sim.lock == LOCK_SH && !sim.opened);
     CHECK(run("--synth-test") == -1 && !sim.opened);
+    after_session(0, 0, 0); /* the recorder, the same binary: it writes no display register and may outlive the renderer */
+    CHECK(run("--avc") == -1 && !sim.lock && !sim.opened);
 
     CHECK(run("--lcd-restore") == 0 && !sim.writes && !sim.asked); /* a normal end: looked at, nothing written, no wait */
     CHECK(sim.now == 100000000u);
