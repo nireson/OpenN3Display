@@ -3340,3 +3340,36 @@ The owner wants no separate mode. About 10 of the 32 ms from antenna to light in
 **Tests** `[OFFLINE]`, Windows, 2026-12-24, all test files on the joined branch: **1,681 passed, 5 skipped** (they need Linux or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. **They have not run on Linux yet**; the CI does that. After the repairs all test files that touch the renderer, the LCD, the bundle or these docs ran again: 1,027 passed, 5 skipped, and both display tests through the adapter.
 
 Files, after the reviews: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `033e27b3`, `n3_analog_launcher.sh` `35ec3008`. The radio hooks are those of the first round (`418c1975`, `540be1be`).
+
+## 48. Early rows, fast lock and hardware replay joined (2026-12-25, PC only)
+
+Branch `feat/all`, on top of §47. **Nothing of it has run on goggles**, and no number here is measured on them. Each part is off without its bench file: `early_rows` (and `early_hold`), `fast_lock`, `hw_replay`. How they work: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md) and `n3_vdec.h`. What to check: [AGENT_KT §7.2](AGENT_KT.md), item 13.
+
+**The simulation** `[MODEL]`: the whole of `n3_analog_disp.c` and its LCD watcher, compiled for the PC, against a simulated receiver, display controller, `VIDEO0` queue, menu keys and disk. It knows for each refresh which field every row came from. The time for scaling, the time the disk needs and the jitter are assumptions, so it finds faults of order and timing between the parts, and does not predict latency, CPU load or what the panel does. It is a scratch program and not in git.
+
+| Mean time from the end of a field to the VSYNC that shows it, in step `[MODEL]` | |
+|---|---:|
+| Complete frames, as without files | 8 ms |
+| `early_rows` 1 / 2 / 3 | 1.5 / -3 / -7.5 ms |
+
+A negative number: the scan begins before the field ends. These are the phases asked for, reached in the simulation. What they bring from light to light is not known.
+
+**Found when the parts were joined** `[OFFLINE]`, each reproduced first, or with a test that fails without the repair:
+
+- **The wish for a phase was written twice a turn**, 0 and then the one for early rows. A watcher that read in between went back to 60 Hz and early rows did not come back.
+- **Early rows began right at a lock.** The VSYNCs are counted anew for 0.7 s then, and the calculated scan was up to 0.5 ms wrong, 1.4 ms with `fast_lock`. They wait now, and stop before a change, as the old Ultra does.
+- **The status line drawn with the rows was on without a file**, one picture old. The bytes differed from §47 from the first picture on. It comes with `early_rows` only now. The gain it may have without early rows is left for after the goggles test.
+- **A clip begun when a correction was due** would have been met by a delayed restart: up to 6 ms dark in front of it.
+- **The way back to early rows after a weak signal** waited until the menu closed, not behind the open menu.
+
+**Without files as before** `[OFFLINE]`, against `5e3b1c9` (§47):
+
+- LCD: 3,226 simulated sessions of the watcher, 242,952 register writes and driver calls, the same in kind, value and time, and the same log.
+- Renderer: 73 simulated sessions, about 100,000 pictures with random content (480 and 240 lines, menu, message, clip, PAL, loss, noise, late fields, another channel, recording, a killed renderer, `no_lcd_step`, `old_latency_mode`): every picture has the same bytes, every register write and driver call is the same. **One difference:** the first picture with the menu open goes out about 7 ms sooner, because only the rows under it are drawn again.
+- The receiver's picture: the golden hashes of `test_audit_golden.py`.
+
+**With files** `[MODEL]`: 160 sessions of 30 to 50 s, each file alone, each level of `early_rows`, and all three together, with the situations above, weak signal and a killed renderer. No picture with rows of a wrong source, no delayed restart in front of a picture, 60 Hz at every end, longest time from VSYNC to VSYNC 22.5 ms. The simulation notices when the waits for a lock, for the hold at the start or for a field that is late are taken out. It does not reach the restart before a clip: only `test_n3_lcd.c` covers that. With `hw_replay` it only showed that the file changes nothing else; the decoder itself ran against a fake library (`test_n3_vdec.c`).
+
+**Tests** `[OFFLINE]`, Windows, 2026-12-25, all 89 test files on the joined branch: **1,718 passed, 5 skipped** (they need Linux, host threads or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. They have not run on Linux yet; the CI does that.
+
+Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `a1f370c6`, two builds with the same bytes. The launcher and the radio hooks are those of §47.

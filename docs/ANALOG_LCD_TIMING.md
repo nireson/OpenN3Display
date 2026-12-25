@@ -62,7 +62,7 @@ Times are `[LIVE]`. "Same bytes" is `[OFFLINE]`.
 | The I/Q thread first publishes the sample the decoder waits for | about -0.08 ms at p50 and p95. Same bytes | `iq_cut_at_need` |
 | The interpolated FP16 samples are used again in the comb | USB to `VIDEO0`: median -56 µs, p95 -121 µs. Same bytes; 183,296 B more decoder state. In the merged decoder the lines `hx` of ANALOG_RESEARCH §44 do this | `hx` |
 | The status line's blends are kept between pictures | decoded field to `VIDEO0`: p50 -0.54 ms, p95 -0.80 ms. Single slow pictures remain (17.9 ms cached, 13.5 ms uncached). About 700 KB | `n3_ui_cache.h` |
-| Status line and messages are drawn with the rows of the picture, from the list of the picture before (at most 40 ms old), so nothing on it holds up the last rows. If other rows are covered than before, those are drawn again; with the menu open the picture is drawn as before | Not timed on goggles. The same bytes as drawn at the end from the list used `[OFFLINE]`; values are one picture old | `early_ui`, `tests/test_early_ui.py` |
+| What is new on the picture (menu, message, status line) makes only the rows under it be drawn again, not all rows below it | the first picture with the menu open goes out about 7 ms sooner `[MODEL]`. Same bytes. Not timed on goggles | `overlay_again` |
 
 What the filters cost `[LIVE]`, in the closing decode / USB to `VIDEO0`, median, strong signal: Streak filter +532 / +938 µs, Mono comb in monochrome
 +346 / +316 µs, Weak-signal adapt +8 / +8 µs, Chroma smooth within the variation. This was with whole last strips. `[OFFLINE]` Chroma smooth finishes a strip's
@@ -133,7 +133,7 @@ not predict a flight.
 
 ### Phases for early rows
 
-`n3_lcd_want_early` asks for another phase: the mean time from the end of a field to the VSYNC that begins to show it, +3000 to -8000 µs. Below 0 the VSYNC comes first, and the rows below the scan are
+The renderer writes the phase it wants once a turn, `n3_lcd_want_early` with `early_rows`, else `n3_lcd_want_beam`: both write the same word, and the watcher acts on whatever it reads there. `n3_lcd_want_early` asks for another phase: the mean time from the end of a field to the VSYNC that begins to show it, +3000 to -8000 µs. Below 0 the VSYNC comes first, and the rows below the scan are
 drawn while it runs. `n3_lcd_early_range` names the range around it. The rules are those of complete frames, with three differences. All `[OFFLINE]`, on the simulated display:
 
 - With a known drift a lock begins up to half a life (150 s) to one side of the wanted time, never closer than 0.2 ms to an end of the range.
@@ -150,7 +150,8 @@ VSYNC is 22.5 ms `[MODEL]`. None of 375 changes *by the driver* with less than 2
 
 - **At the start** the first pictures are drawn and held back until the camera's phase is known, 0.35 s, and the LCD is in step. In step 0.6 s after the first field in the simulation, plus what the disk needs to sync
   `lcd_step_mark` beyond that. After 0.9 s the picture is shown in any case, and the lock comes the slow way.
-- **In flight** only while the picture is gone: a correction that is due soon, or a move to another phase. All else goes the slow way, also a new camera.
+- **In flight** only while the picture is gone: a correction that is due soon, or a move to another phase. All else goes the slow way, also a new camera. A clip or a picture of another standard that takes the place of
+  the camera's is a picture too: no delayed restart then.
 - **One fault ends it for the session:** the link's error word, no VSYNC after a restart, or no gap found. The driver then gives 60 Hz if needed.
 - **A dark LCD must not last.** The renderer pushes nothing during the restarts. The watcher says in shared memory when it turns the output off (`dark_by`), and takes that back when a VSYNC has come. If none came for 60 ms, the renderer kills the
   watcher and asks the driver for 60 Hz. With watcher or renderer killed at any moment the LCD was dark for 46 ms at most, with a watcher that slept too long for 80 ms `[MODEL]`. If both are killed inside the pause, the LCD stays dark until the launcher's
@@ -292,7 +293,10 @@ single fields. The normal way sends whole 480-line pictures, as Off did, and Off
   channel need four fields on time first. Poor sync, a sudden change of light or one field that ends late do not stop early rows.
 - **Weak signal:** after 10 s with fewer than 85, 65 or 40 % early fields (1, 2, 3), or more than 4 % repeated pictures (or more than complete frames had in this session), complete frames. Once a
   session. Back after 3 good minutes, with the menu open or no picture.
-- The LCD's phase comes from the watcher (`n3_lcd_want_early`, `n3_lcd_early_range`).
+- The LCD's phase comes from the watcher (`n3_lcd_want_early`, `n3_lcd_early_range`). Early rows begin 0.7 s after a lock, when the VSYNCs are counted anew (`n3_lcd_beam_ready`): before that the calculated scan was up to 1.4 ms wrong `[MODEL]`.
+  They stop 40 ms before a change.
+- **Status line and messages** are drawn with the rows then, from the list of the picture before (at most 40 ms old), so nothing on it holds up the last rows; its values are one picture old. If other rows are covered than before,
+  those are drawn again. Without the file every picture has its own list, as always (`early_ui`, `tests/test_early_ui.py`).
 - The recorder copies the receiver's complete field, never this surface.
 
 ## Glass to glass
@@ -327,7 +331,9 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | `early_hold` with 20 to 400 in it | with `early_rows`: rows from 720 on are drawn only when the calculated scan is so many rows away. For a film: the smallest number without old rows in the picture's lower third shows where the scan really is | at start |
 | `no_lcd_step` | the LCD stays at 60 Hz and is never touched, all the rest as always. Also for a panel that dislikes the change | at start |
 | `fast_lock` | the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
+| `hw_replay` | MP4 clips play on the hardware decoder, in a process of its own; at any error the software decoder goes on (`n3_vdec.h`). First run `n3_analog_disp --vdec-check CLIP.MP4` | at start |
 | `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
+| `lcd_delay` | not a switch: the watcher's note that a delayed restart is under way. One that is found at a start was cut short, and the output is put right | at start |
 | `exp_beam_early` | the old Ultra's phase earlier by the µs written in it (0 to 3000; 0: the first phase). Without the file 1000 | before a lock |
 | `no_beam_replace` | a busy queue ends the old Ultra's early rows, as before | with every report |
 | `no_ultra_hold` | the old Ultra stays Ultra on a weak signal | at start |
