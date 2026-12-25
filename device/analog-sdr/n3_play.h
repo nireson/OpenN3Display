@@ -2,6 +2,10 @@
 /* Read only the two layouts produced by this project. */
 #include "n3_mjdec.h"
 #include "n3_mp4.h"
+#if !defined(N3_REPLAY_TEST) || defined(N3_VDEC_TEST)
+#define REPLAY_HW
+#include "n3_vdec.h"
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -31,7 +35,19 @@ typedef struct {
     int dropped;               /* the last picture was not drawn */
     unsigned cost, draw, mean; /* running means: decoding a picture, drawing one, showing one (us) */
     replay_stats all, part; /* the whole replay; since the last log line */
+    /* Hardware decoder (replay_hw) */
+    int hw;             /* it decodes this clip */
+    unsigned sps_size;  /* of config */
+    int again;          /* a decoder starts in the middle: config goes in front of the next picture, too */
+    long data;          /* place of picture 0 in the file */
+    unsigned next;      /* number of the next picture to be shown */
+    unsigned hw_us;     /* this thread's work for the pictures inside, without drawing */
+    unsigned hw_shown;
+    const char *hw_why; /* why the clip is decoded in software although hw_replay is there */
 } replay;
+#ifndef REPLAY_HW
+static void replay_hw_open(replay *r) { (void)r; }
+#endif
 static unsigned read_be(const uint8_t *p) {
     return ((unsigned)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
 }
@@ -118,6 +134,8 @@ static int replay_open(replay *r, FILE *f) {
                 r->config_size += 4;
                 memcpy(r->config + r->config_size, p + a, len);
                 r->config_size += len;
+                if (!j)
+                    r->sps_size = len;
                 a += len + 1;
             }
         }
@@ -125,6 +143,7 @@ static int replay_open(replay *r, FILE *f) {
     }
     if (!r->sync)
         r->kind = calloc(r->frames ? r->frames : 1, 1);
+    r->data = (long)data;
     return r->frames && times == r->frames && r->config_size && data >= 36 &&
            !fseek(f, (long)data, SEEK_SET);
 }
@@ -153,7 +172,8 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
             fgetc(r->f);
         return n;
     }
-    unsigned n = read_be(r->sizes + i * 4), skip = i ? 0 : r->config_size;
+    unsigned n = read_be(r->sizes + i * 4), skip = i && !r->again ? 0 : r->config_size;
+    r->again = 0;
     *delay = replay_us(r, i);
     if (!*delay || n < 5 || skip > cap || n > cap - skip)
         return -1;
@@ -182,6 +202,7 @@ static int replay_next(replay *r, uint8_t *dst, unsigned cap, unsigned *delay) {
  *     come out as usual. The last one before the cut stays for the time that was left out.
  *  3. The clock restarts only for the time the SD card kept a read waiting (replay_frame), and in a
  *     clip more than REPLAY_RESYNC_US late that has no key picture to go to.
+ * The hardware decoder does not wait for the drawing, so with it every picture is drawn (no rule 1).
  * In an AVI every picture stands alone: one that is late is left out for the newest that is due, not decoded.
  * The caller only asks once now >= due. */
 #define REPLAY_BEHIND_US 250000u
@@ -339,7 +360,7 @@ static int replay_pace(replay *r, uint64_t now) {
         return 1;
     if (now > replay_read_at(r) + REPLAY_RESYNC_US)
         replay_restart(r, now);
-    else if (r->period && lag > r->period && !r->dropped && r->cost + r->draw / 2 < r->mean) {
+    else if (!r->hw && r->period && lag > r->period && !r->dropped && r->cost + r->draw / 2 < r->mean) {
         r->dropped = 1;
         return 0;
     }
@@ -375,13 +396,17 @@ static void replay_log(replay *r, uint64_t now, int end) {
     const uint64_t wall = now - s->wall_from;
     if (!s->wall_from || !s->decoded || !wall || (!end && wall < REPLAY_LOG_US))
         return;
+    char hw[96] = "";
+    if (r->hw_why)
+        snprintf(hw, sizeof hw, " hw_pictures=%u hw_error=\"%s\"", r->hw_shown, r->hw_why);
     fprintf(stderr,
             "Replay%s: clip_ms=%llu wall_ms=%llu speed=%.3f decode_us=%u/%u draw_us=%u decoded=%u drawn=%u "
-            "undrawn=%u skipped=%u jumps=%u restarts=%u stall_ms=%u lag_max_ms=%u frame=%u/%u\n",
+            "undrawn=%u skipped=%u jumps=%u restarts=%u stall_ms=%u lag_max_ms=%u frame=%u/%u decoder=%s%s\n",
             end ? " total" : "", (unsigned long long)(s->clip_us / 1000u), (unsigned long long)(wall / 1000u),
             (double)s->clip_us / (double)wall, replay_decode_us(s, 50), replay_decode_us(s, 95),
             s->drawn ? (unsigned)(s->draw_us / s->drawn) : 0u, s->decoded, s->drawn, s->decoded - s->drawn, s->skipped,
-            s->jumps, s->restarts, (unsigned)(s->stall_us / 1000u), (unsigned)(s->lag_max / 1000u), r->index, r->frames);
+            s->jumps, s->restarts, (unsigned)(s->stall_us / 1000u), (unsigned)(s->lag_max / 1000u), r->index, r->frames,
+            r->hw ? "hw" : "sw", hw);
     r->part = (replay_stats){.wall_from = now};
 }
 
@@ -452,6 +477,9 @@ static struct {
     int (*decode)(void *, frame_prefix *, int *, void *);
 } av;
 static void replay_close(replay *r) {
+#ifdef REPLAY_HW
+    vdec_stop();
+#endif
     if (av.frame)
         av.free_frame(&av.frame);
     if (av.ctx)
@@ -463,6 +491,7 @@ static void replay_close(replay *r) {
     *r = (replay){0};
 }
 static int h264_open(void);
+static int h264_start(int cheap);
 #ifndef N3_REPLAY_TEST
 /* AVDictionary helpers live in libavutil; a dlsym on libavcodec's handle also searches
  * its dependencies. Without them the decoder opens single-threaded as before. */
@@ -544,16 +573,141 @@ static int h264_open(void) {
     return h264_start(0);
 }
 #endif
+#define REPLAY_NOT_YET 3
+#ifdef REPLAY_HW
+/* The decoder's picture is NV12 already. It lies in ordinary cached memory, read only. */
+static void play_copy_nv12(const vdec_picture *v, uint8_t *dst, unsigned dst_stride, const play_overlay *ov) {
+    uint8_t row[VDEC_W];
+    for (unsigned y = 0; y < VDEC_H; y++)
+        for (int chroma = 0; chroma <= (int)(y & 1); chroma++) {
+            const uint8_t *from = chroma ? v->uv + (size_t)(y / 2) * v->uv_stride : v->y + (size_t)y * v->y_stride;
+            const int at = (int)y - chroma; /* as in play_to_nv12 */
+            if (ov && ov->on_row(ov->ctx, at, chroma)) {
+                memcpy(row, from, VDEC_W);
+                ov->compose(row, at, chroma, ov->ctx);
+                from = row;
+            }
+            memcpy(dst + (size_t)(chroma ? VDEC_H + y / 2 : y) * dst_stride, from, VDEC_W);
+        }
+}
+/* After replay_open, on the clip service's thread. Without the bench file it does nothing. */
+static void replay_hw_open(replay *r) {
+    if (!vdec.wanted || r->fps)
+        return;
+    r->hw_why = vdec_unfit(r->config + 4, r->sps_size);
+    for (unsigned i = 0; i < r->frames && !r->hw_why; i++)
+        if (read_be(r->sizes + i * 4) > VDEC_STRM_BYTES - sizeof r->config)
+            r->hw_why = "picture too large";
+    if (r->hw_why)
+        return;
+    r->hw = vdec_start();
+    if (!r->hw)
+        r->hw_why = vdec.why;
+}
+/* The decoder failed. The software one goes on at the next key picture that was not shown yet: at most half a second
+ * later, or at the start if nothing was. The clip's clock keeps running (replay_pace). */
+static void replay_to_software(replay *r) {
+    long at = r->data;
+    uint64_t left_out = 0;
+    unsigned i = 0;
+    for (; i < r->frames && (i < r->next || !replay_is_key(r, i, at)); i++) {
+        if (i >= r->next)
+            left_out += replay_us(r, i);
+        at += (long)read_be(r->sizes + i * 4);
+    }
+    const unsigned n = i - r->next;
+    r->all.skipped += n;
+    r->part.skipped += n;
+    replay_advance(r, left_out);
+    r->index = fseek(r->f, at, SEEK_SET) ? r->frames : i;
+    r->nheld = 0;
+    r->again = 1;
+    r->hw = 0;
+    r->hw_why = vdec.why;
+}
+/* replay_frame on the hardware decoder. It is kept VDEC_AHEAD pictures ahead, so the next one is ready when it is due.
+ * 2: picture shown (or left out, show == 0), REPLAY_NOT_YET: ask again, 0: end, -1: the decoder failed. Never waits for
+ * the decoder, only for the card. */
+static int replay_hw(replay *r, int show, uint8_t *nv12, unsigned nv12_stride, const play_overlay *ov, uint8_t *data,
+                     unsigned cap) {
+    if (vdec.fd < 0) /* sending failed in the last call, which has set r->next */
+        return -1;
+    uint64_t from = now_us();
+    vdec_picture v;
+    r->next = vdec.n ? vdec.no[0] : r->index;
+    const int got = vdec_take(&v, 0);
+    if (got < 0)
+        return -1;
+    if (got) {
+        const uint64_t taken = now_us();
+        const int first = !r->all.decoded;
+        r->hw_us += (unsigned)(taken - from);
+        if (first)
+            r->due = r->all.wall_from = r->part.wall_from = taken;
+        replay_count(r, first ? 0 : r->hw_us, replay_release(r));
+        r->hw_us = 0;
+        r->hw_shown++;
+        if (show)
+            play_copy_nv12(&v, nv12, nv12_stride, ov);
+        vdec_give_back(v.frame);
+        from = now_us();
+        if (show) {
+            replay_mean(&r->draw, from - taken);
+            r->all.drawn++;
+            r->part.drawn++;
+            r->all.draw_us += from - taken;
+            r->part.draw_us += from - taken;
+        }
+    } else if (r->index >= r->frames &&
+               (!vdec.n || (r->all.decoded && vdec_now() - vdec.since > VDEC_LAST_US))) {
+        return 0;
+    }
+    r->next = vdec.n ? vdec.no[0] : r->index;
+    while (vdec.n < VDEC_AHEAD && r->index < r->frames) {
+        unsigned delay = 0;
+        const uint64_t read = now_us();
+        const int len = replay_next(r, data, cap, &delay);
+        const uint64_t waited = now_us() - read;
+        if (len <= 0) { /* a broken end, or the card is gone: what is inside is still shown */
+            r->frames = r->index - 1;
+            break;
+        }
+        replay_mean(&r->mean, delay);
+        if (waited > REPLAY_STALL_US && r->all.decoded) {
+            replay_restart(r, r->due + waited);
+            from += waited;
+            r->all.stall_us += waited;
+            r->part.stall_us += waited;
+        }
+        vdec_lower_level(data, (unsigned)len);
+        if (!vdec_send(data, (unsigned)len, r->index - 1))
+            return got ? 2 : -1; /* the next call fails, too, and starts the software */
+        replay_hold(r, delay);
+    }
+    r->hw_us += (unsigned)(now_us() - from);
+    return got ? 2 : REPLAY_NOT_YET;
+}
+#endif
 /* Decode the next picture and set r->due to the end of it. AVI (640x360 MJPEG): into canvas, returns 1.
  * MP4 (1920x1080 H.264): straight into the NV12 surface nv12 with the overlay on top, returns 2; with
  * show == 0 the picture is decoded (later ones refer to it) but not drawn. 0: end or error.
  * Frame threads hand pictures back a few packets late (got == 0 at first); at the end of
- * the clip empty packets drain them. Each is shown for its own time (r->held). */
+ * the clip empty packets drain them. Each is shown for its own time (r->held).
+ * REPLAY_NOT_YET: only with the hardware decoder, nothing was drawn; ask again. */
 static int replay_frame(replay *r, int show, uint32_t *canvas, uint8_t *nv12, unsigned nv12_stride,
                         const play_overlay *ov) {
     static uint8_t data[REPLAY_AVI_PICTURE + 64];
     unsigned delay = 0;
     const int first = !r->all.decoded;
+#ifdef REPLAY_HW
+    if (r->hw) {
+        const int got = replay_hw(r, show, nv12, nv12_stride, ov, data, sizeof data - 64);
+        if (got >= 0)
+            return got;
+        replay_to_software(r);
+        return r->index < r->frames ? REPLAY_NOT_YET : 0;
+    }
+#endif
     if (!r->fps && !av.ctx && !h264_open())
         return 0;
     uint64_t start = now_us();
@@ -619,4 +773,81 @@ static int replay_frame(replay *r, int show, uint32_t *canvas, uint8_t *nv12, un
     }
     return r->fps ? 1 : 2;
 }
+#ifdef REPLAY_HW
+/* ---- n3_analog_disp --vdec-check CLIP ----
+ * Decodes a clip (its first 30 s) with the hardware as fast as it goes and shows nothing. Then the software decoder, here
+ * with its deblocking filter, takes the first pictures again: H.264 is exact, so every one must be the same byte for byte.
+ * That proves the layout of the frames, their cache handling and their order. 0: all well. */
+#define VDEC_CHECK_ALL 1800u
+#define VDEC_CHECK_SAME 120u
+static uint64_t vdec_sum(const uint8_t *nv12) {
+    uint64_t sum = 1469598103934665603ull, eight;
+    for (unsigned y = 0; y < VDEC_H * 3 / 2; y++)
+        for (unsigned x = 0; x < VDEC_W; x += 8) {
+            memcpy(&eight, nv12 + (size_t)y * VDEC_STRIDE + x, 8);
+            sum = (sum ^ eight) * 1099511628211ull;
+        }
+    return sum;
+}
+static int vdec_check(const char *path) {
+    static uint64_t sums[VDEC_CHECK_SAME];
+    const char *busy = vdec_session();
+    if (busy) {
+        printf("vdec-check: %s is running, stop it first\n", busy);
+        return 1;
+    }
+    uint8_t *nv12 = malloc((size_t)VDEC_STRIDE * VDEC_H * 3 / 2);
+    unsigned n = 0, same = 0, soft = 0, differs = 0, left = 0;
+    int ok = nv12 != NULL;
+    const unsigned free_before = vdec_mem_free();
+    vdec.wanted = 1;
+    for (int hw = 1; hw >= 0 && ok; hw--) {
+        replay r = {0};
+        FILE *f = fopen(path, "rb");
+        if (!f || !replay_open(&r, f)) {
+            printf("vdec-check: %s is not a clip of ours\n", path);
+            ok = 0;
+        } else if (hw) {
+            replay_hw_open(&r);
+            const uint64_t from = now_us();
+            const unsigned free_open = vdec_mem_free();
+            for (int got = 0; r.hw && n < VDEC_CHECK_ALL && (got = replay_frame(&r, 1, NULL, nv12, VDEC_STRIDE, NULL));) {
+                if (got == REPLAY_NOT_YET)
+                    usleep(200);
+                else if (n++ < VDEC_CHECK_SAME)
+                    sums[n - 1] = vdec_sum(nv12);
+            }
+            const uint64_t us = now_us() - from;
+            ok = r.hw && n == (r.frames < VDEC_CHECK_ALL ? r.frames : VDEC_CHECK_ALL);
+            left = r.frames;
+            printf("vdec-check: hardware: pictures=%u of %u ms=%llu fps=%.1f copy_us=%u stamps=%s mem_free_mb=%u/%u "
+                   "error=\"%s\"\n",
+                   n, left, (unsigned long long)(us / 1000u), us ? n * 1e6 / (double)us : 0.0,
+                   r.all.drawn ? (unsigned)(r.all.draw_us / r.all.drawn) : 0u, vdec.stamps > 0 ? "yes" : "no",
+                   free_before >> 10, free_open >> 10, r.hw_why ? r.hw_why : "");
+        } else if (h264_start(0)) {
+            while (soft < n && soft < VDEC_CHECK_SAME && replay_frame(&r, 1, NULL, nv12, VDEC_STRIDE, NULL) == 2) {
+                const int equal = vdec_sum(nv12) == sums[soft++];
+                same += equal;
+                if (!equal && !differs)
+                    differs = soft;
+            }
+            printf("vdec-check: against software: same=%u of %u first_different=%u\n", same, soft, differs);
+            ok = soft && same == soft;
+        } else {
+            printf("vdec-check: no software decoder to compare with\n");
+            ok = 0;
+        }
+        replay_close(&r);
+    }
+    const uint64_t from = vdec_now();
+    while (!vdec_reap() && vdec_now() - from < 2 * VDEC_GONE_US)
+        usleep(5000);
+    printf("vdec-check: process %s, mem_free_mb=%u\nvdec-check: %s\n",
+           vdec.old ? "still runs" : vdec.old_killed ? "killed" : "ended by itself", vdec_mem_free() >> 10,
+           ok && !vdec.old ? "OK" : "FAILED");
+    free(nv12);
+    return !(ok && !vdec.old);
+}
+#endif
 #endif

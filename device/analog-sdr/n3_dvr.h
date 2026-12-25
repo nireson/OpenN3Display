@@ -131,7 +131,10 @@ static int svc_open(void) {
         close(fd);
         return 0;
     }
-    return replay_open(&player, f); /* on failure the display thread closes player */
+    if (!replay_open(&player, f))
+        return 0; /* the display thread closes player */
+    replay_hw_open(&player);
+    return 1;
 }
 static void svc_spawn(void) {
     char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, NULL};
@@ -408,6 +411,10 @@ static void dvr_collect(input_ctl_t *ic) {
 }
 static void dvr_poll(input_ctl_t *ic) {
     dvr_collect(ic);
+#ifdef REPLAY_HW
+    if (!svc_busy())
+        (void)vdec_reap(); /* the last clip's decoder process */
+#endif
     /* AVI (daemon) recordings: a stop the pilot did not ask for is shown. */
     if (avi_was && !avi_active && !user_stop)
         dvr_notify(avi_error ? "REC ERROR - AVI STOPPED" : "REC STOPPED", 1,

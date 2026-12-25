@@ -2039,6 +2039,14 @@ int main(int argc, char **argv)
         _exit(avc_run(1, 1, 0));
     if (argc == 4 && !strcmp(argv[1], "--avc"))
         _exit(avc_run(0, atoi(argv[2]), atoi(argv[3])));
+    /* The replay's hardware decoder (n3_vdec.h): its process, and the bench check of it. */
+    if (argc == 3 && !strcmp(argv[1], "--vdec"))
+        _exit(vdec_main(atoi(argv[2])));
+    if (argc == 3 && !strcmp(argv[1], "--vdec-check")) {
+        const int bad = vdec_check(argv[2]);
+        fflush(stdout);
+        _exit(bad);
+    }
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;
@@ -2078,6 +2086,8 @@ int main(int argc, char **argv)
                                   old_latency == 2 ? "Ultra" : old_latency ? "Standard" : "Off");
     if (!lcd_step) fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz (%s)\n", old_latency ? NO_LCD_STEP_PATH : OLD_LATENCY_PATH);
     if (!synth_test) n3_lcd_start(lcd_step);
+    vdec.wanted = access(VDEC_PATH, F_OK) == 0;
+    if (vdec.wanted) fprintf(stderr, "n3_analog_disp: " VDEC_PATH ": MP4 clips play on the hardware decoder\n");
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {
@@ -2409,6 +2419,7 @@ int main(int argc, char **argv)
                 blit_max = work_max = 0;
                 continue;
             }
+            if (got == REPLAY_NOT_YET) { usleep(1000); continue; } /* hardware decoder; the surface stays ours */
             if (!show) continue;
             /* MP4 is already in the surface at 1920x1080 with the banner; AVI is 640x360. */
             if (got == 1) render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
