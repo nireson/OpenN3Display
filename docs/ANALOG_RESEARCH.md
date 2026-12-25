@@ -3370,6 +3370,18 @@ A negative number: the scan begins before the field ends. These are the phases a
 
 **With files** `[MODEL]`: 160 sessions of 30 to 50 s, each file alone, each level of `early_rows`, and all three together, with the situations above, weak signal and a killed renderer. No picture with rows of a wrong source, no delayed restart in front of a picture, 60 Hz at every end, longest time from VSYNC to VSYNC 22.5 ms. The simulation notices when the waits for a lock, for the hold at the start or for a field that is late are taken out. It does not reach the restart before a clip: only `test_n3_lcd.c` covers that. With `hw_replay` it only showed that the file changes nothing else; the decoder itself ran against a fake library (`test_n3_vdec.c`).
 
-**Tests** `[OFFLINE]`, Windows, 2026-12-25, all 89 test files on the joined branch: **1,718 passed, 5 skipped** (they need Linux, host threads or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. They have not run on Linux yet; the CI does that.
+**Tests** `[OFFLINE]`, Windows, 2026-12-25, all 89 test files on the joined branch, with the repairs below: **1,720 passed, 5 skipped** (they need Linux, host threads or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. They have not run on Linux yet; the CI does that.
 
-Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `a1f370c6`, two builds with the same bytes. The launcher and the radio hooks are those of §47.
+**After three reviews of the joined branch** `[OFFLINE]`, each repair with a test that fails without it:
+
+- **Early rows and the LCD's lock ended in the same report** when a signal turned bad quickly: both rules count five bad reports, and 60 Hz came before complete frames in step had been tried. It had
+  happened in 2 of the 160 sessions "with files" above too, without being noticed. In 60 simulated weak sessions `[MODEL]` 33 before the repair (20, 9 and 4 of 20 at level 1, 2 and 3), 0 after it, all 60 with the one move to complete frames. What was counted at 60 Hz now outlives that move, so the
+  overload rule still works when the new lock comes soon.
+- **`fast_lock` could hold the first picture back for the whole session** if the watcher was killed after its last restart, while it wrote its log. And `lcd_delay` was made and removed while the renderer must not draw, so a slow `/data`
+  kept a picture away that was back. The simulated renderer had hidden the first: it reported without a picture, which the real one does not.
+- **The film script** ended with SIGPIPE when nobody read its output any more, before 60 Hz and DJI's UI came back.
+- The test of the replay decoder accepted wrong settings for DJI's library, and a frame read after it was given back. The code was right. Nine such faults are noticed now.
+
+Without files the renderer still does the same as before the repairs: 13 simulated sessions of it, and 168,635 register writes and driver calls of the watcher, same in kind, value and time `[OFFLINE]`. The 160 sessions "with files" ran again without a fault `[MODEL]`.
+
+Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `b33374f4`, two builds with the same bytes. The launcher and the radio hooks are those of §47.

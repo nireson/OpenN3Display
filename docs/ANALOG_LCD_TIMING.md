@@ -149,10 +149,12 @@ picture, writes the timing, and turns it on up to 6 ms late, so that the VSYNC c
 VSYNC is 22.5 ms `[MODEL]`. None of 375 changes *by the driver* with less than 24.5 ms was black `[LIVE]`, but the driver may treat the panel's link otherwise.
 
 - **At the start** the first pictures are drawn and held back until the camera's phase is known, 0.35 s, and the LCD is in step. In step 0.6 s after the first field in the simulation, plus what the disk needs to sync
-  `lcd_step_mark` beyond that. After 0.9 s the picture is shown in any case, and the lock comes the slow way.
+  `lcd_step_mark` beyond that. After 0.9 s the picture is shown in any case, and the lock comes the slow way. Restarts that have begun by then are finished first (0.98 s at most, also with a slow disk or log `[MODEL]`).
+  If the watcher is killed while the picture is held back, the renderer notices it at the next field, gives 60 Hz back and shows the picture.
 - **In flight** only while the picture is gone: a correction that is due soon, or a move to another phase. All else goes the slow way, also a new camera. A clip or a picture of another standard that takes the place of
   the camera's is a picture too: no delayed restart then.
 - **One fault ends it for the session:** the link's error word, no VSYNC after a restart, or no gap found. The driver then gives 60 Hz if needed.
+- **Nothing waits for the disk while the renderer must be silent:** `lcd_step_mark` and `lcd_delay` are written before, and `lcd_delay` is removed after. If the picture is back by then, there is no restart.
 - **A dark LCD must not last.** The renderer pushes nothing during the restarts. The watcher says in shared memory when it turns the output off (`dark_by`), and takes that back when a VSYNC has come. If none came for 60 ms, the renderer kills the
   watcher and asks the driver for 60 Hz. With watcher or renderer killed at any moment the LCD was dark for 46 ms at most, with a watcher that slept too long for 80 ms `[MODEL]`. If both are killed inside the pause, the LCD stays dark until the launcher's
   `--lcd-restore` or the next start: both count an output that is off as a fault.
@@ -180,7 +182,7 @@ session left the other timing behind. With `no_lcd_step` it does not run.
 | --- | --- | --- |
 | Analog, normally | the watcher, before the renderer ends | `[LIVE]`, in the old modes |
 | the renderer, killed | the watcher, after at most 0.7 s `[MODEL]` | `[LIVE]`, in the old modes |
-| the watcher, killed | the renderer, with its next 2 s report (`n3_lcd_check`). There are reports only while pictures are shown | `[OFFLINE]` |
+| the watcher, killed | the renderer, with its next 2 s report (`n3_lcd_check`), or at the next field while `fast_lock` holds the first picture back. There are reports only while pictures are shown | `[OFFLINE]` |
 | both | `n3_analog_launcher.sh`, in the stop or the next start: it runs `n3_analog_disp --lcd-restore` (`n3_lcd_restore.h`) | `[OFFLINE]` |
 
 - **One writer at a time.** The renderer and its watcher hold a lock file (`lcd_watch.lock`), and the restore takes it alone. It waits 5 s for both to end, else it leaves the display alone, and it is
@@ -292,7 +294,7 @@ single fields. The normal way sends whole 480-line pictures, as Off did, and Off
 - **Complete frames instead** with the menu open, a clip, a scan, PAL, the receiver's own strip, a VSYNC outside the phase asked for, or too little time for the push. Lost samples and another
   channel need four fields on time first. Poor sync, a sudden change of light or one field that ends late do not stop early rows.
 - **Weak signal:** after 10 s with fewer than 85, 65 or 40 % early fields (1, 2, 3), or more than 4 % repeated pictures (or more than complete frames had in this session), complete frames. Once a
-  session. Back after 3 good minutes, with the menu open or no picture.
+  session. The rule that gives the lock up counts anew from there, so 60 Hz follows only if complete frames do harm too, in five reports of their own. Back after 3 good minutes, with the menu open or no picture.
 - The LCD's phase comes from the watcher (`n3_lcd_want_early`, `n3_lcd_early_range`). Early rows begin 0.7 s after a lock, when the VSYNCs are counted anew (`n3_lcd_beam_ready`): before that the calculated scan was up to 1.4 ms wrong `[MODEL]`.
   They stop 40 ms before a change.
 - **Status line and messages** are drawn with the rows then, from the list of the picture before (at most 40 ms old), so nothing on it holds up the last rows; its values are one picture old. If other rows are covered than before,
@@ -333,7 +335,7 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | `fast_lock` | the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
 | `hw_replay` | MP4 clips play on the hardware decoder, in a process of its own; at any error the software decoder goes on (`n3_vdec.h`). First run `n3_analog_disp --vdec-check CLIP.MP4` | at start |
 | `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
-| `lcd_delay` | not a switch: the watcher's note that a delayed restart is under way. One that is found at a start was cut short, and the output is put right | at start |
+| `lcd_delay` | not a switch: the watcher's note that a delayed restart is about to be made or under way. One that is found at a start was cut short, and the output is put right | at start |
 | `exp_beam_early` | the old Ultra's phase earlier by the µs written in it (0 to 3000; 0: the first phase). Without the file 1000 | before a lock |
 | `no_beam_replace` | a busy queue ends the old Ultra's early rows, as before | with every report |
 | `no_ultra_hold` | the old Ultra stays Ultra on a weak signal | at start |
@@ -387,7 +389,7 @@ adb shell "chmod 755 /data/local/tmp/odji/n3_lcd_film; sh /data/local/tmp/odji/n
 ```
 
 The two numbers are the round and its delay in ms, the squares under them the next change of the round (the third is the one without a delay). `n3_lcd_film.sh 24 6000` makes all rounds with 6 ms. `film.log` has the time, the gap and the link's word of each
-change. It runs with DJI's UI stopped, refuses beside a session, ends after three faults or two minutes, and gives 60 Hz and the UI back. Look for a black picture, a picture that jumps sideways, and lines that stay.
+change. It runs with DJI's UI stopped, refuses beside a session, ends after three faults or two minutes, and gives 60 Hz and the UI back, also when the connection to the PC ends meanwhile (tested with stand-ins on the PC; how the goggles' ADB ends a shell is an `[ASSUMPTION]`). Look for a black picture, a picture that jumps sideways, and lines that stay.
 
 The logs of the eight sessions before the last are in `/data/local/tmp/odji/old_logs/<number>/`, the highest number the newest, at most
 256 KB a file. The PC app's report takes them along. `[OFFLINE]`
