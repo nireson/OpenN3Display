@@ -272,7 +272,7 @@ def test_the_files_are_read_once_at_start() -> None:
 def test_without_the_file_nothing_is_decided_and_the_lcd_is_not_asked() -> None:
     main = DISP[DISP.index("\nint main("):]
     assert "if (early.level) n3_lcd_early_range(" in DISP and DISP.count("n3_lcd_early_range(") == 1
-    assert re.search(r"if \(early\.level\) \{\n\s+early_back\([^\n]*\n\s+n3_lcd_want_early\(", main) and main.count("n3_lcd_want_early(") == 1
+    assert main.count("n3_lcd_want_early(") == main.count("n3_lcd_want_beam(") == 1   # test_one_wish_a_turn
     may = _between("            const int may = ", ";", main)
     for need in ("early.level", "!early.whole", "with_rows", "!strip_was", "ic.menu.page == MP_CLOSED", "!ic.scanning", "shm->mode == 1u", "!g_dl.cap", "!g_race.on"):
         assert need in may, need
@@ -280,6 +280,42 @@ def test_without_the_file_nothing_is_decided_and_the_lcd_is_not_asked() -> None:
     assert main.index("if (may && staged.gen") < main.index("early_decide(") < main.index("early_send(")
     assert "if (early.level) early_field(" in main
     assert "if (early.level)\n                snprintf(early_text" in main
+
+
+def test_one_wish_a_turn(tmp_path: Path) -> None:
+    """The watcher, another process, reads the wanted phase at any moment. So a turn of the main loop writes it once: with 0 in
+    between it would go back to 60 Hz. And without the file it hears what it always did."""
+    code = r"""
+#include <stdio.h>
+#include "n3_beam.h"
+enum { MP_CLOSED, MP_MAIN };
+#define STALE_FRAME_US 150000u
+static early_state early;
+static struct { struct { int page; } menu; } ic;
+static uint64_t last_frame_us, at = 10000000;
+static uint64_t now_us(void) { return at; }
+static void n3_lcd_want_beam(int on, int menu) { printf(" beam %d %d", on, menu); }
+static void n3_lcd_want_early(int on, int us, int menu) { printf(" early %d %d %d", on, us, menu); }
+static void n3_lcd_menu(int open) { (void)open; }
+int main(void)
+{
+    static const struct { int level, whole, page, ultra, gone; } C[] = {
+        { 0, 0, 0, 0, 0 }, { 0, 0, 1, 1, 0 }, { 2, 0, 0, 0, 0 }, { 3, 1, 0, 0, 0 }, { 1, 1, 1, 0, 0 }, { 1, 1, 0, 0, 1 }, };
+    for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
+        const int ultra = C[i].ultra, ultra_is_held = 0;
+        early = (early_state){ .level = C[i].level, .whole = C[i].whole, .good = EARLY_GOOD_REPORTS };
+        ic.menu.page = C[i].page;
+        last_frame_us = C[i].gone ? at - 400000 : at;
+""" + _between("        const int beam_on = ", "        if (was_playing && !playing)") + r"""
+        (void)beam_on;
+        printf("\n");
+    }
+    return 0;
+}
+"""
+    out = _run(tmp_path, code)
+    # back to early rows behind the open menu, not when it closes: want_early must not wait for that as a setting does
+    assert out.stdout.splitlines() == [" beam 0 0", " beam 1 1", " early 1 -2800 0", " early 0 -7400 0", " early 1 1500 0", " early 1 1500 0"]
 
 
 def test_bench_files(tmp_path: Path) -> None:
@@ -333,13 +369,14 @@ typedef struct { uint32_t gen, slot, w, h, stride, fmt; int aspect, done_y; } yu
 typedef struct { int locked; } n3_lcd_info;
 typedef int live_overlay;
 enum { MP_CLOSED, MP_MAIN };
-static int step, list_made = 1, locked = 1, quiet, turns, tails, pushes, stages;
+static int step, list_made = 1, locked = 1, settled = 1, quiet, turns, tails, pushes, stages;
 static early_state early;
 static sdr_shm3_t mem, *shm = &mem;
 static uint64_t at, vsync_now;
 static uint64_t now_us(void) { return at; }
 static void n3_lcd_say(n3_lcd_info *l) { l->locked = locked; }
 static uint64_t n3_lcd_last_vsync(uint64_t t) { return t - (t - vsync_now) % BEAM_PERIOD_US; }
+static int n3_lcd_beam_ready(uint64_t t) { (void)t; return settled; }
 static int n3_lcd_quiet(void) { return quiet; }
 static const live_overlay *early_ui_now(uint64_t t) { (void)t; return list_made ? &list_made : NULL; }
 static int prestage_rows(const sdr_shm3_t *s) { (void)s; return 1080; }
@@ -434,6 +471,7 @@ int main(void)
         list_made = 0; CHECK(field() == 0); list_made = 1;
         quiet = 1; CHECK(field() == 0); quiet = 0;
         locked = 0; CHECK(field() == 0); locked = 1;
+        settled = 0; CHECK(field() == 0); settled = 1;   /* just locked, or about to change: where the VSYNCs are is not known */
         mem.mode = 2u; CHECK(field() == 0); mem.mode = 1u;
         CHECK(field() == 1);
     }
@@ -460,7 +498,8 @@ def test_a_field_reaches_the_lcd_once(tmp_path: Path) -> None:
     ("            if (!may) early.in_phase = 0;", "            (void)0;"),                  # the menu counts as a weak signal
     ("!strip_was && ic.menu.page == MP_CLOSED && !ic.scanning &&\n", "!strip_was && !ic.scanning &&\n"),
     ("!by_beam_cut && !out && !g_race.on", "!by_beam_cut && !g_race.on"),
-], ids=["staged_again", "sent_twice", "menu_counts", "menu", "tail"])
+    ("lcd.locked && n3_lcd_beam_ready(tn) ? n3_lcd_last_vsync(tn) : 0", "lcd.locked ? n3_lcd_last_vsync(tn) : 0"),
+], ids=["staged_again", "sent_twice", "menu_counts", "menu", "tail", "just_locked"])
 def test_the_main_loop_sees_a_fault(tmp_path: Path, good: str, bad: str) -> None:
     assert DISP.count(good) == 1, good
     assert _run(tmp_path, _flow(DISP.replace(good, bad))).returncode

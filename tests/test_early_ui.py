@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The status line and messages are drawn together with the rows of the picture, from the list of the picture before, so that
-they no longer delay it. The renderer's own code (functions and the two places in its main loop) is cut out of
+"""With early rows (bench file early_rows) the status line and messages are drawn together with the rows of the picture, from the
+list of the picture before, so that they no longer delay it. Without the file they are drawn as ever. The renderer's own code (functions and the two places in its main loop) is cut out of
 n3_analog_disp.c and must give the bytes of a picture that is drawn in one go once it is complete: with the list of the picture
 before while that lies on the same rows, else with the new one."""
 from __future__ import annotations
@@ -66,7 +66,7 @@ static struct { int on; } g_race;
 static struct { int cap; } g_dl;
 static struct { int strip_on; } g_rc = {0};
 static struct { int status_line; } view;
-static struct { uint32_t sent; } early; /* no early rows here */
+static struct { int level; uint32_t sent; } early; /* the file is there or not; no row goes out early here */
 static int old_latency = -1;
 static ui_list ui;
 static struct ui_cache status_cache;
@@ -109,8 +109,10 @@ static void reference(const uint32_t *src, int h, uint32_t fmt, const ui_list *l
     cubic_render_rows(&yuv_geom[par], &one, (const uint8_t *)src, 2 * SHM3_MAX_W, want, DISP_STRIDE, 0, DISP_H, compose_live_row, &ov);
 }
 #define FAIL(...) do { printf(__VA_ARGS__); return 1; } while (0)
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argv;
+    early.level = argc == 1;
     static ui_list was;
     things t = { -40, 0, 0, 0, 1 }, before = t;
     yuv_stage_t staged = {0};
@@ -165,7 +167,7 @@ int main(void)
         {
             @COMMIT@
             /* what the pilot sees: the list of before on the same rows, else the new one */
-            const int same = have_list && clock_us - made < 40000 && !before.menu && !t.menu &&
+            const int same = early.level && have_list && clock_us - made < 40000 && !before.menu && !t.menu &&
                              !!before.message == !!t.message && before.status == t.status && (!t.status || before.lines == t.lines);
             const int old = overlay.ui != &ui;
             if (old != (same && staged_ok)) FAIL("round %d: old list %d, expected %d\n", n, old, same);
@@ -189,7 +191,7 @@ int main(void)
         have_list = !t.menu;
         made = clock_us;
     }
-    if (!kept || !again || !whole || slow) FAIL("kept %d, again %d, whole %d, rows left %d\n", kept, again, whole, slow);
+    if (!early.level ? kept || early_ui.made : !kept || !again || !whole || slow) FAIL("kept %d, again %d, whole %d, rows left %d\n", kept, again, whole, slow);
     printf("ok: %d with the rows, %d drawn again, %d whole\n", kept, again, whole);
     return 0;
 }
@@ -205,7 +207,7 @@ def _code(disp: str = DISP) -> str:
         finish = _between("static void render_yuv_finish(", "#define NBUFS 4")
         turn = _between("            const live_overlay *const with_rows", "            const int may = ")
         commit = _between("            int staged_ok = (staged.gen", "            frame_scale = now_us() - start_scale;")
-        after = _between("        early_ui_make(&ui, old_latency", "        frames++;\n")
+        after = _between("        early_ui_make(&ui, early.level", "        frames++;\n")
     finally:
         DISP = keep
     code = HARNESS
@@ -214,19 +216,26 @@ def _code(disp: str = DISP) -> str:
     return code.replace("ROUNDS", "700")
 
 
-def _run(tmp_path: Path, code: str) -> subprocess.CompletedProcess[str]:
+def _run(tmp_path: Path, code: str, *args: str) -> subprocess.CompletedProcess[str]:
     gcc = shutil.which("gcc") or shutil.which("cc")
     if not gcc:
         pytest.skip("Host C compiler unavailable")
     src, exe = tmp_path / "t.c", tmp_path / "t.exe"
     src.write_text(code, encoding="utf-8")
     subprocess.run([gcc, "-std=gnu11", "-O2", "-Wall", "-Wno-unused", "-I", str(ROOT), str(src), "-lm", "-o", str(exe)], check=True, timeout=90)
-    return subprocess.run([str(exe)], timeout=300, capture_output=True, text=True)
+    return subprocess.run([str(exe), *args], timeout=300, capture_output=True, text=True)
 
 
 def test_drawn_with_the_rows_gives_the_same_bytes(tmp_path: Path) -> None:
     done = _run(tmp_path, _code())
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_without_the_file_the_picture_has_its_own_list(tmp_path: Path) -> None:
+    done = _run(tmp_path, _code(), "no early_rows")
+    assert done.returncode == 0, done.stdout + done.stderr
+    done = _run(tmp_path, _code(DISP.replace("early_ui_make(&ui, early.level && ", "early_ui_make(&ui, early.level + 1 && ")), "no early_rows")
+    assert done.returncode, done.stdout
 
 
 @pytest.mark.parametrize("good, bad", [
@@ -244,8 +253,8 @@ def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str) -> None:
 
 def test_wiring() -> None:
     main = DISP[DISP.index("int main(int argc"):]
-    assert "early_ui_make(&ui, old_latency < 0 && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in main
-    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);\n            if (!rc && lcd_field)") < main.index("early_ui_make(&ui, old_latency")
+    assert "early_ui_make(&ui, early.level && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in main
+    assert main.index("rc = disp_push(disp_inst, plane, desc[slot]);\n            if (!rc && lcd_field)") < main.index("early_ui_make(&ui, early.level &&")
     # and after a field that went out early the list for the next one is made all the same
     assert "early_ui_make(&ui, ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in _between("            if (went_early) {", "            }\n")
     # every search in the cache for another list makes the early one useless: its parts are the other list's then

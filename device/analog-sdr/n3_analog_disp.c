@@ -359,10 +359,10 @@ static void compose_live_row(uint8_t *out, int y, int chroma, const void *contex
     ui_compose(out, y, chroma, overlay->ui);
 }
 
-/* The menu closed, the list of the picture before is drawn together with the rows of the next one while that is still being
- * decoded. So nothing drawn delays the picture, and its values are one picture old. When it lies on other rows than the new
- * list (a message comes or goes), the rows of both are drawn again once the picture is complete. The menu and cards keep the
- * way of before: rows only above them until the picture is complete. */
+/* With early_rows and the menu closed, the list of the picture before is drawn together with the rows of the next one while that
+ * is still being decoded. So nothing drawn delays the picture, and its values are one picture old. When it lies on other rows
+ * than the new list (a message comes or goes), the rows of both are drawn again once the picture is complete. The menu and cards
+ * keep the way of before: rows only above them until the picture is complete. */
 #define EARLY_UI_AGE_US 40000u /* no older list: two fields and a bit */
 static struct {
     ui_list list;
@@ -2570,12 +2570,13 @@ int main(int argc, char **argv)
             ultra_is_held = held;
         }
         const int beam_on = ultra && !ultra_is_held;
-        n3_lcd_want_beam(beam_on, ic.menu.page != MP_CLOSED);
-        n3_lcd_menu(ic.menu.page != MP_CLOSED);
-        if (early.level) {
+        if (early.level) { /* one of the two, once a turn: the watcher may read the wish at any moment */
             early_back(&early, ic.menu.page != MP_CLOSED || now_us() - last_frame_us >= STALE_FRAME_US);
-            n3_lcd_want_early(!early.whole, early_levels[early.level].vsync_us, ic.menu.page != MP_CLOSED);
+            n3_lcd_want_early(!early.whole, early_levels[early.level].vsync_us, 0); /* no setting: an open menu hides the change */
+        } else {
+            n3_lcd_want_beam(beam_on, ic.menu.page != MP_CLOSED);
         }
+        n3_lcd_menu(ic.menu.page != MP_CLOSED);
         if (was_playing && !playing) {
             t_report = now_us();
             load_from = thread_us();
@@ -2678,7 +2679,7 @@ int main(int argc, char **argv)
                 n3_lcd_say(&lcd);
                 const uint64_t tn = now_us();
                 uint64_t vsync;
-                if (early_decide(&early, staged.gen, tn, lcd.locked ? n3_lcd_last_vsync(tn) : 0, early_held(), &vsync) == EARLY_GO) {
+                if (early_decide(&early, staged.gen, tn, lcd.locked && n3_lcd_beam_ready(tn) ? n3_lcd_last_vsync(tn) : 0, early_held(), &vsync) == EARLY_GO) {
                     early_send(shm, &staged, disp_inst, plane, pending_slot, ion_va[pending_slot], with_rows, vsync, &by_early);
                     prestage_us += by_early.work;
                     pre_since += prestage_us - pre0;
@@ -2908,7 +2909,7 @@ int main(int argc, char **argv)
             if (g_vs_want) vsync_note_push(now_us());
         }
         n3_lat_add(&g_lat, sts, now_us());
-        early_ui_make(&ui, old_latency < 0 && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);
+        early_ui_make(&ui, early.level && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);
         if (view.status_line && !early_ui.made) ui_cache_build(&status_cache);
         frames++;
 
