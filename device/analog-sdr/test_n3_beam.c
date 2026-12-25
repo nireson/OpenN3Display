@@ -423,13 +423,15 @@ static void test_early_signal(void)
         n += 2;
         CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
         n++;
-        for (int i = 0; e_step(&e, n, 0, 1) != EARLY_GO; i++, n++) CHECK(i < 8);
+        for (unsigned i = 0; i < EARLY_STEADY; i++, n++) CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+        CHECK(e_step(&e, n, 0, 1) == EARLY_GO);
         n++;
         /* a field that never came */
         n++;
         CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
         n++;
-        for (int i = 0; e_step(&e, n, 0, 1) != EARLY_GO; i++, n++) CHECK(i < 8);
+        for (unsigned i = 0; i < EARLY_STEADY; i++, n++) CHECK(e_step(&e, n, 0, 1) == EARLY_WAIT);
+        CHECK(e_step(&e, n, 0, 1) == EARLY_GO);
         n++;
         /* PAL, and another channel */
         early_field(&e, n, 0, e_end(n));

@@ -319,3 +319,148 @@ int main(void)
     out = _run(tmp_path, code)
     assert out.stdout.splitlines() == [" 0/0", " range 900 3500 1/0", " range -3200 0 2/20", " range -7900 -4600 3/0", " 0/400", " 0/0", " 0/0"]
     assert out.stderr.count("ignored") == 5
+
+
+FLOW = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "n3_beam.h"
+#include "sdr/sdr_shm3.h"
+#define CHECK(c) do { if (!(c)) { printf("line %d, step %d: %s\n", __LINE__, step, #c); return 1; } } while (0)
+@TIMES@
+typedef struct { uint32_t gen, slot, w, h, stride, fmt; int aspect, done_y; } yuv_stage_t;
+typedef struct { int locked; } n3_lcd_info;
+typedef int live_overlay;
+enum { MP_CLOSED, MP_MAIN };
+static int step, list_made = 1, locked = 1, quiet, turns, tails, pushes, stages;
+static early_state early;
+static sdr_shm3_t mem, *shm = &mem;
+static uint64_t at, vsync_now;
+static uint64_t now_us(void) { return at; }
+static void n3_lcd_say(n3_lcd_info *l) { l->locked = locked; }
+static uint64_t n3_lcd_last_vsync(uint64_t t) { return t - (t - vsync_now) % BEAM_PERIOD_US; }
+static int n3_lcd_quiet(void) { return quiet; }
+static const live_overlay *early_ui_now(uint64_t t) { (void)t; return list_made ? &list_made : NULL; }
+static int prestage_rows(const sdr_shm3_t *s) { (void)s; return 1080; }
+static int early_held(void) { return 1; }
+static struct { int aspect_16_9, scanning; struct { int page; } menu; } ic = { 1, 0, { MP_CLOSED } };
+static struct { int surf; uint32_t gen, slot; } g_rc = { -1, 0, 0 };
+static struct { int on; } g_race;
+static struct { int cap; } g_dl;
+static int rows_now;
+static uint64_t try_prestage_yuv(const sdr_shm3_t *s, int a, int most, void *dst, yuv_stage_t *st, uint32_t g, uint32_t sl, const live_overlay *o)
+{
+    (void)a; (void)most; (void)dst; (void)g; (void)sl; (void)o;
+    stages++;
+    st->slot = s->build_slot; st->gen = s->slot[st->slot].gen; st->done_y = rows_now;
+    return 0;
+}
+static uint64_t tail_follow(const sdr_shm3_t *s, uint32_t c, int a, int most, void *dst, yuv_stage_t *st, const live_overlay *o)
+{ (void)s; (void)c; (void)a; (void)most; (void)dst; (void)st; (void)o; tails++; return 0; }
+static void early_send(const sdr_shm3_t *s, const yuv_stage_t *st, void *i, int8_t p, int slot, void *dst, const live_overlay *o, uint64_t v, beam_times *t)
+{ (void)s; (void)st; (void)i; (void)p; (void)dst; (void)o; (void)v; if (slot < 0) turns = -1000; pushes++; *t = (beam_times){ at, 0, at + 10000, 9000 }; }
+static uint32_t last_commit;
+static int pending_slot, strip_was, by_beam_cut;
+static yuv_stage_t staged;
+static beam_times by_early;
+/* two turns of the main loop before the field is complete; the second is woken by its next rows */
+static void before_commit(void)
+{
+    static void *ion_va[1], *disp_inst;
+    static int8_t plane;
+    static int ui_rows;
+    uint64_t prestage_us = 0, pre_since = 0;
+    for (int t = 0; t < 2; t++) {
+        if (pending_slot < 0) pending_slot = 0;
+        const uint64_t pre0 = prestage_us;
+        const sdr_shm3_slot_t *building = &mem.slot[mem.build_slot];
+        rows_now = t ? 1000 : 600;
+        @TURN@
+        turns++;
+        (void)pre0;
+    }
+    (void)pre_since; (void)ui_rows;
+}
+/* 1: this complete field goes no more to VIDEO0 */
+static int at_commit(uint32_t sgen, uint64_t *sent_at)
+{
+    int sent = 0;
+    beam_times by_beam = {0};
+    @WENT@
+    *sent_at = by_beam.sent;
+    return sent;
+}
+static uint32_t n;
+/* one field: 1 = it went out early */
+static int field(void)
+{
+    const uint64_t end = 100000000u + ++n * (uint64_t)BEAM_PERIOD_US;
+    const int before = pushes;
+    uint64_t sent_at;
+    vsync_now = end + (uint64_t)(int64_t)early_levels[early.level ? early.level : 2].vsync_us - 100u * BEAM_PERIOD_US;
+    mem.build_slot = n % 3u;
+    mem.slot[mem.build_slot].gen = n;
+    at = end + (uint64_t)(int64_t)early_levels[early.level ? early.level : 2].vsync_us - 3000u;
+    staged.gen = 0;
+    tails = stages = 0;
+    before_commit();
+    const int sent = at_commit(n, &sent_at);
+    if (pushes - before != sent || pushes - before > 1) return -1;       /* never twice, and never left out */
+    if (sent && (sent_at != at || tails || stages != 1)) return -2;      /* and nothing is drawn for it again */
+    if (!sent && ((!tails && !g_race.on && !g_dl.cap) || stages != 2)) return -3;                     /* else all as without the file */
+    mem.commit_seq++; last_commit++;
+    if (early.level) early_field(&early, n, 1, end);
+    return sent;
+}
+int main(void)
+{
+    mem.mode = 1u;
+    for (step = 0; step < 20; step++) CHECK(field() == 0 && !early.decided);          /* without the file */
+    for (int level = 1; level <= 3; level++) {
+        early.level = level;
+        for (step = 0; step < 6; step++) field();
+        for (step = 0; step < 50; step++) CHECK(field() == 1);
+        /* what asks for complete frames, and does not count against early rows */
+        int *const stop[] = { &strip_was, &ic.menu.page, &ic.scanning, &g_race.on, &g_dl.cap, &early.whole };
+        for (unsigned i = 0; i < sizeof stop / sizeof *stop; i++) {
+            step = 100 + (int)i;
+            *stop[i] = 1;
+            const uint32_t fields = early.fields;
+            for (int k = 0; k < 5; k++) CHECK(field() == 0 && early.fields == fields && !early.in_phase);
+            *stop[i] = 0;
+            CHECK(field() == 1);
+        }
+        list_made = 0; CHECK(field() == 0); list_made = 1;
+        quiet = 1; CHECK(field() == 0); quiet = 0;
+        locked = 0; CHECK(field() == 0); locked = 1;
+        mem.mode = 2u; CHECK(field() == 0); mem.mode = 1u;
+        CHECK(field() == 1);
+    }
+    return turns < 0;
+}
+"""
+
+
+def _flow(disp: str = DISP) -> str:
+    turn = _between("            const live_overlay *const with_rows", "            if (by_beam_cut && staged.gen", disp)
+    went = _between("        const int went_early = ", "        if (sw == 0 ||", disp)
+    times = re.search(r"typedef struct \{[^}]*\} beam_times;", disp)[0]
+    return FLOW.replace("@TIMES@", times).replace("@TURN@", turn).replace("@WENT@", went)
+
+
+def test_a_field_reaches_the_lcd_once(tmp_path: Path) -> None:
+    done = _run(tmp_path, _flow())
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("good, bad", [
+    ("            if (!out)\n", ""),                                                       # drawn again into the next surface
+    ("            sent = 1;\n            by_beam = by_early;", "            by_beam = by_early;"),   # pushed again when complete
+    ("            if (!may) early.in_phase = 0;", "            (void)0;"),                  # the menu counts as a weak signal
+    ("!strip_was && ic.menu.page == MP_CLOSED && !ic.scanning &&\n", "!strip_was && !ic.scanning &&\n"),
+    ("!by_beam_cut && !out && !g_race.on", "!by_beam_cut && !g_race.on"),
+], ids=["staged_again", "sent_twice", "menu_counts", "menu", "tail"])
+def test_the_main_loop_sees_a_fault(tmp_path: Path, good: str, bad: str) -> None:
+    assert DISP.count(good) == 1, good
+    assert _run(tmp_path, _flow(DISP.replace(good, bad))).returncode
