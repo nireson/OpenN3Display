@@ -40,9 +40,9 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
     for field, source in (("despike", "g_despike"), ("mono_comb", "g_mono_comb"), ("contrast", "g_contrast"),
                           ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness")):
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
-    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC in Low Latency Mode: 6), 8 strips only with the
+    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC: 6), 8 strips only with the
     # exp_strips8 bench file since the parfor row-threshold fix (ANALOG_RESEARCH §40.2, tests/test_parfor_plan.py)
-    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
+    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : fast \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
@@ -168,7 +168,7 @@ def test_di_us_times_every_native_render() -> None:
     timed = _function(DAEMON, "render_native_timed")
     slice_ = _function(DAEMON, "native_slice")
     assert "cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);" in slice_
-    # exp_di_par: over the decode threads; otherwise all rows here, in one call. Timed either way.
+    # NTSC: over the decode threads; otherwise all rows here, in one call. Timed either way.
     assert "if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);" in timed
     assert timed.index("else                     native_slice(0, r1 - r0, 0, &j);") < timed.index("g_di_us_acc +=")
     assert DAEMON.count("cvbs_render_native_rows(") == 1            # only there
@@ -293,12 +293,12 @@ static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna 
                                              "set-antenna dual\n", "set-antenna quad\n" };
 static int dvr_mode;
 typedef struct {
-    int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
+    int band_idx, ch_idx, std_mode, fast_bw, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
     int chroma_smooth, weak_adapt, rf_bw;
-    struct { int low_latency; } menu;
     const char *cmd_path;
 } input_ctl_t;
+static int old_latency = -1;
 static char sent[4096];
 static void send_analog_cmd(const char *path, const char *line)
 {
@@ -310,7 +310,7 @@ static int failures;
 #define CHECK(x) do { if (!(x)) { failures++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
 static input_ctl_t fresh(void)
 {
-    input_ctl_t ic = { .ch_idx = 0, .preset = 1, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
+    input_ctl_t ic = { .ch_idx = 0, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
                        .saturation = 100, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
                        .chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT, .weak_adapt = MENU_WEAK_ADAPT_DEFAULT,
                        .rf_bw = MENU_RF_BW_DEFAULT, .cmd_path = "analog.cmd" };
@@ -353,17 +353,12 @@ int main(void)
     ic = fresh();
     put("conf_v=1\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(neutral(&ic) && !sent_tuning() && ic.preset == 1);
+    CHECK(neutral(&ic) && !sent_tuning() && strstr(sent, "set-preset 1\n"));
     /* A saved QUALITY (the older decoder: 36 fps, lat_us ~40 ms) is never restored at start. */
     ic = fresh();
     put("conf_v=3\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.preset == 1 && strstr(sent, "set-preset 1\n"));
-    ic = fresh();
-    ic.preset = 0;   /* whatever the caller had: a saved HYBRID is HYBRID */
-    put("conf_v=3\npreset=1\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.preset == 1);
+    CHECK(strstr(sent, "set-preset 1\n") && !strstr(sent, "set-preset 0"));
     ic = fresh();
     put(NULL);
     load_and_apply_analog_conf(&ic, 0, 0);
@@ -432,24 +427,38 @@ int main(void)
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
     CHECK(strncmp(text, "conf_v=3\n", 9) == 0);
-    /* Low Latency: Off for a conf without the key (v0.6.3 and older), each mode saved and read back, a value from a
-     * later version is Standard. The receiver only hears on or off. */
-    ic = fresh();
-    put("conf_v=3\nrf_bw=4\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.menu.low_latency == LOW_LATENCY_OFF && strstr(sent, "set-low-latency 0\n"));
-    for (int mode = 0; mode < LOW_LATENCY_MODES; mode++) {
+    CHECK(!strstr(text, "low_latency") && !strstr(text, "preset")); /* settings there are no more */
+    /* low_latency= of an earlier version, whatever it says, changes nothing: the same settings, the same commands, and it
+     * is not saved again. The saved Chroma smooth and filters stay, which the old mode had turned off. */
+    static const char *const said_before[] = { "", "low_latency=0\n", "low_latency=1\n", "low_latency=2\n",
+                                               "low_latency=9\n", "low_latency=\n", "low_latency=x\n" };
+    char want[sizeof sent] = { 0 };
+    input_ctl_t first = fresh();
+    for (unsigned i = 0; i < sizeof said_before / sizeof said_before[0]; i++) {
+        char conf[256];
+        snprintf(conf, sizeof conf, "conf_v=3\n%schroma_smooth=1\ndespike=0\nmono_comb=0\nweak_adapt=0\nosd=1\n", said_before[i]);
         ic = fresh();
-        ic.menu.low_latency = mode;
+        put(conf);
+        load_and_apply_analog_conf(&ic, 0, 0);
+        if (!i) { first = ic; strcpy(want, sent); }
+        CHECK(!memcmp(&ic, &first, sizeof ic) && !strcmp(sent, want));
+        CHECK(ic.chroma_smooth == 1 && !ic.despike && !ic.mono_comb && !ic.weak_adapt && ic.show_osd);
+        CHECK(strstr(sent, "set-chroma-smooth 1\n") && strstr(sent, "set-low-latency 0\n"));
         save_analog_conf(&ic);
-        back = fresh();
-        load_and_apply_analog_conf(&back, 0, 0);
-        CHECK(back.menu.low_latency == mode && strstr(sent, mode ? "set-low-latency 1\n" : "set-low-latency 0\n"));
+        f = fopen(ANALOG_CONF_PATH, "r");
+        memset(text, 0, sizeof text);
+        CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
+        if (f) fclose(f);
+        CHECK(!strstr(text, "low_latency") && strstr(text, "chroma_smooth=1\n") && strstr(text, "despike=0\n"));
     }
-    ic = fresh();
-    put("conf_v=3\nlow_latency=9\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.menu.low_latency == LOW_LATENCY_STANDARD);
+    /* Only the bench file old_latency_mode brings the old modes back. */
+    for (int mode = -1; mode <= 2; mode++) {
+        old_latency = mode;
+        ic = fresh();
+        load_and_apply_analog_conf(&ic, 0, 0);
+        CHECK(strstr(sent, mode > 0 ? "set-low-latency 1\n" : "set-low-latency 0\n"));
+    }
+    old_latency = -1;
     /* A failed write, close or rename leaves the last good analog.conf and no .tmp behind. */
     for (int how = 0; how < 3; how++) {
         put("conf_v=3\nbrightness=5\n");
@@ -498,7 +507,6 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     defines += "\n" + "\n".join(re.search(rf"^#define {n} .*$", MENU, re.M)[0]
                                 for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT",
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
-    defines += "\n" + re.search(r"^enum \{ LOW_LATENCY_OFF.*$", MENU, re.M)[0]
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))

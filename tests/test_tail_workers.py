@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The last rows of a field, with the code under test cut out of n3_analog_disp.c. After the commit three threads take them
-from tail_rows. In Low Latency with NTSC the renderer scales them while the decoder draws them (tail_follow; off with
+from tail_rows. With NTSC the renderer scales them while the decoder draws them (tail_follow; off with
 no_tail_overlap or set-tail-overlap 0; the decoder's side is test_rows_done in sdr/cvbs/test_cvbs.c)."""
 from __future__ import annotations
 
@@ -164,13 +164,13 @@ def test_three_threads_give_the_bytes_of_one(tmp_path: Path, sanitizer: str) -> 
     _run(tmp_path, code.replace("ROUNDS", str(rounds)).replace("TAILS", "20000"), *([sanitizer] if sanitizer else []))
 
 
-def test_only_in_low_latency_and_wired() -> None:
+def test_only_with_ntsc_and_wired() -> None:
     assert "static volatile u32 g_tail_overlap = 1u;" in DAEMON
     assert "g_tail_overlap = path_exists(PATH_NO_TAIL_OVERLAP) ? 0u : 1u;" in DAEMON
     offset = re.search(r'starts_with\(line, "set-tail-overlap "\)\) \{\s*__atomic_store_n\(&g_tail_overlap, parse_dec\(line \+ (\d+)\)', DAEMON)
     assert offset and int(offset[1]) == len("set-tail-overlap ")
-    assert "c.rows_done     = low_latency && g_locked_ntsc && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;" in DAEMON
-    assert "(std_ntsc && __atomic_load_n(&g_low_latency, __ATOMIC_RELAXED) && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |" in DAEMON
+    assert "c.rows_done     = fast && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;" in DAEMON
+    assert "(std_ntsc && fast_ntsc(__atomic_load_n(&g_low_latency, __ATOMIC_RELAXED)) && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |" in DAEMON
     flag = re.compile(r"#define SHM3_FLAG_TAIL\s+\(1u << (\d+)\)")
     assert flag.search(DISP)[1] == flag.search((ROOT / "sdr" / "sdr_shm3.h").read_text(encoding="utf-8"))[1]
 

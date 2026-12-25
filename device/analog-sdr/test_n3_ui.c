@@ -195,16 +195,16 @@ static void menu_tiles(void)
     CHECK(menu_rows(MP_MORE) == 4 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
     CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
     CHECK(menu_tile(MP_MORE, 2, 0) == SET_SATURATION && menu_tile(MP_MORE, 2, 1) == SET_STATUS_LINE);
-    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_tile(MP_MORE, 3, 1) == SET_LOW_LATENCY);
+    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_cols(MP_MORE, 3) == 1);
     CHECK(menu_rows(MP_PICTURE) == 4 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
     CHECK(menu_tile(MP_PICTURE, 1, 0) == SET_SHARPNESS && menu_tile(MP_PICTURE, 1, 1) == SET_GAMMA);
     CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_BW && menu_tile(MP_PICTURE, 2, 1) == SET_STANDARD);
     CHECK(menu_tile(MP_PICTURE, 3, 0) == TILE_BACK);
     CHECK(menu_rows(MP_FILTERS) == 3 && menu_tile(MP_FILTERS, 0, 0) == SET_DESPIKE && menu_tile(MP_FILTERS, 0, 1) == SET_MONO_COMB);
     CHECK(menu_tile(MP_FILTERS, 1, 0) == SET_CHROMA_SMOOTH && menu_tile(MP_FILTERS, 1, 1) == SET_WEAK_ADAPT);
-    CHECK(menu_rows(MP_RECEIVER) == 4 && menu_tile(MP_RECEIVER, 0, 0) == SET_ANTENNA && menu_tile(MP_RECEIVER, 0, 1) == SET_DECODER);
-    CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_AUTOLEVEL && menu_tile(MP_RECEIVER, 1, 1) == SET_VSIGN);
-    CHECK(menu_tile(MP_RECEIVER, 2, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 2) == 1);
+    CHECK(menu_rows(MP_RECEIVER) == 3 && menu_tile(MP_RECEIVER, 0, 0) == SET_ANTENNA && menu_tile(MP_RECEIVER, 0, 1) == SET_AUTOLEVEL);
+    CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 1) == 1);
+    CHECK(menu_tile(MP_RECEIVER, 2, 0) == TILE_BACK && menu_tile(MP_RECEIVER, 2, 1) == SET_VSIGN);
     CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
     CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_CLIPS) == 0 && menu_rows(MP_LOADING) == 0);
 
@@ -237,14 +237,9 @@ static void menu_tiles(void)
     m = at_page(MP_MORE);
     m.row = 2;
     m.col = 1;
-    m.low_latency = 1;
-    CHECK(tile(&m) == SET_STATUS_LINE && act(&m, MK_OK, 11 * S) == ACT_NONE);
+    CHECK(tile(&m) == SET_STATUS_LINE && act(&m, MK_OK, 11 * S) == ACT_SET); /* no setting is ever locked */
     CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && tile(&m) == SET_SATURATION);
     CHECK(act(&m, MK_OK, 11 * S) == ACT_SET);
-    CHECK(menu_low_latency_locked(&m, SET_DECODER) && menu_low_latency_locked(&m, SET_CHROMA_SMOOTH));
-    CHECK(menu_low_latency_locked(&m, SET_DESPIKE));
-    CHECK(!menu_low_latency_locked(&m, SET_ANTENNA));
-    CHECK(!menu_low_latency_locked(&m, SET_WEAK_ADAPT) && !menu_low_latency_locked(&m, SET_LOW_LATENCY));
 
     /* every setting is a tile somewhere, and OK steps it to its next value */
     unsigned found[SET_COUNT] = { 0 };
@@ -294,11 +289,10 @@ static void menu_groups(void)
         CHECK(tile(&by_tile) == TILE_BACK);
         CHECK(act(&by_tile, MK_OK, 11 * S) == ACT_NONE && by_tile.page == key.page && tile(&by_tile) == tile(&key));
     }
-    /* Receiver: the Bandwidth row holds one tile */
+    /* Receiver: the Bandwidth row holds one tile, its long texts need the width */
     m = at_page(MP_RECEIVER);
-    menu_key(&m, MK_DOWN, 11 * S);
     menu_key(&m, MK_RIGHT, 11 * S);
-    CHECK(tile(&m) == SET_VSIGN);
+    CHECK(tile(&m) == SET_AUTOLEVEL);
     menu_key(&m, MK_DOWN, 11 * S);
     CHECK(tile(&m) == SET_RF_BW && m.col == 0);
     menu_key(&m, MK_LEFT, 11 * S);
@@ -1135,7 +1129,7 @@ static ui_view view(menu_page_t page)
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
                       .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ants = 7, .left_shown = 1,
-                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
 
@@ -1242,7 +1236,7 @@ static void draw_pages(void)
     v = view(MP_MORE);
     draw_checked(&v, r);
     CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
-          drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back") && drew("Low Latency Mode"));
+          drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
     CHECK(drew("Brightness, contrast and more"));
     v.picture_adjusted = 1;
     v.filters_on = 3;
@@ -1260,7 +1254,7 @@ static void draw_pages(void)
     CHECK(drew("Streak filter") && drew("Mono comb") && drew("Chroma smooth") && drew("Weak-signal adapt"));
     v = view(MP_RECEIVER);
     draw_checked(&v, r);
-    CHECK(drew("Antenna") && drew("Decoder") && drew("Auto level") && drew("NTSC V-sign") && drew("Bandwidth") &&
+    CHECK(drew("Antenna") && !drew("Decoder") && drew("Auto level") && drew("NTSC V-sign") && drew("Bandwidth") &&
           drew("20 MHz next start") && drew("Joins all 4 antenna inputs"));
 
     v = view(MP_LOADING);
@@ -1331,7 +1325,7 @@ static void draw_help(void)
     static const char *const values[SET_COUNT][10] = {
         [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
         [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
-        [SET_DECODER] = { "Hybrid", "Quality" }, [SET_VSIGN] = { "+1", "-1" },
+        [SET_VSIGN] = { "+1", "-1" },
         [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
                         "10 MHz only" },
         [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
@@ -1364,50 +1358,6 @@ static void draw_help(void)
     v.rec_s = 30;
     draw_checked(&v, r);
     CHECK(drew("Stop recording first") && drew("AVI"));
-    v = view(MP_MORE);
-    g_m.row = 2;
-    g_m.col = 1;
-    g_m.low_latency = 1;
-    v.value[SET_STATUS_LINE] = "Off";
-    draw_checked(&v, r);
-    CHECK(drew("Locked by Low Latency Mode") && drew("Status") && drew("Off"));
-    v = view(MP_MORE);
-    g_m.row = 3;
-    g_m.col = 1;
-    g_m.low_latency = LOW_LATENCY_ULTRA;
-    v.value[SET_LOW_LATENCY] = menu_ll_value(LOW_LATENCY_ULTRA, v.ll = LL_WAITS);
-    draw_checked(&v, r);
-    CHECK(drew("Ultra waits") && drew("Ultra waits for the LCD, up to 20 s"));
-    /* what the mode really does: in the tile also when another one is selected, in full on the helper line, never cut */
-    for (int low = 0; low < LOW_LATENCY_MODES; low++)
-        for (int now = 0; now < LL_STATES; now++)
-            for (int on = 0; on < 2; on++) {
-                g_m.low_latency = low;
-                g_m.col = on;
-                v.value[SET_LOW_LATENCY] = menu_ll_value(low, v.ll = (menu_ll_t)now);
-                draw_checked(&v, r);
-                CHECK(drew(menu_ll_value(low, (menu_ll_t)now)) && !drew_part("..."));
-                CHECK(!on || drew(low ? menu_ll_help(low, (menu_ll_t)now) : "Faster video with BOB scaling"));
-            }
-    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_OFF, LL_WAITS), "Off"));
-    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_STANDARD, LL_RUNS), "Standard on"));
-    /* the open menu itself stops Ultra's early rows: never "on" or "running" */
-    CHECK(!strcmp(menu_ll_value(LOW_LATENCY_ULTRA, LL_RUNS), "Ultra ready"));
-    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_RUNS), "Ready: runs when the menu closes"));
-    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_HELD), "Weak signal: Ultra runs as Standard"));
-    CHECK(!strcmp(menu_ll_help(LOW_LATENCY_ULTRA, LL_HELD_WAITS), "Weak signal: Standard waits for the LCD"));
-    /* Low Latency Mode leaves every antenna setting as it is, Quad too */
-    for (int low = 0; low < LOW_LATENCY_MODES; low++)
-        for (int quad = 0; quad < 2; quad++) {
-            v = view(MP_RECEIVER);
-            g_m.row = g_m.col = 0;
-            g_m.low_latency = low;
-            v.value[SET_ANTENNA] = quad ? "Quad" : "Dual";
-            draw_checked(&v, r);
-            CHECK(drew(quad ? "Quad" : "Dual"));
-            CHECK(drew(quad ? "Joins all 4 antenna inputs" : "Joins antennas 2 and 3"));
-            CHECK(menu_key(&g_m, MK_OK, 11 * S).act == ACT_SET);
-        }
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
@@ -1424,7 +1374,6 @@ static void draw_help(void)
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Best on a weak signal"));
     CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
     CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));
-    CHECK(!strcmp(ui_help(SET_DECODER, "Quality", 0), "The older decoder, to compare"));
     CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));
     CHECK(ui_help(TILE_CHANNEL, "", 0) == NULL && ui_help(SET_ASPECT, "16:9", 0) == NULL);
     /* the first page and the questions draw no helper line */

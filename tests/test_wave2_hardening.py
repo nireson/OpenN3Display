@@ -691,12 +691,10 @@ def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
 
 def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
     disp = _read("n3_analog_disp.c")
-    assert "ic->preset = 1;" in disp
     assert "#define ANALOG_CONF_VERSION 3" in disp
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
-    assert "if (saved_preset == 1 && conf_v >= 2) ic->preset = 1;" in load
     # a saved QUALITY (36 fps, lat_us ~40 ms) is never restored at start: no session inherits it by accident
-    assert "ic->preset = saved_preset" not in load and "ic->preset = 0" not in load
+    assert "set-preset 1\\n" in load and "set-preset %d" not in disp and '"preset"' not in load
     # Decoder preferences reach the daemon even without a conf file.
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")

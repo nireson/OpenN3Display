@@ -774,7 +774,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t 
 #define PATH_ANALOG_ST "b"
 #define ANALG3N_VERSION "10.10.10-longer"
 ''' + helpers + _func("static const char *ant_chain_name(u32 idx)") + r'''
-static u32 g_rf_bw = 5u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
+static u32 g_rf_bw = 5u, g_rt_drops = ~0u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
 static int g_rf_hooked = 1;
 static char g_dvr_clip_path[128], g_scan_mask_hex[24] = "ffffffffffffffffffffff";
 static volatile u32 g_st_on_time;
@@ -805,11 +805,16 @@ int main(void)
     }
     g_rf_hooked = 0; wide = 7;
     write_analog_status_now(1, 0, 0, 0);
-    printf("%d %d %zu\n", good, status_bw(status, &wide, back), longest);    /* stock radio: no bandwidth */
+    printf("%d %d %zu ", good, status_bw(status, &wide, back), longest);     /* stock radio: no bandwidth */
+    long drops = -1;
+    g_rt_drops = 12345u;
+    write_analog_status_now(1, 0, 0, 0);
+    printf("%d\n", status_int(status, "rt_drops=", &drops) && drops == 12345);  /* for the renderer's give-up rule */
     return 0;
 }''').split()
     assert out[:4] == ["1", "1", "16", "0"]
     assert int(out[4]) + 32 < size, (out[4], size)
+    assert out[5] == "1" and 'status_int(text, "rt_drops=", &r.rt_drops)' in _read("n3_analog_disp.c")
     # every word of bw_note() is known to the menu
     notes = set(re.findall(r'"([a-z_]+)"', _func("static const char *bw_note(void)\n{"))) | set(
         re.findall(r'g_bw_note = "([a-z_]+)"', DAEMON)) | {"no_hook", "bench_guarded"}

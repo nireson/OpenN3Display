@@ -255,7 +255,7 @@ static void strip_rows(const cvbs_t *d, int k, int *r0, int *r1)
         *r0 = k * 64;
         *r1 = k == 3 ? 240 : *r0 + 64;
     } else if (d->rows == 240 && d->n_str == CVBS_STRIPS_LOW) {
-        /* Low Latency Mode. Two of 64: the rows Ultra sends early (n3_beam.h) are out as soon as with 4 strips.
+        /* Two of 64: the rows Ultra sends early (n3_beam.h) are out as soon as with 4 strips.
          * Two of 24 at the end: the least that three threads share (n3_parfor_plan.h). */
         static const uint8_t edge[CVBS_STRIPS_LOW + 1] = { 0, 64, 128, 160, 192, 216, 240 };
         *r0 = edge[k];
@@ -488,7 +488,7 @@ typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lam_first; int r0;
     int gqy, gqc;                    /* weak_adapt grain filter scale (cvbs_grain_q), fixed per field: once per strip */
     const cvbs_cs_job_t *cs;         /* chroma_smooth of this strip, run in the render slices, 0 = off */
-    /* render_live_slice: rows not taken yet, rows handed over, one hands over at a time, rows drawn */
+    /* render_live_slice: rows not taken yet, drawn rows dealt with, one hands over at a time, rows drawn */
     int rows, next, given, busy;
     uint8_t drawn[CVBS_H_MAX / CVBS_STRIPS];
 } strip_job_t;
@@ -561,8 +561,9 @@ static void render_slice(int i0, int i1, int sl, void *ctx)
     if (j->cs && i1 > i0) cvbs_cs_stage(d, j->cs, j->r0 + i0, j->r0 + i1, j->r0 + i1 - 1);
 }
 
-/* Rows [r0 + given ..) that are drawn without a gap go to cfg.rows_done. A thread that finds another one here leaves
- * its row to it: that one looks again after it has let go. A lost row stays undrawn, so nothing after it goes out. */
+/* Rows [r0 + given ..) that are drawn without a gap go to cfg.rows_done, with chroma_smooth two rows later (each waits
+ * for its neighbours). A thread that finds another one here leaves its row to it: that one looks again after it has let
+ * go. A lost row stays undrawn, so nothing after it goes out. */
 static void hand_over(strip_job_t *j)
 {
     for (;;) {
@@ -571,7 +572,8 @@ static void hand_over(strip_job_t *j)
         while (n < j->rows && __atomic_load_n(&j->drawn[n], __ATOMIC_SEQ_CST)) n++;
         if (n == given || __atomic_exchange_n(&j->busy, 1, __ATOMIC_SEQ_CST)) return;
         if (n > j->given) {
-            j->d->cfg.rows_done(j->r0 + n);
+            const int final = j->cs ? cvbs_cs_live(j->d, j->cs, j->given, n) : n;
+            if (final) j->d->cfg.rows_done(j->r0 + final);
             __atomic_store_n(&j->given, n, __ATOMIC_SEQ_CST);
         }
         __atomic_store_n(&j->busy, 0, __ATOMIC_SEQ_CST);
@@ -831,7 +833,7 @@ static void render_tracked_strip(cvbs_t *d, const cvbs_view_t *v, int r0, int r1
     }
     if (d->grain_prev && (d->wa & WA_GRAIN)) cvbs_grain_q(d, &job.gqy, &job.gqc);
     if (d->cs && d->yuv) { cvbs_cs_begin(d, r0, r1, &csj); job.cs = &csj; }   /* chroma_smooth in the render slices */
-    const int live = d->cfg.rows_done && d->yuv && !job.cs && r1 == d->rows && r1 - r0 <= (int)sizeof job.drawn;
+    const int live = d->cfg.rows_done && d->yuv && r1 == d->rows && r1 - r0 <= (int)sizeof job.drawn;
     run_slices(d, r1 - r0, live ? render_live_slice : render_slice, &job);
     if (job.cs) cvbs_cs_finish(d, &csj);
     PROF_ADD(4, tr);

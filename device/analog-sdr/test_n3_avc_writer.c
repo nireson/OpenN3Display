@@ -60,7 +60,7 @@ static uint64_t now_us(void) {
 /* ---- 1. Picture queue ---- */
 static sdr_shm3_t shm;
 static avc_raws raws;
-static unsigned gen, pub_fmt = SHM3_FMT_FIELD; /* 0: a whole frame, Low Latency off */
+static unsigned gen, pub_fmt = SHM3_FMT_FIELD; /* 0: a whole frame */
 static void publish(uint64_t ts) { /* what the daemon's shm3_begin + shm3_commit do */
     unsigned s = (shm.active_slot + 1) % SHM3_NSLOTS;
     shm.slot[s] = (sdr_shm3_slot_t){.gen = ++gen, .w = 16, .h = 12, .stride = 16, .frame_h = 12,

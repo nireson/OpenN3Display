@@ -1415,8 +1415,8 @@ static int g_sideband  = 0;
 #define FIX_OFF_GAIN_START 2
 static u32 g_fix_off = 0u;
 static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on the A55 (n3_iq_demod.h) */
-/* Low Latency with NTSC: the rows of the last strip go to the renderer while the strip is drawn (cfg.rows_done), so it
- * scales them meanwhile instead of after the commit. Same bytes. Off: the file no_tail_overlap, or set-tail-overlap 0. */
+/* NTSC: the rows of the last strip go to the renderer while the strip is drawn (cfg.rows_done), so it scales them
+ * meanwhile instead of after the commit. Same bytes. Off: the file no_tail_overlap, or set-tail-overlap 0. */
 #define PATH_NO_TAIL_OVERLAP   ODJI_DIR "/no_tail_overlap"
 static volatile u32 g_tail_overlap = 1u;
 /* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
@@ -1424,23 +1424,19 @@ static volatile u32 g_tail_overlap = 1u;
  * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
  * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
  * splits in two, never three (§11.5, §40.1).
- * exp_di_par: the deinterlacer (di_us, 3.4 ms a field on the decode thread alone) shares its rows with the parfor
- * helpers. Same bytes for any split. It takes load off the one thread that runs out of real-time budget (rtdrop).
- * exp_ll_adaptive: Low Latency Mode keeps the deinterlacer of the setting (ADAPTIVE) instead of BOB. For Standard: Ultra
- * sends only BOB fields early. About 3 ms more work a field (di_us).
+ * old_latency_mode: 0, 1 or 2 in it = Off, Standard or Ultra of the Low Latency Mode there was before, for comparisons.
  * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
 #define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
-#define PATH_EXP_DI_PAR        ODJI_DIR "/exp_di_par"
-#define PATH_EXP_LL_ADAPTIVE   ODJI_DIR "/exp_ll_adaptive"
+#define PATH_OLD_LATENCY       ODJI_DIR "/old_latency_mode"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
  * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
  * always, except with no_bw5_multi (IQ_DC_ACTIVE). */
 #define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
-static int g_di_par        = 0;
-static int g_ll_adaptive   = 0;
+static int g_old_latency   = -1;      /* old_latency_mode; -1 = not there: the one way of working */
+static int g_di_par        = 0;       /* the decode threads share the deinterlacer's rows (demod_ensure_config) */
 static int g_old_rt        = 0;
 static int g_iq_dc         = 0;       /* the CPU has FP16 and no_iq_dc is not there */
 static int g_iq_lift       = 0;       /* exp_iq_lift is there */
@@ -1475,7 +1471,13 @@ static volatile int g_video_mode  = 0; /* 0 = COLOR, 1 = B/W long range (7.68 MS
 /* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (640x480@60), 3 = ADAPTIVE (NEON motion-adaptive, N3 default:
  * no 16.7 ms WEAVE staleness on motion at a solid 60 fps, ANALOG_RESEARCH.md section 36) */
 static volatile int g_deinterlace = 3;
-static int g_low_latency;
+static int g_low_latency;             /* 1: Standard and Ultra of the old Low Latency Mode (BOB, no filters) */
+/* NTSC pictures are worked on so that they are complete early: six strips, the last one's rows handed over while it is
+ * drawn. Not in Off of the old Low Latency Mode, nor in Quality (set-preset 0). PAL never. */
+static int fast_ntsc(int low_latency)
+{
+    return low_latency || (g_old_latency < 0 && g_cvbs_preset == CVBS_PRESET_HYBRID);
+}
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
 static u32 g_psd_peak[256];       /* peak-hold PSD */
@@ -1947,7 +1949,7 @@ static void render_native_timed(u32 *dst, int r0, int r1)
 {
     const u64 t0 = now_us();
     native_job_t j = { dst, r0 };
-    if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);   /* returns when every row is written */
+    if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);   /* same bytes; returns when every row is written */
     else                     native_slice(0, r1 - r0, 0, &j);
     g_di_us_acc += now_us() - t0;
 }
@@ -1987,7 +1989,7 @@ static void video_tail_rows(int field_rows_done)
     if (!g_stage_open || g_stage_vsc != g_field_seq || !g_shm) return;
     const int ready = cvbs_native_rows_ready(g_cv, field_rows_done);
     if (ready <= (int)g_stage_rows || ready > (int)g_stage_total) return;
-    /* Not render_native_timed(): with exp_di_par that starts a parfor job, and this runs inside one. */
+    /* Not render_native_timed(): that starts a parfor job, and this runs inside one. */
     const u64 t0 = now_us();
     native_job_t j = { g_shm->pixels[g_stage_slot], (int)g_stage_rows };
     native_slice(0, ready - (int)g_stage_rows, 0, &j);
@@ -2274,7 +2276,7 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                  (((u32)hud_side   & 3u) << 16) |
                  ((cvbs_ok && g_on_time_ref) ? (1u << 18) : 0u) |
                  (1u << 19) |
-                 (std_ntsc && __atomic_load_n(&g_low_latency, __ATOMIC_RELAXED) && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |
+                 (std_ntsc && fast_ntsc(__atomic_load_n(&g_low_latency, __ATOMIC_RELAXED)) && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |
                  (__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u);
     u32 dvr_clamp = (dvr_sec > 8191ULL) ? 8191u : (u32)dvr_sec;
     u32 ch_m1     = (ch_num >= 1u && ch_num <= 8u) ? (ch_num - 1u) : 0u;
@@ -2512,7 +2514,7 @@ static volatile u32 g_st_freezes = 0u, g_st_freeze_max = 0u;   /* n3_freeze.h: s
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
-    char buf[896], *p = buf;
+    char buf[928], *p = buf;
     s32 tc = read_soc_temp_c();
     int rf_hk = __atomic_load_n(&g_rf_hooked, __ATOMIC_RELAXED);
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
@@ -2556,6 +2558,7 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
         p = buf_str(p, "fp16=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_fp16, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
         p = buf_str(p, "ant_active="); p = buf_str(p, ant_now); p = buf_str(p, "\n");
         p = buf_str(p, "dual_fallback="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_dual_fb, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "rt_drops=");      p = buf_u64(p, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freezes=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_freezes, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freeze_max_ms="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_freeze_max, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     }
@@ -3703,8 +3706,6 @@ static void load_analog_conf(u32 *band, u32 *ch, u32 *freq)
                 int v = parse_dec(vv);
                 if (v >= 0 && v <= 2) g_video_mode = (v == 1) ? 1 : 0;
             }
-        } else if (starts_with(line, "low_latency=")) {
-            __atomic_store_n(&g_low_latency, parse_dec(line + 12) != 0, __ATOMIC_RELAXED);
         } else if (starts_with(line, "deinterlace=")) {
             const char *dv = line + 12;
             if (starts_with(dv, "bob")) __atomic_store_n(&g_deinterlace, 0, __ATOMIC_RELAXED);
@@ -4997,6 +4998,16 @@ static int cpu_has_fp16(void)
     return cached;
 }
 
+static int read_old_latency(void)
+{
+    char v = 0;
+    const s64 fd = sys_open(PATH_OLD_LATENCY, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    const s64 n = sys_read((int)fd, &v, 1u);
+    sys_close((int)fd);
+    return n == 1 && v >= '0' && v <= '2' ? v - '0' : -1;
+}
+
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low_latency)
 {
     u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
@@ -5014,7 +5025,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low
     c.fs         = want_fs;
     c.std        = (g_std_override == 1) ? CVBS_NTSC : (g_std_override == 2) ? CVBS_PAL : CVBS_AUTO;
     c.mode       = (vmode == 1u || __atomic_load_n(&g_bb_mono, __ATOMIC_RELAXED)) ? CVBS_MODE_MONO : CVBS_MODE_COLOR;
-    c.deint      = low_latency && !g_ll_adaptive ? CVBS_DEINT_BOB : (deint < 0 ? 0 : deint > 3 ? 3 : deint);
+    c.deint      = low_latency ? CVBS_DEINT_BOB : (deint < 0 ? 0 : deint > 3 ? 3 : deint);
     c.invert     = g_invert_fm;
     c.ntsc_vsign = g_ntsc_vflip ? 1 : -1;
     c.parfor     = g_par_ok ? parfor_dispatch : NULL;
@@ -5032,12 +5043,14 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low
     c.brightness = (s8)clamp_int(g_brightness, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
-    /* 4 strips; 8 only with the exp_strips8 bench file (§36 W3/W4 rejected 6 / 8 strips on dec_us ~13 ms, measured
+    /* PAL: 4 strips; 8 only with the exp_strips8 bench file (§36 W3/W4 rejected 6 / 8 strips on dec_us ~13 ms, measured
      * while 30- and 40-row strips still ran parfor on two threads: §40.2) */
-    c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc ? CVBS_STRIPS_LOW : CVBS_STRIPS;
+    const int fast = g_locked_ntsc && fast_ntsc(low_latency);
+    c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;
     c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
     c.chroma_smooth = !low_latency && g_chroma_smooth;
-    c.rows_done     = low_latency && g_locked_ntsc && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;
+    c.rows_done     = fast && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;
+    g_di_par        = fast && !low_latency;   /* BOB copies its rows: nothing to share */
     c.old_way       = (u8)(g_fix_off & CVBS_OLD_ALL);
     const u32 on_a55 = __atomic_load_n(&g_fm_on_a55, __ATOMIC_RELAXED);
     c.sideband      = (u8)(!cp_on || g_rf_bw == 5u ? 0 : g_sideband == 1 ? (on_a55 ? 2 : 1) : g_sideband == 2 && on_a55 ? 3 : 0);
@@ -5834,8 +5847,8 @@ int c_main(int argc, char **argv)
     g_tail_overlap = path_exists(PATH_NO_TAIL_OVERLAP) ? 0u : 1u;
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
-    g_di_par = path_exists(PATH_EXP_DI_PAR) ? 1 : 0;
-    g_ll_adaptive = path_exists(PATH_EXP_LL_ADAPTIVE) ? 1 : 0;
+    g_old_latency = read_old_latency();
+    if (g_old_latency >= 0) __atomic_store_n(&g_low_latency, g_old_latency > 0, __ATOMIC_RELAXED);
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);
     g_iq_dc_ok = cpu_has_fp16();
@@ -5846,8 +5859,8 @@ int c_main(int argc, char **argv)
     if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
                                      : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
     if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
-    if (g_ll_adaptive) out_str("[sdr] " PATH_EXP_LL_ADAPTIVE ": Low Latency Mode keeps the deinterlacer of the setting\n");
-    if (g_di_par) out_str("[sdr] " PATH_EXP_DI_PAR ": deinterlacer rows shared with the decode helpers\n");
+    if (g_old_latency >= 0) out_str(g_old_latency ? "[sdr] " PATH_OLD_LATENCY ": the old Low Latency Mode\n"
+                                                  : "[sdr] " PATH_OLD_LATENCY ": the old Low Latency Mode, Off\n");
     if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */

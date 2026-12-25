@@ -270,4 +270,5 @@ int main(void)
 def test_noise_does_not_hold_the_lcd_timing() -> None:
     """Without a transmitter hsync_score is 100: the receiver says apart whether sync pulses arrive."""
     assert "__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u" in _between(DAEMON, "static void render_live_video_band(", "\n}\n")
-    assert "const int lcd_field = live_low_latency && video_locked(shm) &&" in DISP
+    assert "const int lcd_field = video_locked(shm) &&" in DISP
+    assert "n3_lcd_video(!video_locked(shm) ? 0 : lcd_field ? 1 : 2);" in DISP

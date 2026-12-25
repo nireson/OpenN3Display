@@ -151,19 +151,17 @@ def test_settings_send_what_the_old_menu_sent() -> None:
     disp = _source("n3_analog_disp.c")
     setting = _function(disp, "apply_setting")
     assert set(re.findall(r'"(set-[^"]+)\\n"', setting)) == {
-        "set-standard %d", "set-vmode fast", "set-vmode quality", "set-preset %d", "set-auto-level %d",
+        "set-standard %d", "set-vmode fast", "set-vmode quality", "set-auto-level %d",
         "set-ntsc-vflip %d", "set-aspect 16:9", "set-aspect 4:3", "set-sat %d",
         # Phase 1B picture tuning (levels neutral, Streak and Mono comb filter on, until changed in the menu)
         "set-brightness %d", "set-contrast %d", "set-gamma %d", "set-sharpness %d", "set-despike %d",
         "set-mono-comb %d",
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
-        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d",
-        # Low Latency Mode
-        "set-low-latency 0", "set-low-latency 1"}
+        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
     assert re.search(r"if \(!worker && !avi_active\) dvr_mode = ", setting)
     for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
-                 "SET_DECODER", "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
+                 "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",
                  "SET_WEAK_ADAPT"):
         assert f"case {kind}:" in setting, kind

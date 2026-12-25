@@ -83,7 +83,6 @@ typedef struct {
     int left_shown;                                       /* smart hide: the bottom left corner's texts */
     const char *ant_label; unsigned ants;                 /* the antennas that run: "Dual", ANTS_2 | ANTS_3 */
     int wide;                                             /* the receiver runs at 20 MHz */
-    menu_ll_t ll;                                         /* what Low Latency Mode does now, for its helper line */
     const char *trying;                                   /* "Trying R5, 5806 MHz" while a search tries channels */
     unsigned anim_ms;
 } ui_view;
@@ -415,7 +414,6 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_BW: return UI_IS("On") ? "Can be easier to see when weak" : "Full colour";
     case SET_STANDARD:
         return UI_IS("NTSC") ? "Always NTSC" : UI_IS("PAL") ? "Always PAL" : "Finds NTSC or PAL by itself";
-    case SET_LOW_LATENCY: return "Faster video with BOB scaling"; /* Off; else menu_ll_help */
     case SET_SATURATION: return "Adjusts colour saturation";
     case SET_STATUS_LINE: return "Shows signal and battery readings";
     case SET_DESPIKE: return "Removes white noise streaks";
@@ -428,7 +426,6 @@ static const char *ui_help(int tile, const char *value, int recording)
         if (strstr(v, "4 now")) return "At 20 MHz all 4 antennas run";
         return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
              : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
-    case SET_DECODER: return UI_IS("Quality") ? "The older decoder, to compare" : "The newer decoder, the normal one";
     case SET_AUTOLEVEL: return UI_IS("On") ? "Evens out dark or bright scenes" : "The picture as the camera sends it";
     case SET_VSIGN: return "Try -1 if NTSC colours look wrong";
     case SET_RF_BW:
@@ -445,10 +442,9 @@ static const char *ui_help(int tile, const char *value, int recording)
 #define UI_REC_ON (UI_ICONS + 1)
 
 /* One tile: a solid box, an icon (-1: none), a small label and its value. White when selected. */
-static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected, int locked)
+static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected)
 {
-    const uint32_t bg = locked ? (selected ? 0xFF46515Du : UI_PANEL) : (selected ? UI_WHITE : UI_PANEL);
-    const uint32_t fg = locked ? 0xFFAAB4BEu : (selected ? UI_INK : UI_WHITE);
+    const uint32_t bg = selected ? UI_WHITE : UI_PANEL, fg = selected ? UI_INK : UI_WHITE;
     ui_rounded(l, x, y, w, UI_TILE_H, 4, bg);
     const int tx = x + (icon >= 0 ? 30 : 10), cy = y + UI_TILE_H / 2;
     if (icon == UI_REC_ON) {
@@ -459,7 +455,7 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
     } else if (icon >= 0) {
         ui_icon_at(l, x + 10, cy, icon, fg);
     }
-    ui_text(l, tx, y + 14, UI_LABEL, label, locked ? fg : (selected ? UI_KEY_ON : UI_KEY));
+    ui_text(l, tx, y + 14, UI_LABEL, label, selected ? UI_KEY_ON : UI_KEY);
     char fit[64];
     ui_fit(fit, sizeof fit, UI_VALUE, value ? value : "", x + w - 8 - tx);
     ui_text(l, tx, y + 29, UI_VALUE, fit, fg);
@@ -468,11 +464,11 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
 static const char *const ui_tile_labels[] = {
     [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
     [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status", [SET_FORMAT] = "Recording",
-    [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
+    [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
-    [SET_WEAK_ADAPT] = "Weak-signal adapt", [SET_LOW_LATENCY] = "Low Latency Mode",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
     [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
     [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
@@ -510,8 +506,7 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
     case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
     default: break;
     }
-    ui_tile(l, x, y, w, icon, label, value, selected,
-            menu_low_latency_locked(v->menu, kind));
+    ui_tile(l, x, y, w, icon, label, value, selected);
     if (kind == TILE_CHANNEL && v->mhz) {
         char mhz[16];
         snprintf(mhz, sizeof mhz, "%u MHz", v->mhz);
@@ -543,9 +538,7 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     if (!help) return;
     const int kind = menu_tile(m->page, m->row, m->col);
     ui_help_tile(l, UI_TILE_Y + rows * step,
-                 menu_low_latency_locked(m, kind) ? "Locked by Low Latency Mode"
-                 : m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                 : kind == SET_LOW_LATENCY && m->low_latency ? menu_ll_help(m->low_latency, v->ll)
+                 m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
                  : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
 }
 
@@ -583,7 +576,7 @@ static void ui_clips_page(ui_list *l, const ui_view *v)
     while (n < 3 && v->clip_name[n]) n++;
     ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
     if (!n) {
-        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0, 0);
+        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
         return;
     }
     for (int i = 0; i < n; i++) {

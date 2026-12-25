@@ -44,6 +44,7 @@ typedef struct {
     char bw_note[16];             /* bw_note= of the status, menu_rf_note(); "ok": what was picked runs */
     int goggles_pct;              /* DJI's battery percentage; -1: unknown */
     char ant_active[12];          /* ant_active= of the status: QUAD4R, DUAL2+3, ANT2...; "": unknown */
+    long rt_drops;                /* rt_drops= of the status: how often a decode thread ran out of real time; -1: unknown */
 } ui_readings;
 
 typedef enum {

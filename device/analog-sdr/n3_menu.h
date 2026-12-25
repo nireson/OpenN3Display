@@ -11,11 +11,11 @@ typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
                MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
-               SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
+               SET_FORMAT, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
-               SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT, SET_LOW_LATENCY,
+               SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT,
                SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
                ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
@@ -23,12 +23,9 @@ typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
  * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and one antenna at
  * 20 MHz with hooks that combine none there; the setting itself is kept (s2_sdr_daemon_n3.c ant_in_use). */
 enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
-/* Low Latency Mode. Ultra also sends the upper rows of a field before the lower ones are decoded (n3_beam.h). */
-enum { LOW_LATENCY_OFF, LOW_LATENCY_STANDARD, LOW_LATENCY_ULTRA, LOW_LATENCY_MODES };
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
     menu_page_t page; int row, col;   /* the selected tile on the page */
-    int low_latency;                  /* LOW_LATENCY_* */
     int band, ch;                     /* channel page cursor, 0-based, R F E B A */
     int cur_band, cur_ch;             /* tuned channel; cur_band -1: not in the grid */
     int stick, quick;                 /* quick: channel page opened by a joystick push; 2: moved since */
@@ -59,13 +56,13 @@ static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RE
                                           { SET_ASPECT, TILE_CLIPS },
                                           { TILE_MORE, TILE_LEAVE } };
 static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, SET_FORMAT },
-                                          { SET_SATURATION, SET_STATUS_LINE }, { TILE_BACK, SET_LOW_LATENCY } };
+                                          { SET_SATURATION, SET_STATUS_LINE }, { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
                                              { SET_BW, SET_STANDARD }, { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_filters[] = { { SET_DESPIKE, SET_MONO_COMB }, { SET_CHROMA_SMOOTH, SET_WEAK_ADAPT },
                                              { TILE_BACK, TILE_NONE } };
-static const menu_row_t k_page_receiver[] = { { SET_ANTENNA, SET_DECODER }, { SET_AUTOLEVEL, SET_VSIGN },
-                                              { SET_RF_BW, TILE_NONE }, { TILE_BACK, TILE_NONE } };
+static const menu_row_t k_page_receiver[] = { { SET_ANTENNA, SET_AUTOLEVEL }, { SET_RF_BW, TILE_NONE },
+                                              { TILE_BACK, SET_VSIGN } };
 static const menu_row_t k_page_ask[] = { { TILE_STAY, TILE_YES } };
 static const menu_row_t k_page_nostick[] = { { TILE_RECORD, TILE_NONE } };
 
@@ -214,38 +211,6 @@ static int menu_ant_expected(int setting, const char *active, menu_rf_note_t not
     return note == RFN_ONE ? ANT_AUTO : note == RFN_TWO ? ANT_DUAL : note == RFN_FOUR ? ANT_QUAD : setting;
 }
 
-/* What Low Latency Mode does at this moment, for its tile. Said only in the menu: anything else on the picture stops
- * Ultra's early rows. An open menu does that too, so for Ultra LL_RUNS means ready, from the moment the menu closes. */
-typedef enum { LL_RUNS, LL_WAITS, LL_NO_PICTURE, LL_MENU, LL_HELD, LL_HELD_WAITS, LL_PAL, LL_GAVE_UP, LL_STATES } menu_ll_t;
-static const char *menu_ll_value(int mode, menu_ll_t now)
-{
-    static const char *const text[2][LL_STATES] = {
-        { "Standard on", "Std waits", "Std waits", "Std waits", "Standard on", "Std waits", "Std, PAL", "Std no lock" },
-        { "Ultra ready", "Ultra waits", "Ultra waits", "Ultra waits", "Ultra, weak", "Ultra, weak", "Ultra, PAL", "Ultra no lock" },
-    };
-    return mode == LOW_LATENCY_OFF ? "Off" : text[mode == LOW_LATENCY_ULTRA][now];
-}
-
-/* The same in the renderer's log. */
-static const char *const menu_ll_word[LL_STATES] = { "runs", "waits", "no_picture", "menu", "held", "held_waits", "pal", "gave_up" };
-
-/* The helper line under it, for Standard and Ultra. 20 s: 3 s of steady picture and up to 17 s until a 60 Hz LCD
- * has drifted to the right moment (n3_lcd_phase.h). */
-static const char *menu_ll_help(int mode, menu_ll_t now)
-{
-    const int ultra = mode == LOW_LATENCY_ULTRA;
-    switch (now) {
-    case LL_WAITS: return ultra ? "Ultra waits for the LCD, up to 20 s" : "Standard waits for the LCD, up to 20 s";
-    case LL_NO_PICTURE: return "Waits for a steady picture";
-    case LL_MENU: return ultra ? "Ultra waits until the menu closes" : "Standard waits until the menu closes";
-    case LL_HELD: return "Weak signal: Ultra runs as Standard";
-    case LL_HELD_WAITS: return "Weak signal: Standard waits for the LCD";
-    case LL_PAL: return "PAL: the LCD stays at 60 Hz";
-    case LL_GAVE_UP: return "No LCD lock until Analog restarts";
-    default: return ultra ? "Ready: runs when the menu closes" : "Running: the LCD is in step";
-    }
-}
-
 static void menu_open(n3_menu *m, menu_page_t page)
 {
     m->page = page;
@@ -305,12 +270,6 @@ static menu_action menu_back(n3_menu *m)
         for (int c = 0; c < menu_cols(up, r); c++)
             if (menu_tile(up, r, c) == tile) { m->row = r; m->col = c; }
     return (menu_action){ ACT_NONE, SET_COUNT, 0, 0, 0 };
-}
-
-static int menu_low_latency_locked(const n3_menu *m, int kind)
-{
-    return m->low_latency && (kind == SET_STATUS_LINE || kind == SET_DECODER ||
-                              kind == SET_CHROMA_SMOOTH || kind == SET_DESPIKE);
 }
 
 static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
@@ -379,7 +338,6 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
     }
     const int kind = menu_tile(m->page, m->row, m->col);
     if (kind < SET_COUNT) {
-        if (menu_low_latency_locked(m, kind)) return a;
         a.act = ACT_SET;
         a.set = (menu_setting_t)kind;
         a.delta = 1;

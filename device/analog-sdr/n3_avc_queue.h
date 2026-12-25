@@ -33,12 +33,12 @@ typedef struct {
     uint64_t behind, half_until; /* behind: since when AVC_HALF_DEPTH pictures wait, 0 = they do not */
 } avc_raws;
 
-/* A whole frame (640x480, Low Latency off) has twice the lines of a field to widen, and scaling is most of the
+/* A whole frame (640x480) has twice the lines of a field to widen, and scaling is most of the
  * recorder's work. When the encoder loop cannot keep up, whole frames are taken as their even lines for a while: a
  * complete picture with half the vertical detail instead of a lost one. One slow picture is not that, the queue is
  * there for it and drains again: AVC_HALF_DEPTH or more must have waited for AVC_HALF_AFTER_US, and AVC_HALF_FULL
  * must wait still. Always the same lines, so nothing jumps, and long enough that the sharpness does not flicker.
- * Fields (Low Latency) stay as they are. */
+ * Fields (old_latency_mode 1 and 2) stay as they are. */
 #define AVC_HALF_DEPTH 4u
 #define AVC_HALF_FULL 6u
 #define AVC_HALF_AFTER_US 250000u

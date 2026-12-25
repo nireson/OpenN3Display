@@ -20,7 +20,7 @@
 #define CVBS_W      640
 #define CVBS_H_MAX  288
 #define CVBS_STRIPS 4                 /* default strips per field */
-#define CVBS_STRIPS_LOW 6             /* NTSC in Low Latency Mode: 64 64 32 32 24 24, a shorter wait after the last line */
+#define CVBS_STRIPS_LOW 6             /* NTSC on the goggles: 64 64 32 32 24 24, a shorter wait after the last line */
 #define CVBS_STRIPS_MAX 8             /* cfg.n_strips range: CVBS_STRIPS .. CVBS_STRIPS_MAX */
 #define CVBS_ADJ_MAX 20               /* cfg.contrast / brightness / gamma range: -CVBS_ADJ_MAX .. +CVBS_ADJ_MAX */
 #define CVBS_SHARP_MAX 3              /* cfg.sharpness range: 0 .. CVBS_SHARP_MAX */
@@ -97,7 +97,7 @@ typedef struct {
     uint8_t  old_way;          /* CVBS_OLD_* bits: that step as before 2026-12-23, to compare on the goggles; 0 = all new */
     uint8_t  chroma_smooth;    /* 1: HYBRID vertical chroma average on weak colour (burst-reference gated) + noise-power coring */
     /* Called while the last strip of a field is drawn, each time more rows are final: field rows [0, rows) are. From
-     * any slice, one call at a time, all of them before cvbs_step returns. HYBRID without chroma_smooth; 0 = off. */
+     * any slice, one call at a time, all of them before cvbs_step returns. HYBRID only; 0 = off. */
     void   (*rows_done)(int rows);
 } cvbs_cfg_t;
 #define CVBS_OLD_DEINT   1u    /* ADAPTIVE tests only the rows around, not the woven row itself */

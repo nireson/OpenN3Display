@@ -295,7 +295,8 @@ void   cvbs_cs_vert_row_ref(uint8_t *c, const uint8_t *y, const uint8_t *uy, con
 void   cvbs_cs_core_row(uint8_t *c, const int16_t *lut);
 void   cvbs_cs_core_row_ref(uint8_t *c, const int16_t *lut);
 /* chroma_smooth per strip, fused into the render slices (cvbs.c strip): cvbs_cs_begin before the render, cvbs_cs_stage
- * in each slice as its rows become final, cvbs_cs_finish after the slices (HYBRID, decoded rows of one strip) */
+ * in each slice as its rows become final, cvbs_cs_finish after the slices (HYBRID, decoded rows of one strip).
+ * cvbs_cs_live instead of cvbs_cs_stage for the strip whose rows cfg.rows_done gets. */
 typedef struct {
     int r0, r1, vert, core;
     cvbs_cs_gate_t g;
@@ -303,6 +304,7 @@ typedef struct {
 } cvbs_cs_job_t;
 void   cvbs_cs_begin(cvbs_t *d, int r0, int r1, cvbs_cs_job_t *j);
 void   cvbs_cs_stage(cvbs_t *d, const cvbs_cs_job_t *j, int lo, int hi, int q);
+int    cvbs_cs_live(cvbs_t *d, const cvbs_cs_job_t *j, int seen, int n);
 void   cvbs_cs_finish(cvbs_t *d, const cvbs_cs_job_t *j);
 _Static_assert(sizeof ((cvbs_t *)0)->cs_glut == CS_GLUT * sizeof(int16_t), "cs_glut holds CS_GLUT gains");
 /* weak_adapt: the grain filter with its motion sums scaled by qy / qc (256 = cvbs_grain_row) */
