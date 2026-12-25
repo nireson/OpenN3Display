@@ -336,6 +336,24 @@ void cvbs_cs_stage(cvbs_t *d, const cvbs_cs_job_t *j, int lo, int hi, int q)
     }
 }
 
+/* The last strip of a field while its rows are handed over (hand_over in cvbs.c): its rows [0, n) are drawn, the last
+ * call saw [0, seen). Smooths every row whose lower neighbour is drawn and puts back every row that no other reads any
+ * more; returns how many are final. The strip's last row goes back too: no strip of this field needs it as cs_last. */
+int cvbs_cs_live(cvbs_t *d, const cvbs_cs_job_t *j, int seen, int n)
+{
+    const int all = j->r0 + n == j->r1, smooth = all ? n : n - 1, final = all ? n : n > 2 ? n - 2 : 0;
+    for (int r = j->r0 + (seen > 2 ? seen - 2 : 0); r < j->r0 + smooth; r++) {
+        if (d->cs_st[r]) continue;
+        cs_row(d, j, r);
+        d->cs_st[r] = 1;
+    }
+    for (int r = j->r0 + (seen > 2 ? seen - 2 : 0); r < j->r0 + final; r++) {
+        cs_put(d, r);
+        d->cs_st[r] = 2;
+    }
+    return final;
+}
+
 /* After the slices (their writes visible): the rows at the slice edges, cs_last, the rows not yet copied back. */
 void cvbs_cs_finish(cvbs_t *d, const cvbs_cs_job_t *j)
 {

@@ -1574,7 +1574,7 @@ static void test_carrier_row(void)
 
 /* --- cfg.rows_done: the last strip's rows, given out while three threads draw it, are the finished ones, and the field's
  * bytes do not change */
-static struct { const cvbs_t *d; int n_strips, on, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW];
+static struct { const cvbs_t *d; int n_strips, on, smooth, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW];
                 int full, drawn, frames; uint32_t pic[2][2 * CVBS_H_MAX][CVBS_W]; } g_rd;   /* full: frames of the ADAPTIVE deinterlacer */
 typedef struct { cvbs_slice_fn fn; void *ctx; int i0, i1, sl; } rd_part_t;
 static void *rd_thread(void *p) { rd_part_t *t = p; t->fn(t->i0, t->i1, t->sl, t->ctx); return NULL; }
@@ -1606,6 +1606,7 @@ static void rd_cfg(cvbs_cfg_t *c)
     c->n_strips = (uint8_t)g_rd.n_strips;
     c->parfor = rd_parfor;
     c->rows_done = g_rd.on ? rd_rows : NULL;
+    c->chroma_smooth = (uint8_t)g_rd.smooth;
 }
 static void rd_field(const cvbs_t *d, int idx, void *ctx)
 {
@@ -1626,9 +1627,11 @@ static void rd_field(const cvbs_t *d, int idx, void *ctx)
 }
 static void test_rows_done(void)
 {
-    static const struct { int pal, strips; double cnr, holes; int deint; } C[] = {
+    static const struct { int pal, strips; double cnr, holes; int deint, smooth; } C[] = {
         { 0, 6, 18, 0, CVBS_DEINT_BOB }, { 0, 6, 20, 21, CVBS_DEINT_BOB }, { 0, 4, 20, 0, CVBS_DEINT_BOB },
-        { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE } };
+        { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE },
+        { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 6, 20, 21, CVBS_DEINT_BOB, 1 }, { 1, 4, 20, 0, CVBS_DEINT_BOB, 1 } };
+    uint64_t plain = 0;
     bars = BARS;
     g_cfg_fix = rd_cfg;
     for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
@@ -1639,11 +1642,15 @@ static void test_rows_done(void)
             memset(&g_rd, 0, sizeof g_rd);
             g_rd.full = C[i].deint == CVBS_DEINT_ADAPTIVE;
             g_rd.n_strips = C[i].strips;
+            g_rd.smooth = C[i].smooth;
             g_rd.on = on;
             run(&g, (long)(0.25 * g.fs), rd_field, &h[on]);
         }
-        printf("rows_done %s, %d strips, %.0f dB: %d calls, %d of %d fields whole\n", C[i].pal ? "PAL" : "NTSC", C[i].strips,
-               C[i].cnr, g_rd.calls, g_rd.fields, h[1].fields);
+        printf("rows_done %s, %d strips, %.0f dB%s: %d calls, %d of %d fields whole\n", C[i].pal ? "PAL" : "NTSC", C[i].strips,
+               C[i].cnr, C[i].smooth ? ", chroma_smooth" : "", g_rd.calls, g_rd.fields, h[1].fields);
+        if (i && C[i].cnr == C[i - 1].cnr && C[i].smooth > C[i - 1].smooth)
+            CHECK(h[1].h != plain, "rows_done case %u: chroma_smooth did nothing", i);
+        plain = h[1].h;
         CHECK(h[0].fields > 7 && h[0].fields == h[1].fields && h[0].h == h[1].h, "rows_done changes the picture (case %u)", i);
         CHECK(!g_rd.bad && !g_rd.back, "rows_done case %u: %d rows changed after they were given, %d calls without a new row", i, g_rd.bad, g_rd.back);
         CHECK(!g_rd.full || g_rd.frames > 7, "rows_done case %u: %d frames compared", i, g_rd.frames);
