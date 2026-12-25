@@ -2205,7 +2205,7 @@ static void lcd_judge(n3_give_up *g, const n3_lcd_info *lcd, n3_lcd_info *before
     const n3_verdict v = n3_give_up_report(g, &miss, lcd->locked, drops);
     if (v != N3_KEEP && early.in_phase && early_give_way(&early)) {
         fprintf(stderr, "early: %s: complete frames from now on\n", v == N3_GIVE_UP_MISSED ? "too many missed refreshes" : "the receiver cannot keep up");
-        *g = (n3_give_up){0};
+        g->bad = g->dropping = 0; /* what was counted at 60 Hz stays: the new lock may come before there is enough of it again */
     } else if (v != N3_KEEP) {
         fprintf(stderr, "n3_analog_disp: LCD back to 60 Hz: in the last reports %u of %u fields missed their refresh, rt_drops %u\n",
                 (unsigned)g->missed, (unsigned)g->fields, (unsigned)g->drops);
@@ -2996,8 +2996,10 @@ report:;
             restage_n = 0;
             miss.stamp_us = 0;
             if (early_report(&early, lcd.locked && lcd_before.locked && lcd.changes == lcd_before.changes, miss.fields, miss.missed,
-                             video_locked(shm) && shm->hsync_score >= 90u))
+                             video_locked(shm) && shm->hsync_score >= 90u)) {
                 fprintf(stderr, "early: the signal is too weak: complete frames from now on\n");
+                miss.fields = 0; /* these reports were theirs: complete frames get five of their own before lcd_judge acts */
+            }
             if (old_latency < 0) lcd_judge(&give_up, &lcd, &lcd_before, ic.read.seq ? ic.read.rt_drops : -1, &rt_drops_before);
             else miss.fields = miss.missed = 0u;
             if (beam_on)

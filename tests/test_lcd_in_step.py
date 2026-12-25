@@ -140,6 +140,87 @@ int main(void)
     assert out.returncode == 0, out.stdout + out.stderr
 
 
+def test_early_rows_and_the_lcd_are_judged_one_after_the_other(tmp_path: Path) -> None:
+    """Both rules count the same reports. A signal that turns bad from one report to the next must end the early rows first, and
+    the LCD's lock only if complete frames, with reports of their own, do not help."""
+    a = DISP.index("            if (early_report(&early, ")
+    code = HEAD + "static n3_miss miss;\n" + _func("static void lcd_judge(") + r'''
+static struct { unsigned hsync_score; } sig = { 95 }, *shm = &sig;
+#define video_locked(s) 1
+static struct { struct { int seq; long rt_drops; } read; } ic = { { 1, 100 } };
+static const int old_latency = -1;
+static n3_give_up give_up;
+static n3_lcd_info lcd_before;
+static long rt_drops_before;
+/* one report of 120 fields: so many refreshes repeated a picture, so many times the receiver ran out of time */
+static void report(int repeats, int drops)
+{
+    ic.read.rt_drops += drops;
+    miss.period = lcd.locked ? N3_LCD_NTSC_US : N3_LCD_STOCK_US;
+    miss.fields = 120; miss.missed = repeats;
+    early.in_phase = early.level && !early.whole && lcd.locked;
+    early.fields = early.early = early.in_phase ? 120 : 0;
+''' + DISP[a:DISP.index("            if (beam_on)", a)] + r'''
+}
+static void session(int level)
+{
+    early = (early_state){ .level = level };
+    give_up = (n3_give_up){0};
+    lcd = lcd_before = (n3_lcd_info){0};
+    rt_drops_before = ic.read.rt_drops;
+    gave_up = -1;
+}
+/* 60 Hz for some reports, then in step again: the first report after a change says nothing */
+static void relock(int reports)
+{
+    lcd.locked = 0; lcd.changes++;
+    for (int i = 0; i < reports; i++) report(0, 0);
+    lcd.locked = 1; lcd.changes++;
+    report(0, 0);
+}
+int main(void)
+{
+    for (int level = 0; level <= 3; level++)
+        for (int slow = 0; slow < 2; slow++) {      /* bad at once, or 4 % first, which only the early rows call bad */
+            session(level);
+            relock(level == 2 ? 10 : 2);
+            for (int i = 0; i < 3; i++) report(0, 0);
+            if (slow) report(5, 0);
+            for (int i = 0; i < 4; i++) report(14, 0);
+            CHECK(gave_up < 0 && (slow || !early.whole));
+            report(14, 0);
+            CHECK(early.whole == !!level && (gave_up < 0) == !!level);
+            if (!level) continue;
+            if (!slow) {
+                for (int i = 0; i < 4; i++) report(14, 0);
+                CHECK(gave_up < 0);                 /* complete frames have five reports of their own */
+                report(14, 0);
+                CHECK(gave_up == N3_LCD_MISSED && early.moves == 1);
+            }
+            session(level);                         /* and when they help, the LCD stays in step */
+            relock(2);
+            for (int i = 0; i < 5; i++) report(14, 0);
+            relock(3);
+            for (int i = 0; i < 50; i++) report(2, 0);
+            CHECK(early.whole && gave_up < 0);
+        }
+    /* The receiver cannot keep up in step, and does at 60 Hz. The new lock comes after three reports: what was seen before counts. */
+    session(3);
+    relock(10);
+    for (int i = 0; i < 5; i++) { CHECK(!early.whole); report(0, 2); }
+    CHECK(early.whole && gave_up < 0);
+    for (int i = 0; i < 4; i++) report(0, 2);       /* the watcher may take a moment for the move */
+    CHECK(gave_up < 0);
+    relock(3);
+    for (int i = 0; i < 5; i++) { CHECK(gave_up < 0); report(0, 2); }
+    CHECK(gave_up == N3_LCD_OVERLOAD);
+    return bad;
+}
+'''
+    out = _run(tmp_path, code)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
 def test_which_fields_the_lcd_follows(tmp_path: Path) -> None:
     """A steady NTSC picture, a field or the whole frame the deinterlacer makes. PAL is another standard, noise is nothing."""
     field = re.search(r"const int lcd_field = [^;]*;", DISP)[0]
