@@ -2629,7 +2629,7 @@ int main(int argc, char **argv)
                 }
                 g_dl_consec = 0;
             }
-            if (shm->mode != 2u && n3_lcd_quiet()) { /* the change came while this field was drawn */
+            if (shm->mode != 2u && (n3_lcd_quiet() || (lcd_field && n3_lcd_hold(sts)))) { /* the change came while this field was drawn, or comes before the first picture */
                 pending_slot = slot;
                 continue;
             }

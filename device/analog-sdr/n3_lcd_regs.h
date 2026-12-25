@@ -17,6 +17,7 @@
 #ifndef N3_LCD_REGS_H
 #define N3_LCD_REGS_H
 #include <fcntl.h>
+#include <math.h>
 #include <sched.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -163,14 +164,78 @@ static void n3_regs_link_reset(int k)
     __sync_synchronize();
 }
 
-static void n3_regs_change(int k)
+/* A change is these two, one right after the other. */
+static void n3_regs_turn_off(int k)
 {
     n3_regs_put(n3_regs_lcdc, N3_LCDC_ON, 0);
     for (int i = 0; i < 2; ++i) n3_regs_put(n3_regs_dsi, n3_regs_dsi_at[i], n3_regs_timings[k].dsi[i]);
     for (int i = 0; i < 5; ++i) n3_regs_put(n3_regs_lcdc, n3_regs_lcdc_at[i], n3_regs_timings[k].lcdc[i]);
+}
+
+static void n3_regs_turn_on(void)
+{
     n3_regs_put(n3_regs_lcdc, N3_LCDC_COMMIT, 1);
     n3_regs_put(n3_regs_lcdc, N3_LCDC_ON, 1);
     __sync_synchronize();
+}
+
+static void n3_regs_change(int k)
+{
+    n3_regs_turn_off(k);
+    n3_regs_turn_on();
+}
+
+/* Only with the bench file fast_lock (n3_lcd_phase.h): the output stays off for up to 6 ms. A frame, and its VSYNC, begins when the
+ * output is turned on, so that moment sets the LCD's phase. **Not proven on the panel:** none of 375 changes by the driver with less
+ * than 24.5 ms from VSYNC to VSYNC went black, and this makes 22.5 at most, but the driver may treat the panel's link otherwise. */
+#define N3_REGS_DELAY_MAX 6000u
+#define N3_REGS_DARK_US 44000u    /* no VSYNC for so long after the output went off, that is 60 ms in all: the LCD is dark */
+#define N3_REGS_RESTARTS 3        /* enough for any phase */
+#define N3_REGS_FRAME_US 16683.333
+typedef struct {
+    double grid;                  /* a VSYNC is wanted at this time, and at every frame from there */
+    int fixed;                    /* for the film: this delay in us, whatever the grid says; below 0: not so */
+    int left;                     /* restarts that may still be made, with this one */
+    uint64_t *dark_by;            /* in shared memory, 0 while the output is on: see n3_lcd_guard */
+    uint64_t off_at, on_at;       /* what came of it */
+    unsigned delay;
+    double missing;               /* how much later than on_at the VSYNC was wanted; below 0: it came too late */
+} n3_regs_restart_plan;
+static n3_regs_restart_plan n3_regs_plan;
+
+/* The delay for an output that is turned off now. In as few restarts as reach the wanted phase, and in equal parts: the shorter the
+ * pause the better. */
+static double n3_regs_delay(double off_at, double *wanted)
+{
+    if (n3_regs_plan.fixed >= 0) return *wanted = n3_regs_plan.fixed;
+    double ahead = fmod(n3_regs_plan.grid - off_at, N3_REGS_FRAME_US);
+    if (ahead < 0) ahead += N3_REGS_FRAME_US;
+    if (ahead > N3_REGS_FRAME_US - 150) ahead = 0; /* just passed: near enough */
+    *wanted = ahead;
+    for (int n = 1; n <= n3_regs_plan.left; ++n)
+        if (ahead / n <= N3_REGS_DELAY_MAX) return ahead / n;
+    return N3_REGS_DELAY_MAX;
+}
+
+/* All but two of the words are written at once, as in a change: the link may lose its clock should DJI's side turn the display off
+ * meanwhile. Sleeps through most of the pause. Awake too late, it turns the output on at once. */
+static void n3_regs_change_late(int k)
+{
+    n3_regs_restart_plan *p = &n3_regs_plan;
+    p->off_at = now_us();
+    double wanted;
+    p->delay = (unsigned)n3_regs_delay((double)p->off_at, &wanted);
+    if (p->dark_by) __atomic_store_n(p->dark_by, p->off_at + N3_REGS_DARK_US, __ATOMIC_RELEASE);
+    __sync_synchronize();
+    n3_regs_turn_off(k);
+    __sync_synchronize();
+    const uint64_t on_at = p->off_at + p->delay;
+    uint64_t now;
+    while ((now = now_us()) < on_at)
+        if (on_at - now > 400u) usleep((useconds_t)(on_at - now - 300u));
+    n3_regs_turn_on();
+    p->on_at = now;
+    p->missing = wanted - (double)(now - p->off_at);
 }
 
 /* The word is cleared by reading it. An error that is there again at once, twice, stays: twice, as a new frame with an error of
@@ -226,12 +291,9 @@ static int n3_regs_link_slips(int looks)
     return 1;
 }
 
-static int n3_regs_change_to(int k)
+/* The 60 ms after a change. 0: the driver has to start the display again. */
+static int n3_regs_settles(int k)
 {
-    (void)n3_regs_error(); /* an old one */
-    n3_regs_why = "no gap between pictures"; /* seen when the renderer is killed */
-    if (!n3_regs_in_gap(n3_regs_change, k)) return 0;
-    n3_regs_touched = 1;
     n3_regs_why = "the panel's link fails";
     const uint64_t end = now_us() + 60000u;
     do {
@@ -240,6 +302,15 @@ static int n3_regs_change_to(int k)
     } while (now_us() < end);
     n3_regs_why = "not the timing asked for";
     return n3_regs_now() == k;
+}
+
+static int n3_regs_change_to(int k)
+{
+    (void)n3_regs_error(); /* an old one */
+    n3_regs_why = "no gap between pictures"; /* seen when the renderer is killed */
+    if (!n3_regs_in_gap(n3_regs_change, k)) return 0;
+    n3_regs_touched = 1;
+    return n3_regs_settles(k);
 }
 
 /* 1: the LCD runs with timing k and the link is well. 0: let the driver do the change, whatever state this left. The

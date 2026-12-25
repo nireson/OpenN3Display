@@ -34,6 +34,7 @@ static struct {
     int no_mem, failing, stubborn, hopeless; /* the link: no reset helps; nor does the driver */
     unsigned opened, writes, changes, asked; /* asked: changes by the driver */
     int lock;
+    int delay_file;                 /* lcd_delay: a delayed restart (fast_lock) was under way */
 } sim;
 
 static uint64_t now_us(void) { return sim.now; }
@@ -46,6 +47,11 @@ static int sim_open(const char *path, int flags, ...)
     if (!strcmp(path, "/dev/dji_display")) return FD_DISPLAY;
     CHECK(!strcmp(path, "/dev/mem"));
     return sim.no_mem ? -1 : FD_MEM;
+}
+static int sim_unlink(const char *path)
+{
+    if (!strcmp(path, "/data/local/tmp/odji/lcd_delay")) sim.delay_file = 0;
+    return 0;
 }
 static int sim_close(int fd) { (void)fd; return 0; }
 static int sim_flock(int fd, int how)
@@ -69,6 +75,7 @@ static int sim_ioctl(int fd, unsigned long what, void *arg);
 #define N3_REGS_WRITE(p, v) sim_write(p, v)
 #define open sim_open
 #define close sim_close
+#define unlink sim_unlink
 #define flock sim_flock
 #define mmap sim_mmap
 #define munmap sim_munmap
@@ -77,6 +84,7 @@ static int sim_ioctl(int fd, unsigned long what, void *arg);
 #include "n3_lcd_restore.h"
 #undef open
 #undef close
+#undef unlink
 #undef flock
 #undef mmap
 #undef munmap
@@ -183,6 +191,22 @@ int main(void)
     after_session(1, 0, 1); /* or between two words */
     sim.lcdc[0x10 / 4] = n3_regs_timings[0].lcdc[2];
     CHECK(run("--lcd-restore") == 0 && stock() && sim.asked == 1);
+
+    /* fast_lock: killed after any word of a delayed restart, the first one or a later one, or in its pause */
+    for (int from = 0; from < 2; ++from)
+        for (int written = 0; written <= 9; ++written) {
+            after_session(from, 0, 1);
+            sim.delay_file = 1;
+            if (written) sim.lcdc[N3_LCDC_ON] = 0;
+            for (int i = 0; i < written - 1 && i < 2; ++i) sim.dsi[n3_regs_dsi_at[i] / 4] = n3_regs_timings[1].dsi[i];
+            for (int i = 0; i < written - 3 && i < 5; ++i) sim.lcdc[n3_regs_lcdc_at[i] / 4] = n3_regs_timings[1].lcdc[i];
+            if (written == 9) sim.lcdc[N3_LCDC_COMMIT / 4] = 1;
+            CHECK(run("--lcd-restore") == 0 && stock() && sim.asked == (written > 0) && !sim.delay_file);
+            CHECK(sim.now - 100000000u < 300000u);
+        }
+    after_session(1, 0, 1); /* all of it written, and the renderer killed as well */
+    sim.delay_file = 1;
+    CHECK(run("--lcd-restore") == 0 && stock() && !sim.asked && !sim.delay_file);
 
     after_session(1, 0, 1); /* the link fails and no reset helps */
     sim.failing = sim.stubborn = 1;
