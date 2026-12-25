@@ -2709,14 +2709,15 @@ report:;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
                             " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n"
                             /* one write for both lines: a write to /data can wait for the disk */
-                            "state: timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s lat_p99_us=%u ant=%s ants=%s\n",
+                            "state: timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
                     (unsigned)restage_n, dl, vs,
                     lcd_timing_word(&lcd, beam_on), n3_lcd_why_word[lcd.why], lcd.phase_us, drift_text, lcd.changes, missed_text,
-                    wait_text, (unsigned)g_lat.p99, k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta));
+                    wait_text, (unsigned)miss.stamp_us, (unsigned)g_lat.p99, k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta));
             restage_n = 0;
+            miss.stamp_us = 0;
             if (old_latency < 0) lcd_judge(&give_up, &lcd, &lcd_before, ic.read.seq ? ic.read.rt_drops : -1, &rt_drops_before);
             else miss.fields = miss.missed = 0u;
             if (beam_on)

@@ -95,7 +95,9 @@ static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t 
 /* missed= : refreshes that repeated the old picture because a push came later than usual. A field is due at the refresh its
  * push reaches with the usual time from the end of the field to the push; every refresh from there on that passes without a
  * new picture counts, once. So neither the picture that repeats every 17 s at 60 Hz counts, nor a field the receiver never
- * sent. A push reaches a refresh until N3_PUSH_LATCH_US before its VSYNC.
+ * sent. With the LCD in step every field has a refresh of its own: there the field after the last one is due at the refresh
+ * after its, also when the usual push itself comes at the last moment. A push reaches a refresh until N3_PUSH_LATCH_US before
+ * its VSYNC.
  *
  * The VSYNC stamps come up to some ms late while the renderer draws, never early: the grid follows an early one fast and a
  * late one slowly. When N3_MISS_LATE_RUN in a row were late the VSYNCs themselves have moved. */
@@ -103,6 +105,8 @@ static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t 
 #define N3_MISS_SURE 30u              /* VSYNCs and pushes before anything is counted */
 #define N3_MISS_LATE_US 500.0
 #define N3_MISS_LATE_RUN 180u
+#define N3_MISS_IN_STEP_US 16675.0    /* between the refresh times of 60 Hz, 16667, and of the LCD in step, 16683 */
+#define N3_MISS_NEXT_US 25000u        /* one field after the other, none left out between them */
 typedef struct {
     double edge, period;              /* a VSYNC of the grid, and the refresh time of the LCD's timing now */
     uint32_t edges, late_run;         /* edges 0: no grid */
@@ -111,6 +115,8 @@ typedef struct {
     uint32_t pushes;                  /* that went into `usual` */
     uint32_t fields, missed;          /* judged, this report */
     uint64_t late_us;                 /* how much later than usual all of them were, this report */
+    uint64_t ended;                   /* the last field pushed */
+    uint32_t stamp_us;                /* the latest VSYNC stamp against the grid, this report */
 } n3_miss;
 
 /* The timing of the LCD changed, or its VSYNCs did: a new grid. */
@@ -139,6 +145,7 @@ static inline void n3_miss_vsync(n3_miss *m, uint64_t at)
     m->refresh += steps;
     m->late_run = off > N3_MISS_LATE_US ? m->late_run + 1u : 0u;
     if (m->edges < N3_MISS_SURE) m->edges++;
+    else if (off > (double)m->stamp_us) m->stamp_us = (uint32_t)off;
 }
 
 /* The refresh a push at `at` reaches. */
@@ -154,12 +161,14 @@ static inline void n3_miss_push(n3_miss *m, uint64_t pushed, uint64_t ended, int
 {
     if (!ended || pushed < ended || pushed - ended > 100000u) { m->shown = -1; return; }
     const int lag = (int)(pushed - ended);
+    const int next = m->shown >= 0 && m->period > N3_MISS_IN_STEP_US && ended - m->ended < N3_MISS_NEXT_US;
+    m->ended = ended;
     if (!m->pushes) m->usual = lag;
     m->usual += lag > m->usual + 10 ? 20 : lag < m->usual - 10 ? -20 : 0;
     if (m->pushes < N3_MISS_SURE) m->pushes++;
     if (!judge || m->edges < N3_MISS_SURE || m->pushes < N3_MISS_SURE) { m->shown = -1; return; }
     const int64_t due = n3_miss_refresh(m, (double)ended + m->usual), is = n3_miss_refresh(m, (double)pushed);
-    const int64_t from = m->shown >= due ? m->shown + 1 : due;
+    const int64_t from = next || m->shown >= due ? m->shown + 1 : due;
     if (is > from) m->missed += (uint32_t)(is - from);
     if (is > m->shown) m->shown = is;
     if (lag > m->usual) m->late_us += (uint64_t)(lag - m->usual);

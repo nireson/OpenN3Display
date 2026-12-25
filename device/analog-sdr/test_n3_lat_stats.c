@@ -405,6 +405,27 @@ static void test_missed_refreshes(void)
     printf(", stall %u\n", o.missed);
     CHECK(o.missed >= 3u && o.missed <= 4u && !o.gave_up);
 
+    /* the usual push itself comes at the last moment: every repeated picture counts, although no push is later than usual */
+    miss_case edge_of_lock = { .in_step = 1, .usual = 3300, .jitter = 1200, .phase = 1600, .stamps_late_us = 0 };
+    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
+    o = miss_run(&m, &g, edge_of_lock, 60);
+    printf("missed: at the end of a lock %u of %u\n", o.missed, o.fields);
+    CHECK(o.missed > o.fields / 5u && o.missed < o.fields * 3u / 10u && o.why == N3_GIVE_UP_MISSED);
+
+    /* a push needs 1.25 ms before its VSYNC, and one in ten here has 1.0 */
+    miss_case latch = { .in_step = 1, .usual = 3300, .jitter = 100, .phase = 3300, .late_share = 0.1, .late_us = 2250 };
+    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
+    o = miss_run(&m, &g, latch, 60);
+    CHECK(o.missed > o.fields / 20u && o.missed < o.fields / 8u);
+    latch.late_us = 1750;
+    m.fields = m.missed = 0u;
+    CHECK(miss_run(&m, &g, latch, 60).missed == 0u);
+
+    /* the latest stamp of a report is known */
+    memset(&m, 0, sizeof m);
+    (void)miss_run(&m, &g, locked, 20);
+    CHECK(m.stamp_us > 2500u && m.stamp_us < 3100u);
+
     /* the menu is open: nothing is judged */
     miss_case menu = weak;
     menu.menu = 1;
@@ -463,6 +484,20 @@ static void test_give_up(void)
     memset(&g, 0, sizeof g);
     bad.in_step = 0;
     CHECK(!miss_run(&m, &g, bad, 60).gave_up);
+
+    /* 7 in 100 are too few to give up, in every report */
+    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
+    miss_case few = locked;
+    few.late_share = 0.08; few.late_us = 4000;
+    o = miss_run(&m, &g, few, 200);
+    CHECK(o.missed * 100u > o.fields * 6u && o.missed * 100u < o.fields * 9u && !o.gave_up);
+
+    /* a signal that missed as much at 60 Hz before, for whatever reason, is no better there */
+    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
+    bad.in_step = 1;
+    g.free_reports = 10u; g.free_fields = 1200u; g.free_missed = 200u;
+    o = miss_run(&m, &g, bad, 60);
+    CHECK(o.missed * 10u > o.fields && !o.gave_up);
 
     /* so late that 60 Hz would miss them as well: whole refreshes */
     memset(&g, 0, sizeof g);
