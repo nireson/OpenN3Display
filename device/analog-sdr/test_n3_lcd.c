@@ -925,7 +925,23 @@ static void test_first_lock_and_new_cameras(void)
 
 /* A signal that breaks for 0.3 s every 4 s gets its corrections all the same. */
 static sim_input often_lost(uint64_t at) { return (sim_input){ 1, at % (4 * S) >= 300000, 0, 0 }; }
-/* 262 or 263 lines a field, and a slower one: not held by a lock, and that is known after the first. */
+/* A source with another number of lines for 3 s, or for 40 s and then 30 s without a picture: the own camera follows on this channel. */
+static double odd_ppm;
+static int odd_s;
+static sim_input odd_source(uint64_t at)
+{
+    const double s = (double)(at - 100 * S) / 1e6 - 100;
+    const int odd = s >= 0 && s < odd_s;
+    camera.ppm = odd ? odd_ppm : -9;
+    return (sim_input){ 1, !(s >= 0 && s < 0.1) && (odd || s < odd_s || s >= odd_s + (odd_s > 10 ? 30 : 0.1)), 0, 0 };
+}
+/* It used up its tries, and after a channel change comes the own camera, with 3 s of the other one. */
+static sim_input odd_then_channel(uint64_t at)
+{
+    camera.ppm = t_s(at) < 200 || (t_s(at) >= 300 && t_s(at) < 303) ? odd_ppm : -9;
+    return (sim_input){ 1, 1, 0, t_s(at) >= 200, 0 };
+}
+/* 262 or 263 lines a field, and a slower one: no lock holds it. The first kind is tried twice more, the other one not. */
 static void test_short_losses_and_other_line_counts(void)
 {
     static const double ppm[] = { 1904, -1897, 950, -950, 400, -400 };
@@ -939,7 +955,16 @@ static void test_short_losses_and_other_line_counts(void)
             camera.ppm = ppm[i];
             session(steady, 300, 0);
             printf("%s %+5.0f ppm: %u changes, %4.1f s in step\n", with_regs ? "controller" : "driver    ", ppm[i], sim.changes, (double)sim.said[N3_LCD_LOCKED] / 1e6);
-            CHECK(sim.changes <= 2 && sim.said[N3_LCD_LOCKED] < (fabs(ppm[i]) > 900 ? 8 : 40) * S && (!sim.changes || sim.said[N3_LCD_DRIFTS]));
+            CHECK(sim.changes <= (fabs(ppm[i]) > 900 ? 6 : 2) && sim.said[N3_LCD_LOCKED] < (fabs(ppm[i]) > 900 ? 24 : 40) * S);
+            CHECK(!sim.changes || sim.said[N3_LCD_DRIFTS]);
+            for (odd_s = 3; odd_s < 50 && fabs(ppm[i]) > 1000; odd_s += 37) {
+                odd_ppm = ppm[i];
+                session(odd_source, 600, 0);
+                printf("%s %+5.0f ppm for %2d s: %u changes, %5.1f s in step\n", with_regs ? "controller" : "driver    ", ppm[i], odd_s, sim.changes, (double)sim.said[N3_LCD_LOCKED] / 1e6);
+                CHECK(sim.changes <= 10 && sim.said[N3_LCD_LOCKED] > (600 - 100 - odd_s) * S);
+            }
+            session(odd_then_channel, 600, 0);
+            CHECK(fabs(ppm[i]) < 1000 || sim.said[N3_LCD_LOCKED] > 280 * S);
         }
     }
     memset(&camera, 0, sizeof camera);
@@ -1189,6 +1214,15 @@ static void test_dark(void)
     later.dark_to = 105 * S;
     session(steady, 100, 0);
     CHECK(sim.changes == 2 && sim.direct == 2);
+    for (int i = 0; i < 300; i++) {  /* on again at any moment, also just before a lock */
+        srand(i + 1);
+        camera.ppm = -9;
+        begin_at = 9000;
+        later.dark_to = 106 * S + (uint64_t)i * 5000;
+        session(from_phase, 45, 0);
+        CHECK(sim.direct == sim.changes && sim.changes);
+    }
+    memset(&camera, 0, sizeof camera);
     later.dark_from = later.dark_to = 0;
     with_regs = 0;
 }

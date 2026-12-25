@@ -86,7 +86,7 @@ sleep() {
 def test_the_display_is_left_to_a_renderer_or_watcher_that_stays(tmp_path: Path, alive: str) -> None:
     ran, said, _ = _stop(tmp_path, stubs=alive + "\nsleep() { echo $1 >> naps; }")
     assert not ran and "is left to it" in said
-    assert (tmp_path / "naps").read_text().split() == ["0.1"] * 20
+    assert (tmp_path / "naps").read_text().split() == ["0.1"] * 50
 
 
 @pytest.mark.parametrize("stuck", [False, True])

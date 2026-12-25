@@ -107,8 +107,9 @@ The first lock therefore takes up to about 17 s. `[OFFLINE]` from here to the en
   the change back to 60 Hz is made then, unseen. The new lock follows up to some 17 s later, with the picture on.
 - **At the lower limit the lock is about as good as 60 Hz, not better** `[MODEL]`: some pushes later than the 95th percentile still miss, near the transmitter about 1.6 % of all at 2.7 ms, 0.4 % at 3.3
   and 0.07 % at 4.2; weak 3.9, 2.0 and 1.0 %.
-- **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change. That is known after 20 s in step, and after 4 s with a
-  camera that sends 262 or 263 lines a field (about 1900 ppm off).
+- **A camera more than 33 ppm off** would need more than one correction in three minutes. It stays at 60 Hz until the next channel change. That is known after 20 s in step.
+- **A camera that sends 262 or 263 lines a field** (about 1900 ppm off) is known after 4 s in step. It may be there for a moment only, at a switch between two cameras, so the watcher tries again a
+  minute after that lock, at most twice on a channel. With the usual camera back it is in step again then `[OFFLINE]`.
 - **At most 40 changes a session.** After that 60 Hz until Analog starts again.
 - **While the menu is open** no phase is judged and no lock begins. Going back to 60 Hz still works.
 - **Display turned off by DJI's side:** only the one word that says so is read, nothing is written, and the watcher locks again afterwards. That holds at the start, at the end and in `--lcd-restore` too.
@@ -153,13 +154,13 @@ session left the other timing behind. With `no_lcd_step` it does not run.
 | the watcher, killed | the renderer, with its next 2 s report (`n3_lcd_check`). There are reports only while pictures are shown | `[OFFLINE]` |
 | both | `n3_analog_launcher.sh`, in the stop or the next start: it runs `n3_analog_disp --lcd-restore` (`n3_lcd_restore.h`) | `[OFFLINE]` |
 
-- **One writer at a time.** The renderer and its watcher hold a lock file (`lcd_watch.lock`), and the restore takes it alone. It waits 2 s for both to end, else it leaves the display alone, and it is
+- **One writer at a time.** The renderer and its watcher hold a lock file (`lcd_watch.lock`), and the restore takes it alone. It waits 5 s for both to end, else it leaves the display alone, and it is
   given up after 3 s, so DJI's UI comes back in any case. After a normal session it only reads.
 - It is skipped with an older renderer in `/vendor`, which does not know the option. Then the timing stays until Analog starts again or the power is off.
 - A watcher that hangs without ending is not noticed.
 
-**After a crash.** `lcd_step_mark` is written and synced before each change, and removed a minute after it or at a clean stop, also one before the first picture. Only the last change of a session does not wait for the sync: the launcher
-would give up on the watcher after 2 s. A start that finds it stays at 60 Hz for that session. The next start in a row
+**After a crash.** `lcd_step_mark` is written and synced before each change, and removed a minute after it or at a clean stop, also one before the first picture. Only the last change of a session does not wait for the sync. A stop during
+an earlier sync does wait for it, up to 3.1 s with a disk that needs 3 s `[MODEL]`, and the launcher waits 5 s for the watcher. A start that finds it stays at 60 Hz for that session. The next start in a row
 that finds it, or a link that three restarts of the display did not cure, writes `lcd_step_off`: 60 Hz until another version is installed (installing the same one again does not count).
 So **switching the goggles off within a minute after a change costs the next session its low latency**, unless that runs the clean stop. Not known yet.
 **Open, for the owner to decide:** the memory lasts one session. Goggles that hung at every change would do so in every second session `[MODEL]`, because the good session at 60 Hz in between removes the mark.

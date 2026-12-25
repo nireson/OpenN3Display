@@ -451,8 +451,8 @@ lcd_restore() {
         return 0
     fi
     i=0
-    while lcd_in_use "$rp"; do
-        if [ "$i" -ge 20 ]; then
+    while lcd_in_use "$rp"; do   # the watcher may be waiting for a slow disk
+        if [ "$i" -ge 50 ]; then
             echo "WARN: the renderer or its LCD watcher still runs; the LCD's timing is left to it" >&2
             return 0
         fi
