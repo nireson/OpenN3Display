@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "beam", "lcd", "lcd_restore", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_vdec", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "beam", "lcd", "lcd_restore", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -231,6 +231,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_dvr_mjpeg.c"]
     elif suite == "n3_media":
         sources = [ROOT / "test_n3_media.c"]
+    elif suite == "n3_vdec":  # hardware decoder of the replay (n3_vdec.h) against a decoder library that misbehaves
+        sources = [ROOT / "test_n3_vdec.c"]
     elif suite == "n3_dvr":  # recorder/guard state machine of n3_dvr.h (also tests/test_wave3_dvr.py)
         sources = [ROOT / "test_n3_dvr.c"]
     elif suite == "ring_snap":
