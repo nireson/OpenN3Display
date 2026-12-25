@@ -197,3 +197,26 @@ def test_replay_decodes_without_deblocking_only_if_the_library_takes_it() -> Non
     assert 'cheap = cheap && threaded && dict_set(&opts, "skip_loop_filter", "all", 0) >= 0;' in start
     # Refused: a new decoder without the option.
     assert opened.index("h264_start(1)") < opened.index("av.free_ctx(&av.ctx);") < opened.index("return h264_start(0);")
+
+
+def test_hardware_replay_only_with_its_bench_file_and_in_a_process_of_its_own() -> None:
+    vdec, play, dvr, disp = (_source(n) for n in ("n3_vdec.h", "n3_play.h", "n3_dvr.h", "n3_analog_disp.c"))
+    assert '#define VDEC_PATH "/data/local/tmp/odji/hw_replay"' in vdec
+    main = disp[disp.index("int main(int argc"):]
+    assert main.count("vdec.wanted = access(VDEC_PATH, F_OK) == 0;") == 1 and "VDEC_PATH, F_OK" not in play + dvr
+    # Nothing starts without it, and the clip's file is opened before.
+    opened = play[play.index("/* After replay_open, on the clip service"):]
+    assert opened.index("!vdec.wanted || r->fps") < opened.index("vdec_start()")
+    service = _function(dvr, "svc_open")
+    assert service.index("replay_open(&player, f)") < service.index("replay_hw_open(&player);")
+    # The process branches off before the renderer opens anything of DJI's.
+    assert main.index("vdec_main(atoi(argv[2]))") < main.index('dlopen("libduml_hal.so"') and main.index("vdec_check(argv[2])") < main.index("hal_init(devs)")
+    # The renderer's own devices are the same, and it exports nothing: its recorder uses the same decoder library.
+    assert 'devs[0] = (duss_hal_dev_desc_t){ "/dev/ion0"' in disp and 'devs[1] = (duss_hal_dev_desc_t){ "/dev/dji_display"' in disp
+    assert "static duss_hal_dev_desc_t devs[3];" in disp and "vcodec" not in disp
+    assert "export-dynamic" not in _source("build_userspace.ps1")
+    # A picture that is not ready yet: the surface is kept, nothing is pushed, the keys are looked at again.
+    loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
+    assert loop.index("if (!got)") < loop.index("if (got == REPLAY_NOT_YET) { usleep(1000); continue; }") < loop.index("disp_push(")
+    # The log says which decoder it was.
+    assert "decoder=%s" in _function(play, "replay_log") and "hw_error=" in _function(play, "replay_log")
