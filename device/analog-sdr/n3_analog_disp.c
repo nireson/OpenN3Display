@@ -731,6 +731,22 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
 
 #define NBUFS 4
 #include "n3_lcd_phase.h"
+#include "n3_lcd_restore.h"
+
+/* The bench file old_latency_mode, read at start: 0, 1 or 2 = Off, Standard or Ultra of the Low Latency Mode there was
+ * before, for comparisons. -1 = not there: the one way of working, whole pictures with the LCD in step with the camera. */
+#define OLD_LATENCY_PATH "/data/local/tmp/odji/old_latency_mode"
+#define NO_LCD_STEP_PATH "/data/local/tmp/odji/no_lcd_step" /* the LCD stays at 60 Hz, all the rest as always */
+static int old_latency = -1;
+static int old_latency_read(void)
+{
+    char v = 0;
+    const int fd = open(OLD_LATENCY_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const ssize_t n = read(fd, &v, 1);
+    close(fd);
+    return n == 1 && v >= '0' && v <= '2' ? v - '0' : -1;
+}
 
 static void *desc[NBUFS];
 static uint32_t submitted[NBUFS], recycled;
@@ -760,6 +776,32 @@ static void field_pushed(uint64_t pushed, uint64_t ended)
     if (!ended) return;
     field_push_sum += (int64_t)(pushed - ended);
     field_push_n++;
+}
+
+/* missed= on the state: line (n3_miss): the VSYNCs, stamped on the HAL's thread, and the pushes of the main thread */
+static uint64_t vsync_at[16];
+static uint32_t vsync_n;
+static n3_miss miss;
+static int disp_vsync(void *dev, void *event, void *user)
+{
+    const uint32_t n = vsync_n;
+    __atomic_store_n(&vsync_at[n % 16u], now_us(), __ATOMIC_RELAXED);
+    __atomic_store_n(&vsync_n, n + 1u, __ATOMIC_RELEASE);
+    return n3_lcd_vsync(dev, event, user);
+}
+
+/* The VSYNCs since the last call; keep 0 throws them away, because the LCD's timing is just changing. */
+static void miss_follow(int keep)
+{
+    static uint32_t seen;
+    n3_lcd_info lcd;
+    n3_lcd_say(&lcd);
+    const double refresh = lcd.locked ? N3_LCD_NTSC_US : N3_LCD_STOCK_US;
+    if (!keep || miss.period != refresh) n3_miss_restart(&miss, refresh);
+    const uint32_t n = __atomic_load_n(&vsync_n, __ATOMIC_ACQUIRE);
+    if (!keep) seen = n;
+    if (n - seen > 8u) seen = n - 8u;
+    for (; seen != n; seen++) n3_miss_vsync(&miss, __atomic_load_n(&vsync_at[seen % 16u], __ATOMIC_RELAXED));
 }
 
 /* exp_disp_latest (n3_disp_policy.h): bounded VOP queue, latest field only. Off (cap 0) unless the flag file
@@ -950,7 +992,6 @@ typedef struct {
     int ch_idx;
     int std_mode;     /* 0=AUTO, 1=NTSC, 2=PAL */
     int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
-    int preset;       /* 0=QUALITY, 1=HYBRID */
     int auto_level;   /* 0=OFF, 1=OpenGoggles p2/p98 */
     int ant_mode;     /* ANT_* (n3_menu.h) */
     int vsign_pos;    /* 1=+1 (SMPTE 170M default), 0=-1 */
@@ -968,7 +1009,6 @@ typedef struct {
     int live;             /* the picture is on, so menu keys count */
     int scanning;         /* the receiver is scanning and throws away commands */
     n3_menu menu;
-    menu_ll_t ll;         /* what Low Latency Mode does now */
     chan_state chan;      /* channel on now; may be one outside the grid, such as H3 */
     hud_state hud;
     hud_trend trend;      /* the signal's last 2 s, for the arrow after the dB */
@@ -1170,7 +1210,7 @@ static int race_replaced(const sdr_shm3_t *shm, uint32_t last_commit)
     return b != g_rc.slot || __atomic_load_n(&shm->slot[b].gen, __ATOMIC_ACQUIRE) != g_rc.gen;
 }
 
-static int race_held;   /* Low Latency Mode times its own pushes: exp_race waits until it is off */
+static int race_held;   /* the LCD in step needs steady pushes: exp_race only with no_lcd_step or old_latency_mode 0 */
 
 /* Push surf now if the race rule allows it for the next edge that can still show it; decided at the last
  * moment for each edge (its decide point), so the newest rows count. Sets g_rc.wake_us to the next point. */
@@ -1320,6 +1360,7 @@ static void *ui_reader_main(void *arg)
         r.sync = status_sync(text);
         r.has_offset = status_offset(text, &r.offset_khz);
         if (!status_ant(text, r.ant_active)) r.ant_active[0] = 0;
+        if (!status_int(text, "rt_drops=", &r.rt_drops)) r.rt_drops = -1;
         if (!status_bw(text, &r.wide_radio, r.bw_note)) r.wide_radio = access(BW5_ACTIVE_PATH, F_OK) == 0;
         r.seq++;
         if (!stat(SCAN_RESULTS_PATH, &st) && (st.st_ino != scan.st_ino || st.st_mtim.tv_sec != scan.st_mtim.tv_sec ||
@@ -1375,7 +1416,6 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->ch_idx = ch_idx;
     ic->std_mode = 0;     /* AUTO */
     ic->fast_bw = 0;      /* QUALITY COLOR */
-    ic->preset = 1;       /* HYBRID (YUV) default: full-height live picture and MP4 (audit P1-2) */
     ic->auto_level = 0;   /* OFF default */
     ic->ant_mode = ANT_DEFAULT; /* Ignore legacy ant= entries. Manual selection lasts one session. */
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
@@ -1404,15 +1444,15 @@ static void save_analog_conf(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     int bad = fprintf(fp,
-            "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\npreset=%d\nauto_level=%d\n"
+            "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
-            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\nlow_latency=%d\n",
+            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
-            ic->fast_bw, ic->preset, ic->auto_level,
+            ic->fast_bw, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
-            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw, ic->menu.low_latency) < 0;
+            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw) < 0;
     bad |= ferror(fp) != 0;
     bad |= fclose(fp) != 0;
     if (bad || rename(tmp, ANALOG_CONF_PATH)) unlink(tmp);
@@ -1532,7 +1572,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
     FILE *fp = fopen(ANALOG_CONF_PATH, "r");
     const int have_conf = fp != NULL;
-    int conf_v = 0, saved_preset = -1, saved_rf_bw = 0, saved_chroma = -1;
+    int conf_v = 0, saved_rf_bw = 0, saved_chroma = -1;
     char line[64];
     while (fp && fgets(line, sizeof line, fp)) {
         char *eq = strchr(line, '=');
@@ -1554,8 +1594,6 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->fast_bw = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "conf_v") == 0) {
             conf_v = atoi(v);
-        } else if (strcmp(k, "preset") == 0) {
-            saved_preset = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "rf_bw") == 0) {
             /* Shown and saved only. Never sent: the receiver reads it at its next start (pick_startup_bw),
              * because a bw change on a live radio is a site=5 trigger (audit P0-5). */
@@ -1567,8 +1605,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         } else if (strcmp(k, "aspect169") == 0) {
             ic->aspect_16_9 = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "low_latency") == 0) {
-            const int mode = atoi(v);
-            ic->menu.low_latency = mode >= 0 && mode < LOW_LATENCY_MODES ? mode : LOW_LATENCY_STANDARD;
+            fprintf(stderr, "n3_analog_disp: %s: low_latency is not a setting any more, ignored\n", ANALOG_CONF_PATH);
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "dvr_mode") == 0) {
@@ -1597,14 +1634,9 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         }
     }
     if (fp) fclose(fp);
-    /* Confs written before conf_v=2 saved the old QUALITY default, not a choice:
-     * move them to HYBRID once; conf_v=2 saved chroma_smooth=1 as v0.6.0's default.
-     * A saved QUALITY is not restored either: it is the older decoder, kept to compare, and decodes at about
-     * 36 fps with lat_us near 40 ms (ANALOG_RESEARCH section 37), so a comparison left on must not become every
-     * later session's picture. It still works for the session it is chosen in (Settings > Decoder). */
-    if (saved_preset == 1 && conf_v >= 2) ic->preset = 1;
-    if (saved_preset == 0 && conf_v >= 2)
-        fprintf(stderr, "n3_analog_disp: saved preset=Quality not restored at start (Hybrid; Quality is per session)\n");
+    /* conf_v=2 saved chroma_smooth=1 as v0.6.0's default. A saved preset= is not read: the decoder is always HYBRID. The
+     * older one (set-preset 0 in analog.cmd, until the next start) decodes at about 36 fps with lat_us near 40 ms
+     * (ANALOG_RESEARCH section 37). */
     if (conf_v >= 2 && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
     if (saved_chroma >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->chroma_smooth = saved_chroma;
     /* Always push the decoder preferences (defaults when there is no conf), so the
@@ -1612,23 +1644,22 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
      * receiver has read rf_bw itself before its first bandwidth write. */
     char cmd[256];
     snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%sset-preset %d\nset-auto-level %d\n"
+             "set-standard %d\n%sset-preset 1\nset-auto-level %d\n"
              "%sset-ntsc-vflip %d\n%sset-sat %d\nset-low-latency %d\n",
              ic->std_mode,
              ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
-             ic->preset, ic->auto_level,
+             ic->auto_level,
              k_ant_cmds[ic->ant_mode],
              ic->vsign_pos,
-             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation, !!ic->menu.low_latency);
+             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation, old_latency > 0);
     send_analog_cmd(ic->cmd_path, cmd);
     send_picture_tuning(ic);
-    fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d preset=%d ant=%s vsign=%d)\n",
+    fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d ant=%s vsign=%d)\n",
             !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
-            ic->std_mode, ic->fast_bw, ic->preset, k_ant_names[ic->ant_mode], ic->vsign_pos);
+            ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
 }
 
 /* One line in the log for each change made in the menu: the name on its tile and the new value. */
-static const char *const ll_mode_word[LOW_LATENCY_MODES] = { "Off", "Standard", "Ultra" };
 static void log_setting(const input_ctl_t *ic, menu_setting_t set)
 {
     static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
@@ -1638,9 +1669,7 @@ static void log_setting(const input_ctl_t *ic, menu_setting_t set)
     case SET_ASPECT: word = ic->aspect_16_9 ? "16:9" : "4:3"; break;
     case SET_STANDARD: word = std[ic->std_mode]; break;
     case SET_FORMAT: word = fmt[dvr_mode]; break;
-    case SET_DECODER: word = ic->preset ? "Hybrid" : "Quality"; break;
     case SET_ANTENNA: word = k_ant_names[ic->ant_mode]; break;
-    case SET_LOW_LATENCY: word = ll_mode_word[ic->menu.low_latency]; break;
     case SET_RF_BW: word = ic->rf_bw == 5 ? "20 MHz at the next start" : "10 MHz at the next start"; break;
     case SET_VSIGN: word = ic->vsign_pos ? "+1" : "-1"; break;
     case SET_BW: word = ic->fast_bw ? "On" : "Off"; break;
@@ -1685,21 +1714,12 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         snprintf(cmd, sizeof cmd, "set-standard %d\n", ic->std_mode);
         send_analog_cmd(ic->cmd_path, cmd);
         break;
-    case SET_LOW_LATENCY:
-        ic->menu.low_latency = (ic->menu.low_latency + LOW_LATENCY_MODES + delta) % LOW_LATENCY_MODES;
-        send_analog_cmd(ic->cmd_path, ic->menu.low_latency ? "set-low-latency 1\n" : "set-low-latency 0\n");
-        break;
     case SET_STATUS_LINE:
         ic->show_osd = !ic->show_osd;
         break;
     case SET_FORMAT:
         if (!worker && !avi_active) dvr_mode = (dvr_mode + 3 + delta) % 3;
         else return; /* not while it records */
-        break;
-    case SET_DECODER:
-        ic->preset = !ic->preset;
-        snprintf(cmd, sizeof cmd, "set-preset %d\n", ic->preset);
-        send_analog_cmd(ic->cmd_path, cmd);
         break;
     case SET_AUTOLEVEL:
         ic->auto_level = !ic->auto_level;
@@ -1951,50 +1971,60 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .searching = scanning ? shm->freq_mhz : 0,
         .rec_s = worker ? (int)((now - started) / 1000000u)
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
-        .status_line = ic->show_osd && !menu_low_latency_locked(&ic->menu, SET_STATUS_LINE) && !searching,
+        .status_line = ic->show_osd && old_latency < 1 && !searching,
         .notice = notice, .notice_bad = notice && dvr_notice_bad,
         .clip_name = { n_clips > 0 ? names[0] : NULL, n_clips > 1 ? names[1] : NULL, n_clips > 2 ? names[2] : NULL },
         .clip_pick = clip_pick, .clip_note = clip_note,
         .tall = !ic->aspect_16_9,
         .picture_adjusted = ic->brightness || ic->contrast || ic->gamma || ic->sharpness || ic->fast_bw || ic->std_mode,
-        .filters_on = !!ic->mono_comb + !!ic->weak_adapt +
-                      (!ic->menu.low_latency ? !!ic->despike + !!ic->chroma_smooth : 0),
+        .filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt,
         .hits = scan_hit_bits(ic->read.hits, ic->read.n_hits),
         .batt_pct = ic->read.goggles_pct, .trend = trend, .left_shown = left_shown,
-        .ant_label = ant_label, .ants = menu_ants(ant_set, ants), .wide = wide_now, .ll = ic->ll,
+        .ant_label = ant_label, .ants = menu_ants(ant_set, ants), .wide = wide_now,
         .trying = !scanning && ic->chan.n_tries ? trying : NULL,
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
-            [SET_STATUS_LINE] = ic->show_osd && !menu_low_latency_locked(&ic->menu, SET_STATUS_LINE) ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
-            [SET_LOW_LATENCY] = menu_ll_value(ic->menu.low_latency, ic->ll),
-            [SET_DECODER] = ic->preset || ic->menu.low_latency ? "Hybrid" : "Quality", [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
+            [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
+            [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
             [SET_ANTENNA] = menu_ant_value(ic->ant_mode, rf_note), [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
-            [SET_SHARPNESS] = sharp[ic->sharpness], [SET_DESPIKE] = ic->despike && !ic->menu.low_latency ? "On" : "Off",
+            [SET_SHARPNESS] = sharp[ic->sharpness], [SET_DESPIKE] = ic->despike ? "On" : "Off",
             [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
-            [SET_CHROMA_SMOOTH] = ic->chroma_smooth && !ic->menu.low_latency ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
+            [SET_CHROMA_SMOOTH] = ic->chroma_smooth ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
             [SET_RF_BW] = menu_bw_value(wide_now, ic->rf_bw == 5, rf_note),
         },
         .anim_ms = (unsigned)(now / 1000u),
     };
 }
 
-/* What Low Latency Mode does now. held: Ultra is to run as Standard (ultra_held), which it does once the LCD has got there;
- * pal: the last picture was no NTSC field; beam: the LCD phase the mode wants. */
-static menu_ll_t low_latency_now(int held, int pal, int beam)
+/* timing= on the state: line: the LCD in step with whole pictures, or with Beam's early rows (old_latency_mode 2), or at 60 Hz. */
+static const char *lcd_timing_word(const n3_lcd_info *lcd, int beam)
 {
-    static const menu_ll_t of[] = { [N3_LCD_LOCKED] = LL_RUNS, [N3_LCD_WAITS] = LL_WAITS, [N3_LCD_NO_PICTURE] = LL_NO_PICTURE,
-                                    [N3_LCD_MENU] = LL_MENU, [N3_LCD_GONE] = LL_GAVE_UP };
-    const menu_ll_t lcd = of[n3_lcd_doing(beam, now_us())];
-    if (lcd == LL_GAVE_UP) return lcd;
-    if (pal) return LL_PAL;
-    if (!held || lcd == LL_NO_PICTURE) return lcd;
-    return lcd == LL_RUNS ? LL_HELD : LL_HELD_WAITS;
+    return !lcd->locked ? "stock60" : beam && n3_lcd_beam_ready(now_us()) ? "early" : "whole";
+}
+
+/* With every report: does the LCD in step do harm? before: its state at the last report; rt_drops: the receiver's count. */
+static void lcd_judge(n3_give_up *g, const n3_lcd_info *lcd, n3_lcd_info *before, long rt_drops, long *drops_before)
+{
+    const uint32_t drops = *drops_before >= 0 && rt_drops > *drops_before ? (uint32_t)(rt_drops - *drops_before) : 0u;
+    if (lcd->locked != before->locked || lcd->changes != before->changes) miss.fields = 0; /* neither the one nor the other */
+    const n3_verdict v = n3_give_up_report(g, &miss, lcd->locked, drops);
+    if (v != N3_KEEP) {
+        fprintf(stderr, "n3_analog_disp: LCD back to 60 Hz: in the last reports %u of %u fields missed their refresh, rt_drops %u\n",
+                (unsigned)g->missed, (unsigned)g->fields, (unsigned)g->drops);
+        n3_lcd_give_up(v == N3_GIVE_UP_MISSED ? N3_LCD_MISSED : N3_LCD_OVERLOAD);
+        *g = (n3_give_up){0};
+    }
+    *before = *lcd;
+    *drops_before = rt_drops;
 }
 
 int main(int argc, char **argv)
 {
+    /* n3_analog_disp --lcd-restore: only gives the LCD its 60 Hz back (n3_lcd_restore.h). Before anything else. */
+    const int restored = n3_lcd_restore_main(argc, argv);
+    if (restored >= 0) return restored;
     /* DJI's library prints to stdout, which is the same log file. Unset, 4 KB of it are collected and written at once:
      * in the middle of a line, with the next of our own lines (stderr) glued to it, and the last ones never. */
     setvbuf(stdout, NULL, _IOLBF, 4096);
@@ -2035,7 +2065,12 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!synth_test) n3_lcd_start();
+    old_latency = old_latency_read();
+    const int lcd_step = old_latency != 0 && access(NO_LCD_STEP_PATH, F_OK) != 0;
+    if (old_latency >= 0) fprintf(stderr, "n3_analog_disp: " OLD_LATENCY_PATH ": the old Low Latency Mode, %s\n",
+                                  old_latency == 2 ? "Ultra" : old_latency ? "Standard" : "Off");
+    if (!lcd_step) fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz (%s)\n", old_latency ? NO_LCD_STEP_PATH : OLD_LATENCY_PATH);
+    if (!synth_test) n3_lcd_start(lcd_step);
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {
@@ -2119,12 +2154,12 @@ int main(int argc, char **argv)
     g_vs_wait = (fn_disp_wait_sync_t)dlsym(h_hal, "duss_hal_display_wait_sync_signal");
     g_vs_timing_get = (fn_disp_timing_get_t)dlsym(h_hal, "duss_hal_display_timing_detail_get");
     g_vs_inst = disp_inst;
-    if (n3_lcd) {
+    if (!synth_test) {
         int (*vsync_cb)(void *, int8_t, void *, void *) =
             dlsym(h_hal, "duss_hal_display_register_vsync_callback");
-        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)n3_lcd_vsync, NULL)) {
+        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)disp_vsync, NULL)) {
             fprintf(stderr, "LCDPHASE VSYNC unavailable\n");
-            __atomic_store_n(&n3_lcd->gone, 1, __ATOMIC_RELEASE); /* nothing to lock to */
+            if (n3_lcd) __atomic_store_n(&n3_lcd->gone, 1, __ATOMIC_RELEASE); /* nothing to lock to */
         }
     }
     void *ion_mem[NBUFS] = {0}, *ion_va[NBUFS] = {0};
@@ -2288,13 +2323,16 @@ int main(int argc, char **argv)
     yuv_stage_t staged;
     memset(&staged, 0, sizeof staged);
     int ui_rows = PRESTAGE_ROWS; /* display rows above the menu and HUD of the last frame */
-    int live_low_latency = -1;
     uint32_t lcd_mhz = 0; /* the channel the LCD's phase belongs to */
     ultra_hold weak_hold = {0};
     int ultra_is_held = 0; /* Ultra runs as Standard: weak signal (n3_beam.h) */
     const int no_ultra_hold = access("/data/local/tmp/odji/no_ultra_hold", F_OK) == 0; /* for the bench */
-    int not_ntsc = 0;     /* the last single field was PAL: the LCD cannot follow it */
+    n3_lcd_info lcd_before = {0}; /* at the last report */
+    n3_give_up give_up = {0};
+    long rt_drops_before = -1;
     int picture_only = 0; /* the last frame had no menu, message or card: only then Beam may run */
+    race_held = lcd_step;
+    for (int par = 0; par < 2; ++par) yuv_geom[par].hlinear = yuv_geom[par].vlinear = old_latency > 0;
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
     exp_disp_latest_update();
@@ -2308,7 +2346,7 @@ int main(int argc, char **argv)
         ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;
         input_poll(&ic);
         if (g_stop) break;
-        const int ultra = ic.menu.low_latency == LOW_LATENCY_ULTRA;
+        const int ultra = old_latency == 2;
         if (!ultra || no_ultra_hold) {
             weak_hold = (ultra_hold){0};
             ultra_is_held = 0;
@@ -2323,17 +2361,7 @@ int main(int argc, char **argv)
         }
         const int beam_on = ultra && !ultra_is_held;
         n3_lcd_want_beam(beam_on, ic.menu.page != MP_CLOSED);
-        ic.ll = low_latency_now(ultra_is_held, not_ntsc, beam_on);
-        if (live_low_latency != !!ic.menu.low_latency) {
-            live_low_latency = !!ic.menu.low_latency;
-            n3_lcd_enable(0);
-            for (int par = 0; par < 2; ++par) {
-                yuv_geom[par].hlinear = yuv_geom[par].vlinear = live_low_latency;
-                yuv_geom[par].height = 0; /* regenerate the taps for the same input dimensions */
-            }
-            staged.gen = 0;
-            race_held = live_low_latency;
-        }
+        n3_lcd_menu(ic.menu.page != MP_CLOSED);
         if (was_playing && !playing) {
             t_report = now_us();
             last_report_frames = frames;
@@ -2349,7 +2377,7 @@ int main(int argc, char **argv)
                 g_rc.aborts++;
             }
             if (duration_sec > 0 && now_us() - t_start >= (uint64_t)duration_sec * 1000000ULL) break;
-            n3_lcd_enable(0); /* a clip plays at the stock 60 Hz */
+            n3_lcd_video(2); /* a clip plays at the stock 60 Hz */
             if (n3_lcd_quiet()) { usleep(1000); continue; }
             const uint64_t now = now_us();
             replay_log(&player, now, 0);
@@ -2386,8 +2414,10 @@ int main(int argc, char **argv)
         if (shm->mode == 1u && shm->freq_mhz != lcd_mhz) {
             lcd_mhz = shm->freq_mhz;
             n3_lcd_retuned();
+            give_up = (n3_give_up){0};
         }
         if (n3_lcd_quiet()) {
+            miss_follow(0);
             /* Drop the fields of a timing change; the LCD holds the last picture. */
             const uint32_t seq = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
             if (shm->mode != 2u && seq != last_commit) { last_commit = seq; last_frame_us = now_us(); } /* a scan card stays due */
@@ -2493,11 +2523,10 @@ int main(int argc, char **argv)
             continue;
         }
 
-        /* one NTSC field, or a full frame a field with the receiver's exp_ll_adaptive */
-        const int lcd_field = live_low_latency && video_locked(shm) &&
-                              sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);
-        if (sfmt & SHM3_FMT_FIELD) not_ntsc = sh != 240u;
-        if (beam_on) beam_field(&beam, sgen, live_low_latency && (sfmt & SHM3_FMT_FIELD) && sh == 240u, video_locked(shm), sts, last_frame_us);
+        /* one NTSC field, or the full frame made of it */
+        const int lcd_field = video_locked(shm) && sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);
+        n3_lcd_video(!video_locked(shm) ? 0 : lcd_field ? 1 : 2);
+        if (beam_on) beam_field(&beam, sgen, (sfmt & SHM3_FMT_FIELD) && sh == 240u, video_locked(shm), sts, last_frame_us);
         const ui_view view = ui_now(&ic, shm, 0, now_us());
         /* The receiver's strip holds its own recording time; the HUD shows that already. */
         const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
@@ -2506,7 +2535,7 @@ int main(int argc, char **argv)
         if (view.status_line) ui_cache_find(&status_cache, &ui);
         picture_only = beam_on && !ui.areas && !strip_visible(strip);
         if (sent) { /* on the LCD already */
-            if (lcd_field) { n3_lcd_enable(1); n3_lcd_submitted(0, sts); }
+            if (lcd_field) n3_lcd_submitted(0, sts);
             const uint64_t tail = by_beam.finished - by_beam.seen;
             scale_us += tail;
             blit_us += tail;
@@ -2601,11 +2630,12 @@ int main(int argc, char **argv)
                 pending_slot = slot;   /* never pushed: the next field is drawn into the same surface */
                 continue;
             }
-            if (lcd_field) n3_lcd_enable(1);
             uint64_t lcd_submit = now_us();
             rc = disp_push(disp_inst, plane, desc[slot]);
             if (!rc && lcd_field) n3_lcd_submitted(lcd_submit, sts);
             if (!rc) field_pushed(lcd_submit, sts);
+            miss_follow(1);
+            if (!rc && lcd_field) n3_miss_push(&miss, lcd_submit, sts, ic.menu.page == MP_CLOSED);
             if (rc) {
                 fprintf(stderr, "VIDEO0 NV12 push failed ret=%d\n", rc);
                 _exit(1);
@@ -2670,17 +2700,25 @@ report:;
                          (unsigned)(g_dl_wait_us / (nrep + g_dl_drops)));
             g_dl_drops = 0;
             g_dl_wait_us = 0;
+            n3_lcd_check();
+            n3_lcd_info lcd;
+            n3_lcd_say(&lcd);
+            char missed_text[12] = "na", drift_text[12] = "na";
+            if (miss.fields) snprintf(missed_text, sizeof missed_text, "%u", (unsigned)miss.missed);
+            if (lcd.drift_known) snprintf(drift_text, sizeof drift_text, "%d", lcd.drift_ppm);
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
                             " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n"
                             /* one write for both lines: a write to /data can wait for the disk */
-                            "state: vsync_wait_us=%s low_latency=%s doing=%s lcd_locked=%d ant=%s ants=%s\n",
+                            "state: timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s lat_p99_us=%u ant=%s ants=%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
                     (unsigned)restage_n, dl, vs,
-                    wait_text, ll_mode_word[ic.menu.low_latency], ic.menu.low_latency ? menu_ll_word[ic.ll] : "off",
-                    n3_lcd && __atomic_load_n(&n3_lcd->owned, __ATOMIC_ACQUIRE), k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta));
+                    lcd_timing_word(&lcd, beam_on), n3_lcd_why_word[lcd.why], lcd.phase_us, drift_text, lcd.changes, missed_text,
+                    wait_text, (unsigned)g_lat.p99, k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta));
             restage_n = 0;
+            if (old_latency < 0) lcd_judge(&give_up, &lcd, &lcd_before, ic.read.seq ? ic.read.rt_drops : -1, &rt_drops_before);
+            else miss.fields = miss.missed = 0u;
             if (beam_on)
                 fprintf(stderr, "beam: early=%u/%u wait=%u phase=%u margin=%u queue=%u late=%u ahead_us=%u margin_min_us=%u\n", beam.fields, nrep,
                         beam.count[BEAM_WAIT], beam.count[BEAM_PHASE], beam.count[BEAM_MARGIN], beam.count[BEAM_QUEUE], beam.count[BEAM_LATE],

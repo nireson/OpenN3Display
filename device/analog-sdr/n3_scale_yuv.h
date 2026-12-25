@@ -54,7 +54,7 @@ typedef struct {
     int height, aspect, field, parity;
     /* 1 = bilinear rows instead of Catmull-Rom, for the MP4 worker: the vertical pass
      * is most of the cost, and recordings have to share the CPU with the live picture.
-     * hlinear: bilinear columns too, for Low Latency. After a change, the next cubic_setup() must compute again. */
+     * hlinear: bilinear columns too, with old_latency_mode 1 and 2. After a change, the next cubic_setup() must compute again. */
     int vlinear, hlinear;
     int x, w;
     uint16_t y_near[N3_SCALE_DST_W];

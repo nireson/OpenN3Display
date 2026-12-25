@@ -23,6 +23,7 @@ typedef struct {
     uint32_t n;      /* valid samples in v (<= N3_LAT_CAP) */
     uint32_t total;  /* samples offered this window, valid ones; past N3_LAT_CAP the oldest are replaced */
     uint32_t bad;    /* samples rejected this window (no stamp, stamp in the future, > N3_LAT_MAX_US) */
+    uint32_t p99;    /* of the last report */
 } n3_lat_stats;
 
 static inline void n3_lat_reset(n3_lat_stats *s)
@@ -55,9 +56,9 @@ static inline uint32_t n3_lat_rank(const uint32_t *sorted, uint32_t n, uint32_t 
     return sorted[r - 1u];
 }
 
-/* p50, p95 and p99 of the window (0 if empty), then a fresh window. Returns the number of samples used.
+/* p50 and p95 of the window (0/0 if empty), p99 into the struct, then a fresh window. Returns the number of samples used.
  * Insertion sort: n <= 256, once per 2 s on the renderer's thread. */
-static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p95, uint32_t *p99)
+static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p95)
 {
     const uint32_t n = s->n;
     for (uint32_t i = 1u; i < n; i++) {
@@ -68,7 +69,7 @@ static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p
     }
     *p50 = n ? n3_lat_rank(s->v, n, 50u) : 0u;
     *p95 = n ? n3_lat_rank(s->v, n, 95u) : 0u;
-    *p99 = n ? n3_lat_rank(s->v, n, 99u) : 0u;
+    s->p99 = n ? n3_lat_rank(s->v, n, 99u) : 0u;
     n3_lat_reset(s);
     return n;
 }
@@ -97,12 +98,14 @@ static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t 
  * sent. A push reaches a refresh until N3_PUSH_LATCH_US before its VSYNC.
  *
  * The VSYNC stamps come up to some ms late while the renderer draws, never early: the grid follows an early one fast and a
- * late one slowly. */
+ * late one slowly. When N3_MISS_LATE_RUN in a row were late the VSYNCs themselves have moved. */
 #define N3_PUSH_LATCH_US 1250
 #define N3_MISS_SURE 30u              /* VSYNCs and pushes before anything is counted */
+#define N3_MISS_LATE_US 500.0
+#define N3_MISS_LATE_RUN 180u
 typedef struct {
     double edge, period;              /* a VSYNC of the grid, and the refresh time of the LCD's timing now */
-    uint32_t edges;                   /* 0: no grid */
+    uint32_t edges, late_run;         /* edges 0: no grid */
     int64_t refresh, shown;           /* the number of `edge`; that of the last push, below 0: not known */
     int usual;                        /* us from the end of a field to its push: the median */
     uint32_t pushes;                  /* that went into `usual` */
@@ -121,11 +124,12 @@ static inline void n3_miss_restart(n3_miss *m, double period)
 static inline void n3_miss_vsync(n3_miss *m, uint64_t at)
 {
     const double since = (double)at - m->edge;
-    if (!m->edges || since > 8.0 * m->period || since < -m->period) {
+    if (!m->edges || since > 8.0 * m->period || since < -m->period || m->late_run >= N3_MISS_LATE_RUN) {
         n3_miss_restart(m, m->period);
         m->edge = (double)at;
         m->refresh = 1000;
         m->edges = 1u;
+        m->late_run = 0u;
         return;
     }
     const int64_t steps = (int64_t)(since / m->period + 0.5);
@@ -133,6 +137,7 @@ static inline void n3_miss_vsync(n3_miss *m, uint64_t at)
     const double off = since - (double)steps * m->period;
     m->edge += (double)steps * m->period + (off < 0.0 ? off / 4.0 : off > 32.0 ? 2.0 : off / 16.0);
     m->refresh += steps;
+    m->late_run = off > N3_MISS_LATE_US ? m->late_run + 1u : 0u;
     if (m->edges < N3_MISS_SURE) m->edges++;
 }
 

@@ -37,9 +37,9 @@ static void test_empty_window(void)
     n3_lat_stats s;
     memset(&s, 0xa5, sizeof s);
     n3_lat_reset(&s);
-    uint32_t p50 = 1, p95 = 1, p99 = 1;
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == 0u);
-    CHECK(p50 == 0u && p95 == 0u && p99 == 0u);
+    uint32_t p50 = 1, p95 = 1;
+    CHECK(n3_lat_report(&s, &p50, &p95) == 0u);
+    CHECK(p50 == 0u && p95 == 0u && s.p99 == 0u);
 }
 
 static void test_known_percentiles(void)
@@ -48,14 +48,14 @@ static void test_known_percentiles(void)
     n3_lat_reset(&s);
     /* 1..100 ms in reverse order: p50 = 50 ms, p95 = 95 ms (nearest rank) */
     for (uint32_t i = 100; i >= 1; i--) CHECK(n3_lat_add(&s, 1000000u, 1000000u + i * 1000u));
-    uint32_t p50, p95, p99;
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == 100u);
-    CHECK(p50 == 50000u && p95 == 95000u && p99 == 99000u);
+    uint32_t p50, p95;
+    CHECK(n3_lat_report(&s, &p50, &p95) == 100u);
+    CHECK(p50 == 50000u && p95 == 95000u && s.p99 == 99000u);
     /* the report starts a fresh window */
     CHECK(s.n == 0u && s.total == 0u && s.bad == 0u);
     /* one sample: both percentiles are it */
     CHECK(n3_lat_add(&s, 5u, 12345u));
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == 1u && p50 == 12340u && p95 == 12340u);
+    CHECK(n3_lat_report(&s, &p50, &p95) == 1u && p50 == 12340u && p95 == 12340u);
 }
 
 static void test_rejects_bad_samples(void)
@@ -68,8 +68,8 @@ static void test_rejects_bad_samples(void)
     CHECK(n3_lat_add(&s, 1u, 1u + N3_LAT_MAX_US));             /* exactly the limit is kept */
     CHECK(n3_lat_add(&s, 7u, 7u));                             /* zero latency is a sample */
     CHECK(s.bad == 3u && s.n == 2u && s.total == 2u);
-    uint32_t p50, p95, p99;
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == 2u);
+    uint32_t p50, p95;
+    CHECK(n3_lat_report(&s, &p50, &p95) == 2u);
     CHECK(p50 == 0u && p95 == N3_LAT_MAX_US);
 }
 
@@ -81,8 +81,8 @@ static void test_ring_keeps_newest(void)
     for (uint32_t i = 0; i < N3_LAT_CAP; i++) n3_lat_add(&s, 10u, 10u + 1000u);
     for (uint32_t i = 0; i < N3_LAT_CAP; i++) n3_lat_add(&s, 10u, 10u + 30000u);
     CHECK(s.n == N3_LAT_CAP && s.total == 2u * N3_LAT_CAP);
-    uint32_t p50, p95, p99;
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == N3_LAT_CAP);
+    uint32_t p50, p95;
+    CHECK(n3_lat_report(&s, &p50, &p95) == N3_LAT_CAP);
     CHECK(p50 == 30000u && p95 == 30000u);
 }
 
@@ -100,11 +100,11 @@ static void test_random_against_reference(void)
             v[i] = (seed >> 4) % 60000u;   /* 0..60 ms, ties likely */
             CHECK(n3_lat_add(&s, 1000000u, 1000000u + v[i]));
         }
-        uint32_t p50, p95, p99;
-        CHECK(n3_lat_report(&s, &p50, &p95, &p99) == n);
+        uint32_t p50, p95;
+        CHECK(n3_lat_report(&s, &p50, &p95) == n);
         CHECK(p50 == ref_pct(v, n, 50.0));
         CHECK(p95 == ref_pct(v, n, 95.0));
-        CHECK(p99 == ref_pct(v, n, 99.0));
+        CHECK(s.p99 == ref_pct(v, n, 99.0));
     }
 }
 
@@ -121,8 +121,8 @@ static void test_typical_window(void)
         CHECK(n3_lat_add(&s, cap, cap + d));
         cap += 16683u;
     }
-    uint32_t p50, p95, p99;
-    CHECK(n3_lat_report(&s, &p50, &p95, &p99) == 120u);
+    uint32_t p50, p95;
+    CHECK(n3_lat_report(&s, &p50, &p95) == 120u);
     CHECK(p50 >= 15000u && p50 < 21000u + 16683u && p95 > 31683u && p95 < 21000u + 16683u + 1u);
     printf("typical window: lat_us=%u/%u\n", p50, p95);
 }
@@ -411,6 +411,17 @@ static void test_missed_refreshes(void)
     m.fields = m.missed = 0u;
     o = miss_run(&m, &g, menu, 20);
     CHECK(o.fields == 0u && o.missed == 0u);
+
+    /* the VSYNCs move by 3 ms and nobody says so: the grid finds them again */
+    memset(&m, 0, sizeof m);
+    (void)miss_run(&m, &g, locked, 10);
+    miss_case moved = locked;
+    moved.phase = 6300;
+    (void)miss_run(&m, &g, moved, 6);
+    miss_case edge = moved;
+    edge.late_share = 0.05; edge.late_us = 3800;                  /* they reach a VSYNC 6.3 ms after the push, not one 3.3 ms after */
+    m.fields = m.missed = 0u;
+    CHECK(miss_run(&m, &g, edge, 20).missed == 0u);
 
     /* no VSYNC stamps at all, or a field without an end */
     n3_miss none = { .period = 16683.333 };

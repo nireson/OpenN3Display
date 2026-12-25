@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Beam (Low Latency Mode Ultra): when a surface may go to VIDEO0 with only its upper rows drawn. No drawing, files or clock.
+/* Beam (old_latency_mode 2, the Ultra of round 1): when a surface may go to VIDEO0 with only its upper rows drawn. No drawing, files or clock.
  *
  * The LCD (59.94 Hz, 1155 lines) starts a surface at a VSYNC and takes 8.1 ms to reach row BEAM_CUT. The rows
  * below it need the end of the field, so the surface goes out as soon as the rows above the cut are ready and

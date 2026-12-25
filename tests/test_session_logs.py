@@ -106,7 +106,9 @@ def test_djis_lines_reach_the_log_whole() -> None:
     """DJI's library prints to stdout. Collected in blocks of 4 KB, its lines are cut and ours land in the cut."""
     main = DISP[DISP.index("\nint main("):]
     first = re.sub(r"/\*.*?\*/", "", main[main.index("{") + 1:], flags=re.S).strip()
-    assert first.startswith("setvbuf(stdout, NULL, _IOLBF, ")
+    # only the start that gives the LCD its 60 Hz back comes before: it loads no library of DJI's
+    assert first.startswith("const int restored = n3_lcd_restore_main(argc, argv);")
+    assert first.split(";")[2].strip().startswith("setvbuf(stdout, NULL, _IOLBF, ")
 
 
 def _run_c(tmp: Path, code: str) -> str:
@@ -120,7 +122,7 @@ def _run_c(tmp: Path, code: str) -> str:
 
 
 def test_a_change_in_the_menu_is_logged_by_name_and_value(tmp_path: Path) -> None:
-    start = DISP.index("static const char *const ll_mode_word[")
+    start = DISP.index("static void log_setting(")
     source = DISP[start:DISP.index("\nstatic void apply_setting(", start)]
     names = DISP[DISP.index("static const char *k_ant_names["):]
     names = names[:names.index(";") + 1]
@@ -137,46 +139,16 @@ typedef struct {{ n3_menu menu; int {", ".join(fields)}; }} input_ctl_t;
 {source}
 int main(void)
 {{
-    input_ctl_t ic = {{ .menu.low_latency = LOW_LATENCY_ULTRA, .ant_mode = ANT_QUAD, .saturation = 120, .rf_bw = 5 }};
+    input_ctl_t ic = {{ .ant_mode = ANT_QUAD, .saturation = 120, .rf_bw = 5 }};
     for (int s = 0; s < SET_COUNT; s++) log_setting(&ic, (menu_setting_t)s);
     return 0;
 }}
 """).splitlines()
     assert all(re.fullmatch(r"n3_analog_disp: menu: [A-Z][\w -]+ = \S.*", line) for line in said), said
-    for want in ("Low Latency Mode = Ultra", "Antenna = QUAD", "Colour = 120", "Recording = MP4 + HUD",
+    for want in ("Antenna = QUAD", "Colour = 120", "Recording = MP4 + HUD",
                  "Bandwidth = 20 MHz at the next start"):
         assert f"n3_analog_disp: menu: {want}" in said, want
-    assert len(said) == len(set(said)) == 20   # every setting has its line
-
-
-def test_held_says_standard_runs_only_with_the_lcd_locked(tmp_path: Path) -> None:
-    """On the way from Ultra's phase to Standard's the LCD is at 60 Hz for some 11 s: Standard does not run yet."""
-    source = DISP[DISP.index("static menu_ll_t low_latency_now("):]
-    source = source[:source.index("\n}\n") + 3]
-    lcd = _read("n3_lcd_phase.h")
-    states = re.search(r"typedef enum \{[^}]*\} n3_lcd_doing_t;", lcd)[0]
-    said = _run_c(tmp_path, f"""
-#include <stdint.h>
-#include <stdio.h>
-#include "n3_menu.h"
-{states}
-static n3_lcd_doing_t lcd;
-static n3_lcd_doing_t n3_lcd_doing(int beam, uint64_t at) {{ (void)beam; (void)at; return lcd; }}
-static uint64_t now_us(void) {{ return 0; }}
-{source}
-int main(void)
-{{
-    for (int held = 0; held < 2; held++)
-        for (int pal = 0; pal < 2; pal++)
-            for (int k = 0; k <= N3_LCD_GONE; k++) {{
-                lcd = (n3_lcd_doing_t)k;
-                fprintf(stderr, "%s ", menu_ll_word[low_latency_now(held, pal, !held)]);
-            }}
-    return 0;
-}}
-""").split()
-    assert said == ("runs waits no_picture menu gave_up pal pal pal pal gave_up "
-                    "held held_waits no_picture held_waits gave_up pal pal pal pal gave_up").split()
+    assert len(said) == len(set(said)) == 18   # every setting has its line
 
 
 def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
@@ -188,13 +160,11 @@ def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
     assert re.match(r"case SET_FORMAT:\s+if \(!worker && !avi_active\) [^;]+;\s+else return;", kept)
 
 
-def test_the_state_line_reads_no_display_register() -> None:
-    """state: and the menu say what the LCD does in every mode, Off included: from words in memory only."""
-    lcd = _read("n3_lcd_phase.h")
-    doing = lcd[lcd.index("static n3_lcd_doing_t n3_lcd_doing("):]
-    doing = doing[:doing.index("\n}\n")]
-    assert set(re.findall(r"\b(\w+)\(", doing)) == {"n3_lcd_doing", "__atomic_load_n"}
-    line = DISP[DISP.index('"state: vsync_wait_us=%s low_latency=%s doing=%s lcd_locked=%d ant=%s ants=%s\\n"'):]
+def test_the_state_line_says_what_the_lcd_does() -> None:
+    """state: one line a report, from words in memory only."""
+    keys = ("timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s lat_p99_us=%u "
+            "ant=%s ants=%s")
+    line = DISP[DISP.index(f'"state: {keys}\\n"'):]
     assert "n3_regs" not in line[:line.index("restage_n = 0;")]
     # the figure counts both ways a field reaches the LCD: whole, and with its upper rows first (Ultra)
     assert "if (!rc) field_pushed(lcd_submit, sts);" in DISP and "field_pushed(by_beam.sent, sts);" in DISP
