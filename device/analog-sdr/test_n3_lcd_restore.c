@@ -86,6 +86,7 @@ static int sim_ioctl(int fd, unsigned long what, void *arg);
 static uint64_t to_vsync(void) { return 16683 - sim.now % 16683; }
 static uint32_t sim_read(volatile uint32_t *p)
 {
+    CHECK(sim.lcdc[N3_LCDC_ON] == 1 || p == sim.lcdc); /* with the output off nothing else is known to be readable */
     if (p == &sim.lcdc[N3_LCDC_STATUS / 4]) {
         sim.now++;
         return to_vsync() <= 250 ? 0x384 : to_vsync() <= 1170 ? 8 : 3;

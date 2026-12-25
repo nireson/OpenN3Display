@@ -75,6 +75,9 @@ static int n3_regs_dark(void)
     return n3_regs_lcdc && n3_regs_get(n3_regs_lcdc, N3_LCDC_ON) != 1u;
 }
 
+/* The link's error word. Of the link nothing is read or written while the output is off: it may have no clock then. */
+static uint32_t n3_regs_error(void) { return n3_regs_dark() ? 0u : n3_regs_get(n3_regs_dsi, N3_DSI_ERROR); }
+
 static int n3_regs_known(uint32_t htotal, uint32_t vtotal)
 {
     for (int k = 0; k < N3_REGS_TIMINGS; ++k)
@@ -99,7 +102,7 @@ static int n3_regs_open(void)
     close(fd);
     n3_regs_lcdc = lcdc == MAP_FAILED ? NULL : lcdc;
     n3_regs_dsi = dsi == MAP_FAILED ? NULL : dsi;
-    if (n3_regs_lcdc && n3_regs_dsi && n3_regs_get(n3_regs_dsi, N3_DSI_VERSION) == 0x3134312au && n3_regs_now() >= 0) return 1;
+    if (n3_regs_lcdc && n3_regs_dsi && !n3_regs_dark() && n3_regs_get(n3_regs_dsi, N3_DSI_VERSION) == 0x3134312au && n3_regs_now() >= 0) return 1;
     n3_regs_close();
     return 0;
 }
@@ -174,17 +177,19 @@ static void n3_regs_change(int k)
  * its own may begin between two looks. */
 static int n3_regs_link_fails(void)
 {
-    if (!n3_regs_get(n3_regs_dsi, N3_DSI_ERROR)) return 0;
+    if (!n3_regs_error()) return 0;
     n3_regs_error_seen = 1;
     for (int i = 0; i < 2; ++i) {
         usleep(300);
-        if (!n3_regs_get(n3_regs_dsi, N3_DSI_ERROR)) return 0;
+        if (!n3_regs_error()) return 0;
     }
     return 1;
 }
 
+/* With the output off nothing is written: the driver turns this interrupt on when it starts the display again. */
 static void n3_regs_error_irq(int on)
 {
+    if (n3_regs_dark()) return;
     const uint32_t v = n3_regs_get(n3_regs_dsi, N3_DSI_ERROR_IRQ);
     n3_regs_put(n3_regs_dsi, N3_DSI_ERROR_IRQ, on ? v | N3_DSI_UNDERFLOW : v & ~N3_DSI_UNDERFLOW);
 }
@@ -196,10 +201,10 @@ static int n3_regs_link_well(void)
     for (int resets = 0; n3_regs_link_fails(); ++resets) {
         if (resets == 3 || !n3_regs_in_gap(n3_regs_link_reset, 0)) return 0;
         ++n3_regs_repairs;
-        (void)n3_regs_get(n3_regs_dsi, N3_DSI_ERROR);
+        (void)n3_regs_error();
         n3_regs_fault_us = (unsigned)(now_us() - begun);
         usleep(20000);
-        (void)n3_regs_get(n3_regs_dsi, N3_DSI_ERROR); /* of the frame the reset cut */
+        (void)n3_regs_error(); /* of the frame the reset cut */
     }
     return 1;
 }
@@ -217,13 +222,13 @@ static int n3_regs_link_slips(int looks)
     ++n3_regs_slip_resets;
     n3_regs_slips = 0;
     usleep(20000);
-    (void)n3_regs_get(n3_regs_dsi, N3_DSI_ERROR); /* of the frame the reset cut */
+    (void)n3_regs_error(); /* of the frame the reset cut */
     return 1;
 }
 
 static int n3_regs_change_to(int k)
 {
-    (void)n3_regs_get(n3_regs_dsi, N3_DSI_ERROR); /* an old one */
+    (void)n3_regs_error(); /* an old one */
     n3_regs_why = "no gap between pictures"; /* seen when the renderer is killed */
     if (!n3_regs_in_gap(n3_regs_change, k)) return 0;
     n3_regs_touched = 1;
