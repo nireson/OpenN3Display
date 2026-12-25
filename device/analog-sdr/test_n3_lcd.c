@@ -1493,7 +1493,7 @@ static unsigned clip_later;
 static sim_input clip_after(uint64_t at)
 {
     const uint64_t from = (100 + lost_at) * S;
-    if (at > from + 3 * S && at < from + 20 * S) CHECK(sim_stock());
+    if (at > from + 1400000 && at < from + 20 * S) CHECK(sim_stock());
     return (sim_input){ early_us ? 3 : 1, at >= from && at < from + clip_later ? 0 : at >= from && at < from + 20 * S ? 2 : 1, 0, 0 };
 }
 static sim_input clip_and_move(uint64_t at)
