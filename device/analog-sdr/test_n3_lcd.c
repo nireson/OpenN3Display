@@ -146,6 +146,7 @@ static int sim_kill(pid_t pid, int sig);
 #define signal sim_signal
 #define sched_setscheduler sim_sched
 #include "n3_lcd_phase.h"
+#include "film/n3_lcd_film.h"
 #undef kill
 #undef waitpid
 #undef fopen
@@ -229,6 +230,7 @@ static struct {
 static jmp_buf killed;
 static int wake_late;            /* us, at most: the watcher sleeps so much too long in a pause */
 static int no_start;             /* so many delayed restarts bring no VSYNC */
+static int film_runs;            /* n3_lcd_film.h: changes while a picture is shown */
 static int any_time;             /* DJI's side turns the display off at any moment, also while the watcher looks for a gap */
 #define NEVER 1e18
 static int sim_dark(void) { return sim_now >= sim.dark_from && sim_now < sim.dark_to; }
@@ -267,7 +269,7 @@ static void sim_field(sim_input in, int alive)
     const uint64_t without = sim_now - sim.last_picture;
     if (watcher_lives && in.mode && sim.last_picture && !sim.shm.gone && !sim.shm.held && !(any_time && sim_now > sim.dark_from && sim_now < sim.dark_to + 200000) && !sim_dark() && without > (any_time ? 5000000u : 3200000u)) CHECK(say.why == N3_LCD_NO_PICTURE);
     if (sim_now > sim.shm.good + 1900000) sim.picture_since = sim_now;
-    else if (watcher_lives && sim_now - sim.picture_since > S) CHECK(say.why != N3_LCD_NO_PICTURE);
+    else if (watcher_lives && !film_runs && sim_now - sim.picture_since > S) CHECK(say.why != N3_LCD_NO_PICTURE);
     if (!in.mode || n3_lcd_quiet()) return;
     n3_lcd_video(in.field);
     if (in.field) sim.last_picture = sim_now;
@@ -472,7 +474,7 @@ static void sim_write(volatile uint32_t *p, uint32_t v)
         sim.delayed++;
         CHECK(sim.shm.fast && sim.shm.restart && k);
         CHECK(sim_now - sim.off_at <= N3_REGS_DELAY_MAX + 300u + (unsigned)wake_late);
-        CHECK(!sim.first_shown || sim_now > sim.last_picture + 250000);
+        CHECK(film_runs || !sim.first_shown || sim_now > sim.last_picture + 250000);
     }
     sim.off_at = 0;
     sim.turned_on = sim_now;
@@ -1686,6 +1688,56 @@ static void test_fast_random(void)
     disk_us = 500000;
 }
 
+/* The film's changes: each with its delay, 60 Hz after each round, and nothing beside DJI's UI. */
+static int film_ui_at;           /* in this round */
+static uint64_t film_dies;
+static int film_alone(void) { return !film_ui_at || film->round < film_ui_at; }
+static void film_session(int rounds, int only)
+{
+    static struct n3_film f;
+    memset(&f, 0, sizeof f);
+    f.rounds = rounds;
+    f.only = only;
+    film = &f;
+    prepare(steady, 200, 0);
+    sim.shm.hold = N3_LCD_HOLD_OVER;
+    sim.shm.good = sim_now;
+    sim.dies_at = film_dies;
+    if (!setjmp(killed)) n3_film_watch(OWNER);
+    else sim_other_process();
+    watcher_lives = 0;
+    n3_lcd_stop();
+    CHECK(sim_stock() && !sim.off_at && !sim.shm.owned && !sim.shm.masked && !files[2].there && !files[0].there);
+    n3_lcd_fixed = -1;
+}
+static void test_film(void)
+{
+    with_regs = fast = film_runs = 1;
+    film_session(8, -1);
+    CHECK(film->over && film->round == 8 && sim.changes == 24 && sim.delayed == 16 && sim.longest > 22000 && sim.longest < 23000);
+    film_session(5, 4000);
+    CHECK(film->over && sim.changes == 15 && sim.delayed == 10 && sim.longest > 20000 && sim.longest < 21000);
+    fail_every = 1;                  /* the link fails each time: three rounds, each ended by the driver */
+    film_session(8, -1);
+    CHECK(film->over && film->round == 3 && sim.longest < 60000);
+    fail_every = 0;
+    no_start = 100;                  /* the LCD stays dark each time */
+    film_session(8, 2000);
+    CHECK(film->round <= 3 && sim.longest < 130000);
+    no_start = 0;
+    film_ui_at = 3;                  /* DJI's UI comes back */
+    film_session(8, -1);
+    CHECK(film->over && film->round == 3 && sim.changes == 6);
+    film_ui_at = 0;
+    for (int i = 0; i < 200; i++) {  /* the watcher is killed at any time */
+        srand(i + 1);
+        film_dies = 100 * S + (uint64_t)rand() % (6 * S);
+        film_session(3, -1);
+        CHECK(sim.longest < 130000);
+    }
+    film_dies = with_regs = fast = film_runs = 0;
+}
+
 static void test_not_allowed(void)
 {
     n3_lcd = NULL;
@@ -1729,6 +1781,7 @@ int main(void)
     test_fast_faults();
     test_fast_killed();
     test_fast_random();
+    test_film();
     test_not_allowed();
     puts("lcd: ok");
     return 0;

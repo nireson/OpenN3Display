@@ -341,8 +341,8 @@ and gives the least time left before the scan. A change made in the menu is logg
 bundle. `[OFFLINE]`: it was built, and its changes ran on the simulated display.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_lcd_film.ps1
-adb push build/n3_lcd_film device/analog-sdr/n3_lcd_film.sh /data/local/tmp/odji/
+powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/film/build_lcd_film.ps1
+adb push build/n3_lcd_film device/analog-sdr/film/n3_lcd_film.sh /data/local/tmp/odji/
 adb shell "chmod 755 /data/local/tmp/odji/n3_lcd_film; sh /data/local/tmp/odji/n3_lcd_film.sh 24" > film.log
 ```
 
