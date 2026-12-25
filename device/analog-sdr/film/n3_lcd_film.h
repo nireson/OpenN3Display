@@ -46,7 +46,7 @@ static void n3_film_watch(pid_t owner)
         for (int part = 1; part <= 2 && done == 1; ++part) {
             film->part = part;
             usleep(N3_FILM_STEP_US);
-            if (!n3_lcd_live(owner) || !film_alone() || !n3_lcd_mark(1)) { done = 3; break; }
+            if (!n3_lcd_live(owner) || !film_alone() || !n3_lcd_announce()) { done = 3; break; }
             fprintf(stderr, "LCDFILM %.2f s: round %d, change %d, delay %d us\n", (double)(now_us() - begun) / 1e6, i + 1, part, n3_lcd_fixed);
             n3_lcd_own(owned = 1);
             done = n3_lcd_restarts(owner, fd, &stock, &tuned, 0);

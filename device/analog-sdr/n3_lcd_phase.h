@@ -83,7 +83,7 @@ _Static_assert(sizeof(n3_lcd_req) == 0x420, "N3 display timing ioctl size");
  * (n3_lcd_film.c) comes first. */
 #define N3_LCD_FAST_PATH "/data/local/tmp/odji/fast_lock"
 #define N3_LCD_DELAY_PATH "/data/local/tmp/odji/lcd_delay" /* there while a restart is under way: found at a start, it was not finished */
-#define N3_LCD_HOLD_US_MAX 900000u /* then the first picture is shown in any case */
+#define N3_LCD_HOLD_US_MAX 900000u /* then the first picture is shown in any case, or right after restarts that have begun */
 #define N3_LCD_SILENT_US 60000u    /* no VSYNC for so long: the LCD is dark */
 enum { N3_LCD_HOLD_NOT_YET, N3_LCD_HOLDS, N3_LCD_HOLD_RESTARTS, N3_LCD_HOLD_OVER };
 /* Why the LCD is in step, or is not. */
@@ -617,9 +617,21 @@ static int n3_lcd_may_restart(int fd, const n3_lcd_req *stock, int now)
            n3_regs_now() == now && n3_lcd_driver_has(fd, stock);
 }
 
-/* 59.94 Hz with a VSYNC at `grid` and every frame from there, by one to three delayed restarts. The renderer draws nothing from before
- * the first until after the last (n3_lcd_quiet). 1: done. 2: DJI's side has turned the
- * display off meanwhile. 0: the LCD is back at 60 Hz, or nothing was changed. -1: not even that. A fault of the link, a
+/* The first picture may be shown now. */
+static void n3_lcd_hold_over(void) { __atomic_store_n(&n3_lcd->hold, N3_LCD_HOLD_OVER, __ATOMIC_RELEASE); }
+
+/* The files of a delayed restart, while the renderer still draws: the disk may take its time. 0: no mark, so no restart. Whoever
+ * makes none after all removes N3_LCD_DELAY_PATH. */
+static int n3_lcd_announce(void)
+{
+    if (!n3_lcd_mark(1)) return 0;
+    (void)n3_lcd_note(N3_LCD_DELAY_PATH, "restart\n", 0);
+    return 1;
+}
+
+/* 59.94 Hz with a VSYNC at `grid` and every frame from there, by one to three delayed restarts, after n3_lcd_announce. The renderer
+ * draws nothing from before the first until after the last (n3_lcd_quiet), so nothing in between waits for the disk.
+ * 1: done. 2: DJI's side has turned the display off meanwhile. 0: the LCD is back at 60 Hz, or nothing was changed. -1: not even that. A fault of the link, a
  * restart after which no VSYNC came, or one that was not possible ends them for this session. */
 static int n3_lcd_restarts(pid_t owner, int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned, double grid)
 {
@@ -629,7 +641,6 @@ static int n3_lcd_restarts(pid_t owner, int fd, const n3_lcd_req *stock, const n
     cpu_set_t before;
     __atomic_store_n(&n3_lcd->restart, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&n3_lcd->beam_since, 0, __ATOMIC_RELEASE);
-    (void)n3_lcd_note(N3_LCD_DELAY_PATH, "restart\n", 0);
     usleep(N3_LCD_FINISH_US); /* what the renderer has begun */
     n3_lcd_driver_priority(1);
     n3_regs_leave_core0(&before);
@@ -674,11 +685,12 @@ static int n3_lcd_restarts(pid_t owner, int fd, const n3_lcd_req *stock, const n
         if (dark || !well) n3_lcd_by_driver = 1; /* dark: no frame, so no gap to look for */
         if (n3_regs_now() != 0) result = n3_lcd_apply(fd, stock) ? 0 : -1;
     }
-    if (result >= 0) {
-        __atomic_store_n(&n3_lcd->dark_by, 0, __ATOMIC_RELEASE);
+    if (result >= 0) __atomic_store_n(&n3_lcd->dark_by, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&n3_lcd->restart, 0, __ATOMIC_RELEASE);
+    if (result >= 0) { /* before the disk and the log */
+        n3_lcd_hold_over();
         (void)unlink(N3_LCD_DELAY_PATH);
     }
-    __atomic_store_n(&n3_lcd->restart, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < n; ++i)
         fprintf(stderr, "LCDPHASE delayed restart %d: output off %u us (asked %u), %u us from VSYNC to VSYNC, link word 0x%x, still %.0f us to the phase\n",
                 i + 1, log[i].off, log[i].delay, log[i].gap, log[i].word, log[i].missing);
@@ -686,9 +698,6 @@ static int n3_lcd_restarts(pid_t owner, int fd, const n3_lcd_req *stock, const n
                        off ? "the display was turned off" : dark ? "the LCD stayed dark" : !n ? "no gap between pictures" : "the panel's link failed");
     return result;
 }
-
-/* The first picture may be shown now. */
-static void n3_lcd_hold_over(void) { __atomic_store_n(&n3_lcd->hold, N3_LCD_HOLD_OVER, __ATOMIC_RELEASE); }
 
 /* From 60 Hz to 59.94 Hz. */
 static int n3_lcd_lock(int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned, int *owned)
@@ -723,6 +732,7 @@ static void n3_lcd_finish(int fd, const n3_lcd_req *stock, int owned)
     }
     if (!owned && !suspect) n3_lcd_unmark();
     n3_lcd_hold_over();
+    if (!owned && n3_lcd->fast) (void)unlink(N3_LCD_DELAY_PATH); /* announced, but not made */
     close(fd);
 }
 
@@ -883,7 +893,7 @@ static void n3_lcd_control(pid_t owner)
                 count = 1;
             }
         }
-        if (shift && !n3_lcd_mark(1)) {
+        if (shift && !n3_lcd_announce()) {
             n3_lcd_no_delay = 1; /* the slow way, which says what is wrong */
             continue;
         }
@@ -912,6 +922,7 @@ static void n3_lcd_control(pid_t owner)
             if (done) n3_lcd_moved(); /* if it is wrong, do not wait two minutes */
             continue;
         }
+        if (shift) (void)unlink(N3_LCD_DELAY_PATH);
 
         double phase = -1;
         if (!back && beam == wanted && stable_since && at >= next && at - stable_since >= N3_LCD_STABLE_US)
@@ -969,6 +980,7 @@ static void n3_lcd_control(pid_t owner)
 
         if (early_mark && __atomic_load_n(&n3_lcd->hold, __ATOMIC_ACQUIRE) == N3_LCD_HOLD_OVER) {
             early_mark = 0;
+            (void)unlink(N3_LCD_DELAY_PATH);
             if (!__atomic_load_n(&n3_lcd->changes, __ATOMIC_RELAXED)) n3_lcd_unmark();
         }
         /* fast_lock: the renderer draws the first pictures and holds them back, so their phase is known before one is shown. */
@@ -977,7 +989,7 @@ static void n3_lcd_control(pid_t owner)
             n3_lcd_hold_over();
         } else if (held_back && signal_state == 2) {
             n3_lcd_because(N3_LCD_WAITS, at);
-            if (!n3_lcd_mark(1)) { /* first: the disk may take its time, and the fields are counted meanwhile */
+            if (!early_mark && !n3_lcd_announce()) { /* first: the fields are counted meanwhile */
                 n3_lcd_hold_over();
                 continue; /* tried again in its usual place, below */
             }
@@ -1275,6 +1287,7 @@ static int n3_lcd_quiet(void)
 static int n3_lcd_hold(uint64_t ended)
 {
     if (!n3_lcd || __atomic_load_n(&n3_lcd->hold, __ATOMIC_ACQUIRE) == N3_LCD_HOLD_OVER) return 0;
+    if (n3_lcd_watcher > 0 && n3_lcd_ended()) return 0; /* killed: without a picture there is no report, so no n3_lcd_check */
     const uint64_t at = now_us();
     int holds = N3_LCD_HOLDS;
     if (n3_lcd->hold == N3_LCD_HOLD_NOT_YET) {

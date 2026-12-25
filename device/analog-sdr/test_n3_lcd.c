@@ -67,6 +67,8 @@ static const char *sim_path(const char *path)
 static struct { char text[64]; int there, synced; } files[3];
 static int disk_full, refuses;   /* no room for the mark; the driver makes no change */
 static useconds_t disk_us = 500000;  /* a slow disk */
+static useconds_t create_us, unlink_us, log_us; /* the same for a new file, for a removed one and for a line of the log */
+static void sim_slow(useconds_t us);
 static int sim_file(const char *path)
 {
     if (!strcmp(path, "/data/local/tmp/odji/lcd_step_mark")) return 0;
@@ -80,7 +82,7 @@ static int sim_open(const char *path, int flags, ...)
     if (!strncmp(path, "/proc/", 6)) return open(sim_path(path), flags);
     const int k = sim_file(path);
     if (!(flags & O_CREAT) && !files[k].there) return -1;
-    if (flags & O_CREAT) { memset(&files[k], 0, sizeof files[k]); files[k].there = 1; }
+    if (flags & O_CREAT) { sim_slow(create_us); memset(&files[k], 0, sizeof files[k]); files[k].there = 1; }
     return 1001 + k;
 }
 static int sim_close(int fd) { return fd >= 1000 ? 0 : close(fd); }
@@ -99,9 +101,11 @@ static int sim_unlink(const char *path)
     const int k = sim_file(path);
     CHECK(k != 1);                   /* lcd_step_off is for the installer */
     if (!files[k].there) { errno = ENOENT; return -1; }
+    sim_slow(unlink_us);
     memset(&files[k], 0, sizeof files[k]);
     return 0;
 }
+static int sim_log(FILE *out, const char *text, ...);
 static DIR *sim_opendir(const char *path) { return *proc_root ? opendir(sim_path(path)) : NULL; }
 static int stamps_first;        /* the thread that stamps the VSYNCs goes before the renderer */
 static int sim_sched(pid_t tid, int policy, const struct sched_param *param)
@@ -145,6 +149,7 @@ static int sim_kill(pid_t pid, int sig);
 #define opendir sim_opendir
 #define signal sim_signal
 #define sched_setscheduler sim_sched
+#define fprintf sim_log
 #include "n3_lcd_phase.h"
 #include "film/n3_lcd_film.h"
 #undef kill
@@ -165,6 +170,7 @@ static int sim_kill(pid_t pid, int sig);
 #undef opendir
 #undef signal
 #undef sched_setscheduler
+#undef fprintf
 
 #define S 1000000ull
 #define OWNER 77
@@ -222,6 +228,8 @@ static struct {
     int dies_in_delay;            /* us after the output went off, 0: not */
     int dead_in_delay;            /* the same for the renderer */
     int dies_at_write;            /* at the n-th write of a restart */
+    int dies_at_log;              /* at the n-th line of the log after one */
+    uint64_t undrawn, undrawn_since; /* a picture is there and the renderer must not draw: the longest time */
     double lowest, highest;       /* early_wait, with the lock settled */
     uint64_t early_shown;         /* so long */
     sim_input (*input)(uint64_t at);
@@ -239,6 +247,13 @@ static const double sim_field_us = 1001000.0 / 60.0;
 
 static void load_words(void);
 static int sim_stock(void);
+/* There are reports only after a picture that was shown. */
+static void sim_report(void)
+{
+    if (!(fast || any_time) || sim_now <= sim.report_at + 2 * S) return;
+    sim.report_at = sim_now;
+    n3_lcd_check();
+}
 static void sim_field(sim_input in, int alive)
 {
     if (!alive) return;
@@ -254,10 +269,6 @@ static void sim_field(sim_input in, int alive)
         sim.last_channel = in.channel;
         n3_lcd_retuned();
     }
-    if ((fast || any_time) && sim_now > sim.report_at + 2 * S) { /* there are reports only with pictures */
-        sim.report_at = sim_now;
-        if (in.field) n3_lcd_check();
-    }
     n3_lcd_info say;
     const unsigned reads = sim.reads;
     n3_lcd_say(&say);
@@ -270,9 +281,15 @@ static void sim_field(sim_input in, int alive)
     if (watcher_lives && in.mode && sim.last_picture && !sim.shm.gone && !sim.shm.held && !(any_time && sim_now > sim.dark_from && sim_now < sim.dark_to + 200000) && !sim_dark() && without > (any_time ? 5000000u : 3200000u)) CHECK(say.why == N3_LCD_NO_PICTURE);
     if (sim_now > sim.shm.good + 1900000) sim.picture_since = sim_now;
     else if (watcher_lives && !film_runs && sim_now - sim.picture_since > S) CHECK(say.why != N3_LCD_NO_PICTURE);
-    if (!in.mode || n3_lcd_quiet()) return;
+    if (!in.mode) return;
+    const int quiet = n3_lcd_quiet();
+    if (!quiet || in.field != 1) sim.undrawn_since = 0;
+    else if (!sim.undrawn_since) sim.undrawn_since = sim_now;
+    else if (sim_now - sim.undrawn_since > sim.undrawn) sim.undrawn = sim_now - sim.undrawn_since;
+    if (quiet) return;
     n3_lcd_video(in.field);
     if (in.field) sim.last_picture = sim_now;
+    if (in.field == 2) sim_report();
     if (in.field != 1) return;
     const uint64_t seen = sim_now, true_end = sim_now + (uint64_t)in.phase;
     sim.drawn = (double)true_end;
@@ -287,6 +304,7 @@ static void sim_field(sim_input in, int alive)
     if (!sim.first_shown) sim.first_shown = push;
     /* Stamped at once although the push is 3.3 ms on: the watcher looks 600 ms back, and skips what is ahead. */
     n3_lcd_submitted(push, end);
+    sim_report();
     if (!sim.shm.owned || sim_stock()) {
         if (sim_now > 101 * S) sim.out_of_step += (uint64_t)sim_field_us;
         return;
@@ -488,6 +506,18 @@ static int sim_usleep(useconds_t us)
     if (sim.off_at && wake_late && !sim.waits_in_guard) us += (useconds_t)(chance() * wake_late);
     sim_run(sim_now + us);
     return 0;
+}
+/* Only the watcher waits here: the renderer's own files and lines are few. */
+static void sim_slow(useconds_t us) { if (us && !sim.waits_in_guard) sim_usleep(us); }
+static int sim_log(FILE *out, const char *text, ...)
+{
+    va_list with;
+    va_start(with, text);
+    const int n = vfprintf(out, text, with);
+    va_end(with);
+    if (sim.delayed && !sim.waits_in_guard && sim.dies_at_log && !--sim.dies_at_log) longjmp(killed, 1);
+    sim_slow(log_us);
+    return n;
 }
 /* The watcher waits for the end of a pause by looking at the clock. */
 static void sim_wait(void)
@@ -1001,7 +1031,11 @@ static void test_drift(void)
 
 /* The first lock, for 40 phases of the camera: as soon as the phase fits, and close to where it is wanted. */
 static double begin_at;
-static sim_input from_phase(uint64_t at) { (void)at; return (sim_input){ 1, 1, begin_at, 0 }; }
+static sim_input from_phase(uint64_t at)
+{
+    if (t_s(at) == 15) CHECK(!files[2].there); /* no delayed restart is announced any more */
+    return (sim_input){ 1, 1, begin_at, 0 };
+}
 /* Another camera after 100 s, while this one's drift is known. A camera that starts again within one field at 60 s. */
 static sim_input other_after_100(uint64_t at) { const int b = t_s(at) >= 100; return (sim_input){ 1, t_s(at) != 100, b ? 8000 : 0, b }; }
 static sim_input jump_at_60(uint64_t at)
@@ -1111,12 +1145,12 @@ static n3_lcd_why_t why_now(void)
 
 /* A correction that is due soon is made while the picture is gone, and only then. The picture is gone for 1.5 s at lost_at. */
 static unsigned lost_at;
-static uint64_t back_in_loss;
+static uint64_t back_in_loss, lost_us = 1500000;
 static sim_input one_loss(uint64_t at)
 {
     const uint64_t from = (100 + lost_at) * S;
     if (at < from && at + 100000 > from) CHECK(!sim_stock());
-    if (at >= from && at < from + 1500000) {
+    if (at >= from && at < from + lost_us) {
         if (sim_stock() && !back_in_loss) back_in_loss = at;
         return (sim_input){ 1, 0, 0, 0 };
     }
@@ -1486,6 +1520,7 @@ static sim_input early_loss(uint64_t at)
 static sim_input counted_loss(uint64_t at)
 {
     if (t_s(at) == 30) first_delayed = sim.delayed;
+    if (t_s(at) == 190) CHECK(!files[2].there);
     return early_us ? early_loss(at) : one_loss(at);
 }
 /* The live picture gives way to a clip, at once or a moment later: that is a picture too. */
@@ -1540,10 +1575,26 @@ static void test_fast_in_a_loss(void)
         session(i == 2 ? clip_and_move : clip_after, 300, 0);
         CHECK(sim.delayed && sim.delayed <= 3 && sim.longest < 23000);
     }
+    early_us = 0;                    /* the picture is back while the disk still has to make or remove the watcher's files */
+    lost_at = 160;
+    unsigned in_time = 0;
+    for (int i = 0; i < 60; i++) {
+        srand(i + 1);
+        lost_us = 520000 + (uint64_t)i * 20000;
+        create_us = i % 3 == 0 ? 1000000 : i % 3 == 1 ? 100000 : 0;
+        unlink_us = i % 3 == 2 ? 1000000 : 0;
+        session(counted_loss, 200, 0);
+        CHECK(sim.undrawn < 250000);
+        in_time += sim.delayed > first_delayed;
+    }
+    CHECK(in_time > 10);
+    lost_us = 1500000;
+    create_us = unlink_us = 0;
     camera.ppm = 0;
     for (early_us = -7400; early_us < 3000; early_us += 1500) {
         early_from = early_us - 1000;
         early_to = early_us + 1000;
+        srand(5);                    /* the drift, measured over less than a minute here, is up to 13 ppm off with other numbers */
         session(moves_in_losses, 200, 0);
         CHECK(sim.changes == sim.delayed + 1 && sim.longest < 23000);
     }
@@ -1651,6 +1702,48 @@ static void test_fast_killed(void)
     }
     printf("fast_lock, the watcher killed in it: dark for %.0f ms at most\n", dark / 1000);
     later.keep_files = 0;
+    disk_us = 500000;
+    with_regs = fast = 0;
+}
+
+/* Killed after its restarts, while it writes what it did or ends: the first picture must not stay held back. Nor may a slow log
+ * hold it, or a disk that takes its time for the files. */
+static void test_fast_first_picture(void)
+{
+    static int i;                    /* longjmp */
+    static double longest;
+    with_regs = fast = 1;
+    disk_us = 60000;
+    for (i = 0; i < 60; i++) {
+        srand(i + 1);
+        begin_at = rand() % 16683;
+        no_start = i / 5 % 3 == 1;   /* and with a restart that went wrong: no VSYNC, */
+        fail_every = stubborn = refuses = i / 5 % 3 == 2; /* or a link that fails, and the driver does not help at once */
+        prepare(from_phase, 20, 0);
+        sim.dies_at_log = i % 5 + 1;
+        if (!setjmp(killed)) n3_lcd_control(OWNER);
+        else sim_other_process();
+        CHECK(sim.delayed && (!sim.dies_at_log || i % 5 > 1));
+        watcher_lives = no_start = stubborn = refuses = 0;
+        fail_every = 0;
+        n3_lcd_marked = 0;
+        sim_run(sim_now + 3 * S);
+        CHECK(sim.first_shown && sim.first_shown - sim.first_field < 1500000 && sim_stock() && !files[2].there && !sim.shm.owned);
+        n3_lcd_stop();
+    }
+    for (i = 0; i < 60; i++) {
+        srand(i + 1);
+        begin_at = rand() % 16683;
+        log_us = i % 3 == 0 ? 500000 : 0;
+        create_us = i % 3 == 1 ? (useconds_t)i * 15000 : 0;
+        unlink_us = i % 3 == 2 ? 2000000 : 0;
+        session(from_phase, 60, 0);
+        CHECK(sim.delayed || create_us > 200000);
+        longest = fmax(longest, (double)(sim.first_shown - sim.first_field) / 1e6);
+    }
+    printf("fast_lock, slow disk or log: the first picture after %.2f s at most\n", longest);
+    CHECK(longest < 1.25);           /* 0.9 s, and restarts that began just before */
+    log_us = create_us = unlink_us = 0;
     disk_us = 500000;
     with_regs = fast = 0;
 }
@@ -1802,6 +1895,7 @@ int main(void)
     test_fast_in_a_loss();
     test_fast_faults();
     test_fast_killed();
+    test_fast_first_picture();
     test_fast_random();
     test_film();
     test_not_allowed();
