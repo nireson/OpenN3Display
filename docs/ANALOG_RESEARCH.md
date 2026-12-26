@@ -3496,9 +3496,9 @@ Brightness and contrast are the same within 2 %, the hue turns by 4 to 6 degrees
 
 Files: `s2_sdr_daemon` `510bbd2f`, `n3_analog_disp` `4f5d74dc`, `n3_analog_launcher.sh` `ef6ab38b`. The radio hooks are those of §47.
 
-## 51. Rows overtaken by the LCD: the log is the suspect (2026-12-26, not proven on goggles)
+## 51. Rows overtaken by the LCD: the log held the drawing up (2026-12-26)
 
-**Not proven yet:** no run has shown that the log causes it, or that the change below ends it. The run that decides is in `docs/AGENT_KT.md` §7.2.
+**Proven on goggles `[LIVE]`:** a write to the log can hold the push up, and with the change below it no longer does. **Not proven:** that this was the cause of each hiccup of §50. None came during the runs below, only a push of 1.9 ms that ended too close to its VSYNC; to be seen it has to take about 3 ms. The hiccup of `SHOT_5_20` probably has another cause.
 
 What the logs of the four sessions in §50 say `[LIVE]`:
 
@@ -3512,6 +3512,24 @@ What the logs of the four sessions in §50 say `[LIVE]`:
 
 **New in the `state:` line:** `slow_us=push/draw/wake/lock`, how long the drawing thread took at the longest since the last report: for a push, for a block of rows, beyond the longest wait it asked for, to get the main loop's lock. And `log_us=`, the longest write to the log file.
 
-**Tests `[OFFLINE]`:** all 89 test files, 1,713 passed, 4 skipped (they need Linux). `test_n3_log_pipe.c`, which runs the log thread against a slow file and a full pipe, is one of those: here it was only compiled, for the goggles. Two independent reviews: no fault in the way of the log except that lines were lost when DJI's library ends the program itself, and a standstill of 60 ms or more in the drawing was missing in `slow_us=`; both closed.
+**On goggles `[LIVE]`, 2026-12-26, near, QUAD at 10 MHz, guarded:**
+
+1. A line of 100 bytes appended to a file on `/data` every 25 ms, without Analog: 0.8 ms at the longest in 20 s. With another program that forces 8 MB and 4 KB to the disk again and again: 242 ms at the longest, 8 of 767 lines above 10 ms.
+2. Analog for 30 s as it is, 40 s with such writes (1 MB and 4 KB, 210 to 220 MB in all), 20 s after:
+
+| | Old way (`log_direct`) | Log through the pipe |
+| --- | ---: | ---: |
+| Longest push, calm | 0.18 ms | 0.15 ms |
+| Longest push, with the writes | **1.95 ms** (a second one 1.53 ms) | **0.15 ms** |
+| Pushes too close to their VSYNC | 1 | 0 |
+| Longest write to the log | not measured | 6.3 ms, and 7.6 ms within seconds after |
+| Rows overtaken | 0 | 0 |
+| Shown a second, lowest | 59.5 | 59.5 |
+
+Without other writes the log took up to 1.9 ms with Analog running. So the disk is slow at times by itself. 2.8 minutes of the old way without other writes: longest push 0.2 ms, nothing overtaken.
+
+3. `test_n3_log_pipe.c` on the goggles: a file that takes 60 ms for a write holds no line up for longer than 0.5 ms, a full pipe loses the last lines only, and the lines before `_exit()` and `exit()` are there.
+
+**Tests `[OFFLINE]`:** all 89 test files, 1,713 passed, 4 skipped (they need Linux). `test_n3_log_pipe.c`, which runs the log thread against a slow file and a full pipe, is one of those: it ran on the goggles, see above. Two independent reviews: no fault in the way of the log except that lines were lost when DJI's library ends the program itself, and a standstill of 60 ms or more in the drawing was missing in `slow_us=`; both closed.
 
 File: `n3_analog_disp` `44e562c2`. Everything else is that of §50.
