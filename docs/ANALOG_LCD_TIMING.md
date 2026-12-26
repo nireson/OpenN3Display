@@ -23,7 +23,7 @@ Read the numbers with these boundaries in mind:
   samples of a field arrive in USB packets about 1 ms apart, so the arrival time itself moves by ±0.6 ms.
 
 **Since 2026-12-26 a start draws the rows just ahead of the scan, and the LCD stays at DJI's 60 Hz** ([next section](#rows-ahead-of-the-scan-the-normal-way)).
-`[MODEL]` only: it has not run on goggles as a whole. Everything after that section describes the way before it, whole pictures with the LCD
+`[LIVE]` near the transmitter only, on 2026-12-26 (ANALOG_RESEARCH §49). A weak signal and a film of a turning camera are still open. Everything after that section describes the way before it, whole pictures with the LCD
 in step, which a bench file `lcd_step` still starts. It goes once the new way has passed on goggles.
 
 ## Rows ahead of the scan, the normal way
@@ -56,8 +56,8 @@ drawn in it, and each block of 16 rows is drawn when the receiver has decoded it
 | 262 lines | 17.7 ms | 26.0 ms | |
 | PAL | 21.0 ms | 29.4 ms | 10 shown twice a second |
 
-Not in there: the camera and the LCD's response. The same limits as for the film of the scan hold: one unit, only rows 60 to 947 were filmed. The simulator calls the drawing part without its thread. The thread's start and stop
-ran on a PC only (`test_n3_scan_thread.c`), without the goggles' core, priorities and load `[OFFLINE]`. A session killed twice over can leave the LCD at 59.94 Hz, if the launcher's restore fails as well:
+Not in there: the camera and the LCD's response. The same limits as for the film of the scan hold: one unit, only rows 60 to 947 were filmed. The simulator calls the drawing part without its thread. Starting and stopping the thread
+again and again (menu, clip, no signal) ran on a PC only (`test_n3_scan_thread.c`) `[OFFLINE]`; on the goggles it started once in each of four sessions. A session killed twice over can leave the LCD at 59.94 Hz, if the launcher's restore fails as well:
 the log then says `the LCD is not at 60 Hz: whole pictures`, until the goggles are switched off and on.
 
 ## What runs in step (bench file `lcd_step`)
