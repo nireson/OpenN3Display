@@ -3465,6 +3465,16 @@ Three small things changed with it `[OFFLINE]`: whole pictures at NTSC still use
 | 20 MHz, QUAD, 45 s | 59.9 shown a second (lowest 59.2), sync 99.9 %, nothing lost, 1 picture with late rows |
 | 20 MHz, DUAL, 45 s | 59.9 shown (lowest 59.5), sync 100 %, nothing lost, 0 late |
 
+**Colours at 20 MHz are weaker `[LIVE]`** (the owner saw it; three starts, 10, 20 and 10 MHz, camera still, saturation 100, -36 to -40 dB, 22 to 24 pictures each, against the first start at 10 MHz):
+
+| | Colour strength at 20 MHz | The second start at 10 MHz | Burst, 10 / 20 MHz |
+| --- | ---: | ---: | --- |
+| QUAD | 0.63 | 1.06 | 0.40 / 0.55 |
+| DUAL | 0.65 | 0.97 | 0.41 / 0.53 |
+| AUTO | 0.69 | 1.45 | 0.39 / 0.54 |
+
+Brightness and contrast are the same within 2 %, the hue turns by 4 to 6 degrees, the colour noise is about half. The likely reason is that of `set-finetune -1` (§44): at 10 MHz the filter weakens the burst (the standard is 0.5) and the decoder turns the colour up too far; at 20 MHz it does not. AUTO's second start at 10 MHz was stronger with the same burst, cause unknown. One scene with little colour, one camera.
+
 **Open `[LIVE]`:** once in the 10 MHz session with the menu and the channels, about 95 s in, with a steady picture, the drawing was overtaken: 76 rows of one refresh showed an older picture. In §49's film session the same happened once with 364 rows, in the seconds when DJI's UI attached. The log has no cause for the first. Not in the other sessions of the day. To watch in the next runs.
 
 **Not run with this build:** a picture that breaks up (a hand on the antenna was not enough at -20 dB), weak signal, film, whole pictures (`no_rows_ahead`) for longer, recording and replay (the USB cable hands the SD card to the PC, so they need a session from the menu without the cable), PAL. The change to whole pictures because of late rows has never happened on goggles. The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.
