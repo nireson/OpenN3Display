@@ -67,11 +67,13 @@ typedef struct { float rre, rim, gu, gv, blank; int color; } cvbs_rowc_t;
  * centre, in FM codes (fs / 256 = 60 kHz) as the lines hold it: min(max(lo, a + b |f|), c + d |f|). Both chroma
  * sidebands pass near the centre (lo), one of them is outside the +-5 MHz channel from about 1.9 MHz on (c, d). */
 typedef struct { float lo, a, b, c, d; } cvbs_sbc_t;
-static const cvbs_sbc_t CVBS_SBC[4] = {
+static const cvbs_sbc_t CVBS_SBC[5] = {
     { 1.0f, 1.0f, 0.0f, 1.0f, 0.0f },                 /* off: 1 everywhere, bit-identical output */
     { 1.34f, 0.53f, 0.0465f, 2.47f, -0.0165f },       /* CP: [1 1] / 2 before the detector weakens a sideband pair */
     { 1.03f, -0.11f, 0.066f, 2.10f, -0.003f },        /* A55: 9-tap 6 MHz filter, flat over the channel */
     { 0.775f, 0.57f, 0.0138f, 0.75f, 0.009f },        /* A55 relative to CP: QUAD colours as strong as DUAL at every luma */
+    { 0.70f, 1.53f, -0.029f, 1.06f, 0.0f },           /* 20 MHz made to look like 10 MHz (A55): the gain of the 10 MHz channel over
+                                                       * that of 20 MHz with its pair average, from the measured filter curve */
 };
 static inline float cvbs_sbc_inv(const cvbs_sbc_t *t, float f)
 {

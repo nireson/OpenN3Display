@@ -93,7 +93,8 @@ typedef struct {
     uint8_t  weak_adapt;       /* 1: thresholds that follow the measured picture noise (ADAPTIVE motion test, grain filter, comb match) */
     uint8_t  sideband;         /* colour gain follows luma where the 10 MHz channel cuts one chroma sideband: 0 off,
                                 * 1 FM made on the CP (its [1 1] / 2 IF filter), 2 FM made on the A55 (n3_iq_demod.h),
-                                * 3 A55, but only made to look like the uncorrected CP picture */
+                                * 3 A55, but only made to look like the uncorrected CP picture, 4 20 MHz with FM made on
+                                * the A55, made to look like the uncorrected 10 MHz picture. NTSC only */
     uint8_t  old_way;          /* CVBS_OLD_* bits: that step as before 2026-12-23, to compare on the goggles; 0 = all new */
     uint8_t  chroma_smooth;    /* 1: HYBRID vertical chroma average on weak colour (burst-reference gated) + noise-power coring */
     /* Called while the last strip of a field is drawn, each time more rows are final: field rows [0, rows) are. From

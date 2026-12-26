@@ -1400,7 +1400,9 @@ static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4
 static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
 static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
 /* Colour strength over brightness at 10 MHz (cvbs.h sideband), bench command set-sideband: 0 = off, 1 = corrected in
- * every antenna mode, 2 = only QUAD, to the colours of DUAL / AUTO. */
+ * every antenna mode, 2 = only QUAD, to the colours of DUAL / AUTO.
+ * At 20 MHz the filter cuts nothing and the colours come out 0.6 to 0.7 times as strong (ANALOG_RESEARCH.md section 50):
+ * 0 gives them the strength they have at 10 MHz, 1 and 2 leave them as received. */
 static int g_sideband  = 0;
 /* analog.cmd set-fix-off <bits>: run a step as before 2026-12-23, to compare at the same spot. 1 / 2 / 4 / 8 =
  * CVBS_OLD_* (cvbs.h), 16 = gain rules (n3_agc_step.h). 0 = everything new. Not kept over a restart.
@@ -5038,7 +5040,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     g_di_par        = fast;
     c.old_way       = (u8)(g_fix_off & CVBS_OLD_ALL);
     const u32 on_a55 = __atomic_load_n(&g_fm_on_a55, __ATOMIC_RELAXED);
-    c.sideband      = (u8)(!cp_on || g_rf_bw == 5u ? 0 : g_sideband == 1 ? (on_a55 ? 2 : 1) : g_sideband == 2 && on_a55 ? 3 : 0);
+    c.sideband      = (u8)(!cp_on ? 0 : g_rf_bw == 5u ? (on_a55 && !g_sideband ? 4 : 0) : g_sideband == 1 ? (on_a55 ? 2 : 1) : g_sideband == 2 && on_a55 ? 3 : 0);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;

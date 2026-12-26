@@ -32,7 +32,7 @@ static void apply_cfg(cvbs_t *d, const cvbs_cfg_t *c)
         k->rows_done = 0;
     }
     k->despike = k->despike != 0;
-    if (k->sideband > 3 || k->fs != 15360000u) k->sideband = 0;
+    if (k->sideband > 4 || k->fs != 15360000u) k->sideband = 0;
     k->mono_comb = k->mono_comb != 0;
     k->contrast = clamp_adj(k->contrast);
     k->brightness = clamp_adj(k->brightness);

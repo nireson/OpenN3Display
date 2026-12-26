@@ -356,6 +356,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] The same with a clip and a recording, in a session from the menu **without the USB cable** (it hands the SD card to the PC), and with a picture that breaks up.
    - [ ] **Rows overtaken by the LCD:** `behind_rows` was 76 once in a steady session, cause unknown (ANALOG_RESEARCH §50). Look for it in every log.
    - [x] (2026-12-26) **20 MHz, 45 s each:** QUAD and DUAL, nothing lost.
+   - [ ] **Colours at 20 MHz as strong as at 10 MHz** (ANALOG_RESEARCH §50, PC only): screenshots of QUAD, DUAL and AUTO at 20 MHz with `set-sideband 0` and `1` in one start, and at 10 MHz. Pass: 0.9 to 1.1 of 10 MHz with 0, `dec_us` and shown frames as with 1. Also a bright, colourful scene.
    - [ ] **Heaviest load:** Quad at 20 MHz with Chroma smooth, Streak filter and ADAPTIVE: `rt_drops` must not rise.
    - [ ] **Recording** near and at -55 dB, 3 minutes, menu closed and open, MP4 to the SD card: `lost=0`, shown frames at least 59, share of `halved`. Then AVI. Whole pictures lost 16 % of a clip before the repair (§46.4).
    - [ ] **DJI's side turns the display off** (loss of the guard, suspend, a crash of its UI): the picture comes back, or the session ends.

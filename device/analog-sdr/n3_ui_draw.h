@@ -431,7 +431,7 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_RF_BW:
         if (strstr(v, "failed")) return "20 MHz did not work this time";
         if (UI_IS("10 MHz only")) return "20 MHz is not available here";
-        return !strncmp(v, "20", 2) ? "Stronger colour, good signal" : "Best on a weak signal";
+        return !strncmp(v, "20", 2) ? "For a strong signal" : "Best on a weak signal";
     default: return NULL;
     }
 #undef UI_IS

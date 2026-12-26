@@ -3475,6 +3475,18 @@ Three small things changed with it `[OFFLINE]`: whole pictures at NTSC still use
 
 Brightness and contrast are the same within 2 %, the hue turns by 4 to 6 degrees, the colour noise is about half. The likely reason is that of `set-finetune -1` (§44): at 10 MHz the filter weakens the burst (the standard is 0.5) and the decoder turns the colour up too far; at 20 MHz it does not. AUTO's second start at 10 MHz was stronger with the same burst, cause unknown. One scene with little colour, one camera.
 
+**Fixed: 20 MHz gets the colours of 10 MHz** (the owner's choice; `CVBS_SBC[4]` in `cvbs_int.h`, NTSC, FM on the A55). Not on goggles yet.
+
+- **A plain 1.5 would be wrong.** At 10 MHz the filter cuts one half of the colour where the picture is far from the channel centre, as it does with the burst, and little near the centre. So the difference depends on the brightness and on where the transmitter sits. The rule is the gain of the 10 MHz channel over that of 20 MHz, at blanking and at each pixel, from the filter curve measured earlier (§43). Nothing in it is fitted to the screenshots.
+- `[MODEL]` One signal through FM, both channels, the A55 detector and the decoder, colour at 20 MHz over 10 MHz from dark to bright, blanking at -2.4 MHz: without the rule 0.63 to 1.02, with it 0.95 to 1.02. With blanking at -1.5, -2.0 and -2.75 MHz, and with 0.7 times the deviation: 0.89 to 1.10. A plain 1.5 gives 0.97 to 1.65 at -2.4 MHz. `tests/test_colour_20mhz.py`.
+- `[OFFLINE]` The rule applied to the 20 MHz screenshots above, against the first start at 10 MHz: QUAD 1.00, DUAL 1.04, AUTO 1.09 (blanking taken as -2.4 MHz, not logged in that session).
+- Cost: none. The decoder already does this sum for every pixel with a table of ones; the compiled code of the renderer is the same (review). 10 MHz, PAL, black and white: output byte for byte as before.
+- Colour noise at 20 MHz rises with the colours, to about that of 10 MHz or a little below.
+- `set-sideband 1` or `2` at 20 MHz shows the colours as received, for a comparison in one start.
+- PAL at 20 MHz stays as received: the two filter curves we have disagree there, and no PAL camera was ever tested.
+- The menu said "Stronger colour, good signal" for 20 MHz. That was never so; now "For a strong signal".
+- Files with this change: `s2_sdr_daemon` `ab979c3d`, `n3_analog_disp` `033f51bc` (menu text only). The files at the end of this section are those of the runs above.
+
 **Open `[LIVE]`:** once in the 10 MHz session with the menu and the channels, about 95 s in, with a steady picture, the drawing was overtaken: 76 rows of one refresh showed an older picture. In §49's film session the same happened once with 364 rows, in the seconds when DJI's UI attached. The log has no cause for the first. Not in the other sessions of the day. To watch in the next runs.
 
 **Not run with this build:** a picture that breaks up (a hand on the antenna was not enough at -20 dB), weak signal, film, whole pictures (`no_rows_ahead`) for longer, recording and replay (the USB cable hands the SD card to the PC, so they need a session from the menu without the cable), PAL. The change to whole pictures because of late rows has never happened on goggles. The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.

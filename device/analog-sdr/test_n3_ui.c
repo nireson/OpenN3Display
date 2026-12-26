@@ -1365,7 +1365,7 @@ static void draw_help(void)
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
     /* true with one, two or four antennas at 20 MHz */
-    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "Stronger colour, good signal"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "For a strong signal"));
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed", 0), "20 MHz did not work this time"));
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only", 0), "20 MHz is not available here"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now", 0), "At 20 MHz one antenna runs"));
