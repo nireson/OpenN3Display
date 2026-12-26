@@ -366,12 +366,12 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **A second N3 and a second camera** before any release.
    - [ ] The low-battery beep: no `Battery buzzer start failed`. `old_logs` after a start over USB and one from the menu. The `menu:` lines.
    - [ ] Only for later steps, with `old_latency_mode` 2 (the old Ultra): Quad and Dual at 10 MHz with `early` at least 90 % and `late` near 0 (`BEAM_JITTER_US` was never measured on the four-chain ring), and a signal too weak to measure a phase.
-13. **Rows ahead of the scan: the normal way since 2026-12-26** (branch `feat/all`; ANALOG_LCD_TIMING, "Rows ahead of the scan"). First runs near the transmitter on 2026-12-26, results in ANALOG_RESEARCH §49. The LCD's timing is not touched. Items 12 and 14 describe the way before it and need the
+13. **Rows ahead of the scan: the normal way since 2026-12-26** (branch `feat/all`; ANALOG_LCD_TIMING, "Rows ahead of the scan"). Near, weak signal and film passed on 2026-12-26, results in ANALOG_RESEARCH §49. The LCD's timing is not touched. Items 12 and 14 describe the way before it and need the
    bench file `lcd_step`. No run over 5 minutes. All in one session, the same transmitter, camera and place:
    - [x] (2026-12-26) **5 minutes near, no file:** `timing=rows rows=ahead` within 10 s and then all the time, `held` plus `rows_late` at most 5.2 a minute with NTSC (3.6 are the two clocks), `behind_rows=0`, `close` near 0, `extra_us` mostly 0, `clock_lost` as at the start, `rt_drops` not up.
    - [x] (2026-12-26) **5 minutes near with `no_lcd_step`:** the same build with whole pictures, to compare `missed`, `load`, `rt_drops`, `dec_us`, temperature.
-   - [ ] **5 minutes weak, no file, then with `no_lcd_step`:** the picture must not be worse, `rt_drops` not up. Whether the change to whole pictures comes too often.
-   - [ ] **Film at 120 or 240 pictures a second while the camera turns quickly:** no line where two pictures meet, also in the first 60 and the last 132 rows, no jump. Every film from its first second.
+   - [x] (2026-12-26, -59 dB) **5 minutes weak, no file, then with `no_lcd_step`:** the picture must not be worse, `rt_drops` not up. Whether the change to whole pictures comes too often.
+   - [x] (2026-12-26, 120) **Film at 120 or 240 pictures a second while the camera turns quickly:** no line where two pictures meet, also in the first 60 and the last 132 rows, no jump. Every film from its first second.
    - [ ] **The thread's start and stop:** menu open and closed ten times, another channel, transmitter off for 2 s, a clip, a recording: the picture always comes back, no old picture, no stop.
 14. **Early rows in step, fast lock, hardware replay** (branch `feat/all`; ANALOG_LCD_TIMING, ANALOG_RESEARCH §48). Each is off without its bench file in `/data/local/tmp/odji/`, read at a start: `early_rows`, `early_hold`, `fast_lock` (these three also need `lcd_step`), `hw_replay`.
    **PC only: nothing of it has run on goggles.** Item 12 first, without any file. Then one file at a time, all together last, and delete the files afterwards. Tethered, near, the owner watching the LCD.

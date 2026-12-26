@@ -23,7 +23,7 @@ Read the numbers with these boundaries in mind:
   samples of a field arrive in USB packets about 1 ms apart, so the arrival time itself moves by ±0.6 ms.
 
 **Since 2026-12-26 a start draws the rows just ahead of the scan, and the LCD stays at DJI's 60 Hz** ([next section](#rows-ahead-of-the-scan-the-normal-way)).
-`[LIVE]` near the transmitter only, on 2026-12-26 (ANALOG_RESEARCH §49). A weak signal and a film of a turning camera are still open. Everything after that section describes the way before it, whole pictures with the LCD
+`[LIVE]` on 2026-12-26, one unit and one NTSC camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). A picture that breaks up, the menu, clips and recording are still open. Everything after that section describes the way before it, whole pictures with the LCD
 in step, which a bench file `lcd_step` still starts. It goes once the new way has passed on goggles.
 
 ## Rows ahead of the scan, the normal way

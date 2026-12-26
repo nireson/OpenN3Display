@@ -3388,7 +3388,7 @@ Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `b33374f4`, two builds with 
 
 ## 49. Rows ahead of the scan as the normal way (2026-12-26)
 
-Branch `feat/all`, on top of §48. How it works, the switches and the log's words: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md), "Rows ahead of the scan". **On goggles it ran near the transmitter only** (below). It rests on the film of
+Branch `feat/all`, on top of §48. How it works, the switches and the log's words: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md), "Rows ahead of the scan". **On goggles it passed near, at a weak signal and on a film** (below). It rests on the film of
 the scan `[LIVE]` (rows in memory 0.5 ms ahead of the scan are shown in the same refresh; one unit, rows 60 to 947, `VIDEO0` alone).
 
 **Why.** The film of the LCD's timing changes showed sideways jumps, and how often such a change is due depends on the camera and the goggles. The cause behind both, the wait for whole pictures, goes away when each row is
@@ -3416,9 +3416,10 @@ drawn just before the LCD reads it. Then the LCD can keep DJI's 60 Hz with any c
 | Lost samples, `rt_drops`, ring overruns | 0 | 0 |
 
 - `extra_us` stayed 0, `need_us` was 204 to 596, `clock_lost` 0. No return to whole pictures. A try of 45 s before it and a run the owner stopped after a minute were as clean.
-- The owner saw nothing wrong in the 45 s try. **Nobody has judged a fast moving picture yet.**
+- **Weak signal** (-59 dB, the same two runs one after the other): 0 of 18,638 pictures with late rows, 3.7 a minute twice, 59.9 shown, sync 99.5 % (whole pictures 99.0 %), wait -0.9 against 12.8 ms, nothing lost, never back to whole pictures. The picture did not break up there, so that case is open.
+- **Film of a turning camera** (120 pictures a second, 56 s, held by hand; the run's log: 0 of 6,850 late): no line where two pictures meet, the first 60 and last 132 rows move like the rest, no sideways jump (status text at most 2 px off its path, screen about 950 px wide). 11 spots looked suspicious and were looked at by eye: straight edges. The check found 240 of 300 tears put into the same film, so a single short tear could be missed. The owner saw none either.
 - The two waits come from different counts: the first from the VSYNC stamps, the second from pushes and the buffers' return `[MODEL]`. Neither is a measurement from light to light.
-- **Open:** a weak signal, the film of a turning camera, menu, clip, recording, another channel, PAL, 20 MHz, other cameras and goggles.
+- **Open:** a picture that breaks up, menu, clip, recording, another channel, PAL, 20 MHz, other cameras and goggles.
 
 **Found by four independent reviews of the first version** `[OFFLINE]`, each repaired with a test that fails without it:
 
