@@ -108,10 +108,7 @@ static void scaler(void)
                         const int o = cubic_out_rows_ready(&g, ready[r]);
                         hr = fnv(hr, &o, sizeof o);
                     }
-                    /* hlinear (Low Latency) is 0 here; left out so that main's hashes still apply */
-                    const size_t skip = offsetof(cubic_geometry, hlinear), next = skip + sizeof g.hlinear;
-                    hr = fnv(hr, &g, skip);
-                    hr = fnv(hr, (const char *)&g + next, sizeof g - next);
+                    hr = fnv(hr, &g, sizeof g);
                     out("scale.geom", key, hr, g.x);
                 }
         }

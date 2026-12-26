@@ -18,6 +18,7 @@ from test_wave4_lifecycle import _func, _read, _run_sh
 ROOT = Path(__file__).resolve().parents[1] / "device" / "analog-sdr"
 LAUNCHER = _read("n3_analog_launcher.sh")
 DISP = _read("n3_analog_disp.c")
+DAEMON = _read("s2_sdr_daemon_n3.c")
 KEEP = ("set -u\nRUN_DIR=.\n" + LAUNCHER[LAUNCHER.index('OLD_LOGS="$RUN_DIR'):LAUNCHER.index("keep_old_logs() {")]
         + _func(LAUNCHER, "keep_old_logs"))
 LOGS = ("analog_disp.log", "sdr_daemon.log")
@@ -85,7 +86,7 @@ def test_a_log_that_cannot_be_kept_never_stops_a_start(tmp_path: Path, broken: s
 def test_every_writer_of_a_log_appends(tmp_path: Path) -> None:
     """Opened with >, a second opening of the file starts at 0 and writes over the lines that are there."""
     to_log = re.findall(r'(>+)"(?:\$RUN_DIR/(?:analog_disp|sdr_daemon)\.log|\$5)" 2>&1 &', LAUNCHER)
-    assert to_log == [">>"] * 6
+    assert to_log == [">>"] * 5
     # A process of the session before that still writes stays in its own file.
     _keep(tmp_path, 'exec 5>>analog_disp.log\necho "old 1" >&5',
           'echo "new 1" >>analog_disp.log\necho "old 2" >&5\necho "new 2" >>analog_disp.log')
@@ -106,9 +107,7 @@ def test_djis_lines_reach_the_log_whole() -> None:
     """DJI's library prints to stdout. Collected in blocks of 4 KB, its lines are cut and ours land in the cut."""
     main = DISP[DISP.index("\nint main("):]
     first = re.sub(r"/\*.*?\*/", "", main[main.index("{") + 1:], flags=re.S).strip()
-    # only the start that gives the LCD its 60 Hz back comes before: it loads no library of DJI's
-    assert first.startswith("const int restored = n3_lcd_restore_main(argc, argv);")
-    assert first.split(";")[2].strip().startswith("setvbuf(stdout, NULL, _IOLBF, ")
+    assert first.startswith("setvbuf(stdout, NULL, _IOLBF, ")
 
 
 def _run_c(tmp: Path, code: str) -> str:
@@ -160,11 +159,13 @@ def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
     assert re.match(r"case SET_FORMAT:\s+if \(!worker && !avi_active\) [^;]+;\s+else return;", kept)
 
 
-def test_the_state_line_says_what_the_lcd_does() -> None:
-    """state: one line a report, from words in memory only."""
-    keys = ("timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s "
+def test_the_state_line() -> None:
+    """state: one line a report."""
+    keys = ("timing=%s missed=%s vsync_wait_us=%s "
             "vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s")
-    line = DISP[DISP.index(f'"state: {keys}\\n"'):]
-    assert "n3_regs" not in line[:line.index("restage_n = 0;")]
-    # the figure counts both ways a field reaches the LCD: whole, and with its upper rows first (Ultra)
-    assert "if (!rc) field_pushed(lcd_submit, sts);" in DISP and "field_pushed(by_beam.sent, sts);" in DISP
+    assert f'"state: {keys}\\n"' in DISP and 'scan_runs ? "rows" : "whole", missed_text,' in DISP
+    assert "if (!rc) field_pushed(pushed, sts);" in DISP
+    # missed= counts pictures with sync only, of NTSC's size. Noise has fields too.
+    assert "shm->hsync_score >= 90u && (shm->flags & (1u << 20))" in DISP
+    assert "const int lcd_field = video_locked(shm) && sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);" in DISP
+    assert "__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u" in DAEMON

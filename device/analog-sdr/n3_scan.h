@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Rows ahead of the scan: which picture goes to VIDEO0 for which refresh, and by when each of its rows has to be there. No drawing,
- * files, threads or system clock (n3_scan_out.h has those), so that test_n3_scan.c can run it against a made-up camera and LCD.
+ * files, threads or system clock (n3_scan_out.h has those), so that test_n3_scan_out.c can run it against a made-up camera and LCD.
  *
  * The LCD keeps DJI's 60 Hz. A picture goes out with its first strip decoded, and every other row is drawn before the LCD gets to it.
  * Camera and LCD have two clocks, so the time between them slides through a whole refresh and begins anew: with NTSC one picture is

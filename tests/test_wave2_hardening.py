@@ -439,9 +439,7 @@ def test_rows_under_the_menu_or_hud_are_scaled_once() -> None:
     on one thread (scale_us 1.4 -> 12.1 ms, work_us 16.0 ms of a 16.7 ms frame)."""
     disp = _read("n3_analog_disp.c")
     call = disp[disp.index("prestage_us += try_prestage_yuv("):]
-    assert "by_beam_cut ? BEAM_CUT : most_rows," in call[:call.index(";")]
-    # Below the menu only with the list that is drawn on the rows at once (test_early_ui.py).
-    assert "const int most_rows = with_rows ? prestage_rows(shm) : ui_rows;" in disp
+    assert "ic.aspect_16_9, ui_rows," in call[:call.index(";")]
     live = disp[disp.index("if (sfmt & SHM3_FMT_YUV) {\n            if (sw"):]
     live = live[:live.index("} else if")]
     # The limit comes from what is on screen now, before the receiver's strip at row 0 is added.

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Recording while Low Latency Ultra stays on.
+"""The AVI recorder's queue: a field is recorded only when it is complete, and the video never waits for the SD card.
 
-Ultra hands a surface to the LCD before its lower rows exist, so no recorder may read that surface. The AVI
-recorder does not: the receiver queues a copy of the field after it is complete. Its queue and worker are cut
-out of s2_sdr_daemon_n3.c and run here on host threads, with a picture store that is reused as on the goggles
-and an SD card that stops. The test must fail when the queue hands a buffer out while the worker reads it."""
+The queue and the worker are cut out of s2_sdr_daemon_n3.c and run here on host threads, with a picture store that is
+reused as on the goggles and an SD card that stops. The test must fail when the queue hands a buffer out while the
+worker reads it."""
 
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ def _read(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
-DAEMON, DISP = _read("s2_sdr_daemon_n3.c"), _read("n3_analog_disp.c")
+DAEMON = _read("s2_sdr_daemon_n3.c")
 
 
 def _between(src: str, start: str, end: str) -> str:
@@ -89,7 +88,7 @@ static int dvr_write_cb(void *c, const void *b, dvr_u32 n)
     return 0;
 }
 /* Reads a queued field in two halves, with six more fields offered in between when compose_waits is set.
- * Every 32-bit word of a field holds its number, also below the row where Ultra cuts. */
+ * Every 32-bit word of a field holds its number. */
 static void dvr_compose_canvas(const u8 *raw, const dvr_job_t *j, u32 *dst)
 {
     const u32 words = j->rows * SHM3_MAX_W / 2u, from = __atomic_load_n(&submits, __ATOMIC_ACQUIRE);
@@ -111,7 +110,7 @@ static void dvr_compose_canvas(const u8 *raw, const dvr_job_t *j, u32 *dst)
 /*WORKER*/
 static void *worker(void *a) { (void)a; dvr_worker_main(); return NULL; }
 
-/* The receiver: three stores used in turn. The upper rows are out first (Ultra shows them), then the others,
+/* The receiver: three stores used in turn. The upper rows are out first (on the goggles they may be on the LCD by then), then the others,
  * and only then is the field offered to the recorder. */
 static u32 store[3][SHM3_MAX_W * SHM3_MAX_H], gen;
 static void field(void)
@@ -208,67 +207,3 @@ def test_the_recorder_gets_a_field_only_after_it_is_complete() -> None:
     # the MP4 worker checks the field's number around its copy (test_n3_avc_writer.c)
     take = _between(_read("n3_avc_queue.h"), "static int avc_raw_take(", "\n}\n")
     assert take.index("memcpy(q->pixels") < take.rindex("!= gen)")
-
-
-def test_recording_does_not_end_ultra(tmp_path: Path) -> None:
-    """The renderer's own two conditions, compiled as they stand."""
-    early = re.search(r"const sdr_shm3_slot_t \*building = [^;]*;\s*const int by_beam_cut = [^;]*;", DISP)
-    strip = re.search(r"const uint32_t \*strip = [^;]*;", DISP)
-    only = re.search(r"picture_only = beam_on &&[^;]*;", DISP)
-    assert early and strip and only
-    code = r"""
-#include <stdint.h>
-#include <stdio.h>
-#define SHM3_NSLOTS 3u
-#define SHM3_FMT_FIELD 2u
-enum { MP_CLOSED, MP_MAIN };
-typedef struct { uint32_t gen, h, fmt; } sdr_shm3_slot_t;
-typedef struct { uint32_t mode, hsync_score, flags, hud_meta, build_slot, ovl[4]; sdr_shm3_slot_t slot[3]; } sdr_shm3_t;
-static sdr_shm3_t mem, *shm = &mem;
-LOCKED
-static struct { struct { int page; } menu; int scanning; } ic;
-static struct { int cap; } g_dl;
-static struct { int surf; } g_rc;
-static struct { uint32_t decided; int poor; } beam;
-#define beam_sync(b, locked) ((locked) || (b)->poor)   /* n3_beam.h: test_n3_beam.c */
-CANSEND
-static struct { int areas; } ui;
-static int beam_on, picture_only, ready, avi_active;
-static uint64_t now_us(void) { return 1; }
-static int n3_lcd_beam_ready(uint64_t t) { (void)t; return ready; }
-static int strip_visible(const uint32_t *s) { return s && s[0]; }
-static int goes_early(void) { avi_active = !!(shm->hud_meta & (1u << 10)); EARLY return by_beam_cut; }
-static void drew(void) { STRIP picture_only = 0; ONLY }
-#define CHECK(c) do { if (!(c)) { printf("FAILED %s\n", #c); return 1; } } while (0)
-int main(void)
-{
-    beam_on = ready = 1; mem.mode = 1; mem.hsync_score = 95; mem.flags = 1u << 20; mem.slot[0].gen = 7; mem.slot[0].h = 240; mem.slot[0].fmt = SHM3_FMT_FIELD; g_rc.surf = -1;
-    drew(); CHECK(goes_early());
-    mem.hud_meta = 1u << 10; mem.ovl[0] = 0xff000000u;   /* AVI recording: the receiver draws its red mark */
-    drew(); CHECK(picture_only && goes_early());
-    mem.hud_meta = 0; drew(); CHECK(!goes_early());      /* a banner of the receiver, not recording */
-    mem.hud_meta = 1u << 10;
-    ui.areas = 1; drew(); CHECK(!goes_early()); ui.areas = 0; drew();   /* "Recording stopped" and other messages */
-    ic.menu.page = MP_MAIN; CHECK(!goes_early()); ic.menu.page = MP_CLOSED;
-    ic.scanning = 1; CHECK(!goes_early()); ic.scanning = 0;
-    mem.hsync_score = 80; CHECK(!goes_early());
-    beam.poor = 1; CHECK(goes_early()); mem.mode = 2; CHECK(!goes_early()); mem.mode = 1; beam.poor = 0; mem.hsync_score = 95;
-    mem.flags = 0; CHECK(!goes_early()); mem.flags = 1u << 20;   /* noise: the score alone stays at 100 */
-    ready = 0; CHECK(!goes_early()); ready = 1;
-    beam.decided = 7; CHECK(!goes_early()); beam.decided = 0;
-    mem.slot[0].h = 288; CHECK(!goes_early()); mem.slot[0].h = 240;   /* PAL after NTSC: its rows must not stop at BEAM_CUT */
-    mem.slot[0].fmt = 0; CHECK(!goes_early()); mem.slot[0].fmt = SHM3_FMT_FIELD;
-    CHECK(goes_early());
-    beam_on = 0; CHECK(!goes_early());                   /* Off and Standard */
-    return 0;
-}
-""".replace("EARLY", early[0]).replace("CANSEND", re.search(r"static int beam_can_send\([^\n]*", (ROOT / "n3_beam.h").read_text(encoding="utf-8"))[0]).replace("STRIP", strip[0]).replace("ONLY", only[0]).replace("LOCKED", _between(DISP, "static int video_locked(", "\n}\n"))
-    run = _build(tmp_path, "gate", code)
-    assert run.returncode == 0, run.stdout
-
-
-def test_noise_does_not_hold_the_lcd_timing() -> None:
-    """Without a transmitter hsync_score is 100: the receiver says apart whether sync pulses arrive."""
-    assert "__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u" in _between(DAEMON, "static void render_live_video_band(", "\n}\n")
-    assert "const int lcd_field = video_locked(shm) &&" in DISP
-    assert "n3_lcd_video(!video_locked(shm) ? 0 : lcd_field ? 1 : 2);" in DISP

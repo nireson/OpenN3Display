@@ -1631,7 +1631,7 @@ static void test_rows_done(void)
         { 0, 6, 18, 0, CVBS_DEINT_BOB }, { 0, 6, 20, 21, CVBS_DEINT_BOB }, { 0, 4, 20, 0, CVBS_DEINT_BOB },
         { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE },
         { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 6, 20, 21, CVBS_DEINT_BOB, 1 }, { 1, 4, 20, 0, CVBS_DEINT_BOB, 1 },
-        { 0, 8, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 8, 19, 21, CVBS_DEINT_BOB } };   /* early_rows 3 */
+        { 0, 8, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 8, 19, 21, CVBS_DEINT_BOB } };   /* rows ahead of the scan */
     uint64_t plain = 0;
     bars = BARS;
     g_cfg_fix = rd_cfg;

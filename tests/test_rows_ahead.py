@@ -95,19 +95,23 @@ def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str, case: int, name: s
 
 
 def test_the_lcd_is_left_alone() -> None:
+    """Nothing here can change the LCD's timing: neither through the display driver, nor DJI's library, nor its registers."""
     code = re.sub(r"/\*.*?\*/", "", RULES + OUT, flags=re.S)
-    assert "n3_lcd" not in code and "ioctl" not in code and "/dev/" not in code and "timing" not in code
+    assert "ioctl" not in code and "/dev/" not in code and "timing" not in code
+    for path in [*ROOT.glob("*.[ch]"), *ROOT.glob("*.sh"), *ROOT.glob("film/*")]:
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"n3_lcd_|LCDPHASE|lcd[-_](?:step|restore)|0xc4204423|timing_detail_set", text), path.name
+    shown = re.sub(r"/\*.*?\*/", "", DISP, flags=re.S)
+    assert "/dev/mem" not in shown and "ioctl(" not in shown
     main = DISP[DISP.index("\nint main("):]
-    assert "const int lcd_step = old_latency != 0 && !plain && (old_latency > 0 || in_step);" in main
-    assert "const int rows_ahead = old_latency < 0 && !plain && !in_step;" in main   # so never both
+    assert "const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;" in main
     assert "if (rows_ahead) scan_thread_start();" in main and DISP.count("scan_thread_start(") == 1
 
 
-def test_receiver_and_renderer_read_the_same_files() -> None:
-    for path in ("lcd_step", "no_lcd_step"):
-        assert f'"/data/local/tmp/odji/{path}"' in DISP and f'ODJI_DIR "/{path}"' in DAEMON
-    assert "return g_old_latency < 0 && !path_exists(PATH_LCD_STEP) && !path_exists(PATH_NO_LCD_STEP);" in DAEMON
-    assert "g_race8 = read_rows_ahead() || read_race8();" in DAEMON
+def test_receiver_and_renderer_read_the_same_file() -> None:
+    assert '#define NO_ROWS_AHEAD_PATH "/data/local/tmp/odji/no_rows_ahead"' in DISP and '#define PATH_NO_ROWS_AHEAD     ODJI_DIR "/no_rows_ahead"' in DAEMON
+    main = DAEMON[DAEMON.index("int c_main("):]
+    assert main.index("g_rows_ahead = path_exists(PATH_NO_ROWS_AHEAD) ? 0 : 1;") < main.index("spawn_worker_thread(demod_worker_main")
 
 
 def test_only_one_of_the_two_uses_video0() -> None:
@@ -115,13 +119,13 @@ def test_only_one_of_the_two_uses_video0() -> None:
     loop = DISP[DISP.index("    while (!g_stop) {\n        avi_active"):]
     loop = loop[:loop.index("n3_analog_disp: exiting cleanly")]
     assert "if (pending_slot < 0 && !scan_runs) pending_slot = next_surface(surf_seq++);" in loop
-    assert "if (!out && !scan_runs)" in loop and "const int may = early.level && !scan_runs &&" in loop
+    assert "            if (!scan_runs) {\n                prestage_us += try_prestage_yuv(" in loop
     assert "if (!scan_runs && now - last_inode_check_us >= 500000ULL)" in loop
     # every push of the main loop comes after a stop, or after the way out for a running thread
     stops = [m.start() for m in re.finditer(r"scan_stop\(&surf_seq\)", loop)]
     assert len(stops) == 4
-    assert "race_held = lcd_step || rows_ahead;" in DISP and loop.count("(g_race.on && !race_held)") == 2
-    assert "uint64_t lcd_submit = sent_at = now_us();\n            rc = disp_push(" in loop and "scan_start(shm, sgen, sent_at, surf_seq" in loop
+    assert "race_held = rows_ahead;" in DISP and loop.count("(g_race.on && !race_held)") == 2
+    assert "const uint64_t pushed = sent_at = now_us();\n            rc = disp_push(" in loop and "scan_start(shm, sgen, sent_at, surf_seq" in loop
     clip, stale, live = (m.start() for m in re.finditer(r"disp_push\(disp_inst", loop))
     assert loop.index("        if (playing) {\n            scan_stop(&surf_seq);") < clip
     assert loop.index("                    if (scan_runs) {\n                        scan_stop(&surf_seq);") < stale
@@ -133,9 +137,53 @@ def test_only_one_of_the_two_uses_video0() -> None:
 
 
 def test_the_vsync_callback_comes_first() -> None:
-    fifo = {k: int(v) for k, v in re.findall(r"#define (\w+_FIFO(?:_PRIO)?) (\d+)", DISP + _text("n3_dvr.h") + _text("n3_lcd_phase.h"))}
+    fifo = {k: int(v) for k, v in re.findall(r"#define (\w+_FIFO(?:_PRIO)?) (\d+)", DISP + _text("n3_dvr.h"))}
     assert "#define SCAN_FIFO (DISPLAY_FIFO_PRIO + 1)" in DISP
-    assert fifo["N3_LCD_CALLBACK_FIFO"] > fifo["DISPLAY_FIFO_PRIO"] + 1
+    assert fifo["VSYNC_FIFO"] > fifo["DISPLAY_FIFO_PRIO"] + 1
+
+
+def test_the_vsyncs_are_stamped_and_followed(tmp_path: Path) -> None:
+    """disp_vsync() and miss_follow() as they stand: the first stamp raises the callback's priority, and only new stamps count."""
+    gcc = shutil.which("gcc") or shutil.which("cc")
+    if not gcc:
+        pytest.skip("Host C compiler unavailable")
+    a = DISP.index("static uint64_t vsync_at[16];")
+    b = DISP.index("\n}\n", DISP.index("static void miss_follow(")) + 3
+    (tmp_path / "t.c").write_text(r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "n3_lat_stats.h"
+#include "n3_scan.h"
+#define SCHED_FIFO 1
+struct sched_param { int sched_priority; };
+static int raised, prio;
+static int sched_setscheduler(int who, int how, const struct sched_param *p) { raised++; prio = p->sched_priority; return who || how != SCHED_FIFO; }
+static uint64_t now = 1000000;
+static uint64_t now_us(void) { return now; }
+""" + DISP[a:b] + r"""
+#define CHECK(c) do { if (!(c)) { printf("line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+int main(void)
+{
+    for (int i = 1; i <= 100; i++, now = 1000000u + (uint64_t)(i * SCAN_PERIOD_US)) {
+        CHECK(!disp_vsync(NULL, NULL, NULL));
+        if (i % 3 == 0) miss_follow(1);
+    }
+    CHECK(raised == 1 && prio == VSYNC_FIFO && vsync_n == 100u);
+    CHECK(miss.edges == N3_MISS_SURE && (miss.refresh == 1098 || miss.refresh == 1099) && miss.stamp_us < 2u);
+    miss_follow(0);                          /* the hundredth is thrown away */
+    CHECK(!miss.edges && miss.shown == -1);
+    miss_follow(1);
+    CHECK(!miss.edges);
+    for (int i = 0; i < 40; i++) disp_vsync(NULL, NULL, NULL);
+    miss_follow(1);                          /* the last eight at most */
+    CHECK(miss.edges == 1u);
+    return 0;
+}
+""", encoding="utf-8")
+    subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-Werror", "-Wno-unused-function", "-I", str(ROOT), str(tmp_path / "t.c"), "-lm", "-o", str(tmp_path / "t.exe")],
+                   check=True, timeout=90)
+    done = subprocess.run([str(tmp_path / "t.exe")], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stdout
 
 
 def test_a_clock_that_is_set_back_does_not_hold_the_thread() -> None:

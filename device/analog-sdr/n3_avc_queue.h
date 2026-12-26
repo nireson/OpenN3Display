@@ -38,7 +38,7 @@ typedef struct {
  * complete picture with half the vertical detail instead of a lost one. One slow picture is not that, the queue is
  * there for it and drains again: AVC_HALF_DEPTH or more must have waited for AVC_HALF_AFTER_US, and AVC_HALF_FULL
  * must wait still. Always the same lines, so nothing jumps, and long enough that the sharpness does not flicker.
- * Fields (old_latency_mode 1 and 2) stay as they are. */
+ * Fields (set-deinterlace bob) stay as they are. */
 #define AVC_HALF_DEPTH 4u
 #define AVC_HALF_FULL 6u
 #define AVC_HALF_AFTER_US 250000u

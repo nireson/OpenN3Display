@@ -108,7 +108,7 @@ int main(void)
         const int from = starts[n % 9];
         if (n % 7 == 0) for (unsigned i = 0; i < 576 * 640; i++) src[i] = rnd() * 2654435761u;
         cubic_geometry *g = &yuv_geom[par];
-        g->hlinear = g->vlinear = linear;
+        g->vlinear = linear;
         g->height = 0;
         cubic_setup(g, h, aspect, field, par);
         live_overlay ov = { .strip = { .canvas = canvas }, .ui = over ? &ui : &none };
@@ -171,7 +171,7 @@ def test_only_with_ntsc_and_wired() -> None:
     offset = re.search(r'starts_with\(line, "set-tail-overlap "\)\) \{\s*__atomic_store_n\(&g_tail_overlap, parse_dec\(line \+ (\d+)\)', DAEMON)
     assert offset and int(offset[1]) == len("set-tail-overlap ")
     assert "c.rows_done     = fast && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;" in DAEMON
-    assert "(std_ntsc && fast_ntsc(__atomic_load_n(&g_low_latency, __ATOMIC_RELAXED)) && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |" in DAEMON
+    assert "(std_ntsc && fast_ntsc() && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |" in DAEMON
     flag = re.compile(r"#define SHM3_FLAG_TAIL\s+\(1u << (\d+)\)")
     assert flag.search(DISP)[1] == flag.search((ROOT / "sdr" / "sdr_shm3.h").read_text(encoding="utf-8"))[1]
 
@@ -191,14 +191,12 @@ FOLLOW = r"""
 typedef struct { uint32_t rows_ready, h; } sdr_shm3_slot_t;
 typedef struct { uint32_t pub_seq, commit_seq, flags; sdr_shm3_slot_t slot[1]; } sdr_shm3_t;
 typedef struct { uint32_t gen, slot; int done_y; } yuv_stage_t;
-typedef struct live_overlay live_overlay;
 static volatile int g_stop;
 static int calls;
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000ull + t.tv_nsec / 1000; }
-static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int a, int max, uint8_t *d, yuv_stage_t *st, uint32_t gen, uint32_t slot,
-                                 const live_overlay *overlay)
+static uint64_t try_prestage_yuv(const sdr_shm3_t *shm, int a, int max, uint8_t *d, yuv_stage_t *st, uint32_t gen, uint32_t slot)
 {
-    (void)a; (void)d; (void)gen; (void)slot; (void)overlay; calls++;
+    (void)a; (void)d; (void)gen; (void)slot; calls++;
     int to = (int)__atomic_load_n(&shm->slot[0].rows_ready, __ATOMIC_ACQUIRE) * 9 / 2;
     if (to > max) to = max;
     if (to <= st->done_y) return 0;
@@ -221,22 +219,22 @@ int main(void)
 {
     yuv_stage_t st = { 5, 0, 900 };
     shm.slot[0].h = 240; shm.slot[0].rows_ready = 216;
-    CHECK(prestage_rows(&shm) == PRESTAGE_ROWS && tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);       /* off */
+    CHECK(prestage_rows(&shm) == PRESTAGE_ROWS && tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);       /* off */
     shm.flags = SHM3_FLAG_TAIL;
     CHECK(prestage_rows(&shm) == DISP_H);
     shm.slot[0].rows_ready = 128;
-    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);                                                /* too early in the field */
+    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);                                                /* too early in the field */
     shm.slot[0].rows_ready = 216;
     uint64_t t = now_us();
-    tail_follow(&shm, 0, 0, 1080, 0, &st, NULL); t = now_us() - t;
+    tail_follow(&shm, 0, 0, 1080, 0, &st); t = now_us() - t;
     CHECK(st.done_y == 972 && t >= TAIL_WAIT_US && t < 200000);                                                /* no commit: it gives up */
     pthread_t w;
     pthread_create(&w, NULL, writer, NULL);
-    const uint64_t work = tail_follow(&shm, 0, 0, 1080, 0, &st, NULL);
+    const uint64_t work = tail_follow(&shm, 0, 0, 1080, 0, &st);
     pthread_join(w, NULL);
     CHECK(work >= 1 && st.done_y > 972 && st.done_y <= 1080);                                                   /* rows scaled before the commit */
     calls = 0;
-    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st, NULL) == 0 && !calls);                                               /* committed: back at once */
+    CHECK(tail_follow(&shm, 0, 0, 1080, 0, &st) == 0 && !calls);                                               /* committed: back at once */
     puts("ok");
     return 0;
 }

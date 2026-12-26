@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Bench tool, not in the bundle: shows how late a row may still be written into the surface that the LCD is drawing (n3_scan_plan.h).
- * It never changes the LCD's timing. Run by n3_lcd_film.sh, never beside DJI's UI or an Analog session.
+ * It never changes the LCD's timing. Run by n3_scan_film.sh, never beside DJI's UI or an Analog session.
  *
  *   n3_scan_film [LOOPS] [SECONDS]      (2 loops, 4 s for each time ahead; at most 100 s in all)
  *
@@ -33,7 +33,6 @@ static inline uint64_t now_us(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
-#include "../n3_lcd_restore.h" /* only for the lock and the names of the marks */
 #include "n3_scan_plan.h"
 
 #define W 1920
@@ -238,10 +237,7 @@ int main(int argc, char **argv)
     const int loops = argc > 1 && atoi(argv[1]) >= 1 && atoi(argv[1]) <= 3 ? atoi(argv[1]) : 2;
     int seconds = argc > 2 && atoi(argv[2]) >= 1 && atoi(argv[2]) <= 5 ? atoi(argv[2]) : 4;
     if (loops * seconds * SCAN_STEPS > 100) seconds = 100 / (loops * SCAN_STEPS);
-    /* A renderer, its watcher or --lcd-restore holds this lock. */
-    if (!n3_lcd_lock_file(LOCK_EX)) { fprintf(stderr, "SCANFILM a renderer or its watcher runs\n"); return 1; }
     if (!film_alone()) return 1;
-    if (access(N3_LCD_MARK_PATH, F_OK) == 0) { fprintf(stderr, "SCANFILM not now: an earlier session ended badly after a change (lcd_step_mark)\n"); return 1; }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);

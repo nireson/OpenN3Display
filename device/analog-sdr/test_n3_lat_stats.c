@@ -266,7 +266,7 @@ static void test_policy_against_fifo_model(void)
     CHECK(dl.shown + dl.dropped >= 3500u);
 }
 
-/* vsync_wait_us=: fields of a camera, pushed `push` us after their end (below 0: Ultra), onto an LCD of its own pace that
+/* vsync_wait_us=: fields of a camera, pushed `push` us after their end (below 0: before it, rows ahead of the scan), onto an LCD of its own pace that
  * takes a surface for a VSYNC until 1.1 ms before it and gives the one it replaces back 0.2 ms after it. The figure must
  * be the mean time from the end of each field to the VSYNC that showed it. */
 static void check_vsync_wait(double field_us, double refresh_us, double first_vsync, int push, double lo, double hi)
@@ -312,8 +312,8 @@ static void check_vsync_wait(double field_us, double refresh_us, double first_vs
 static void test_vsync_wait(void)
 {
     check_vsync_wait(16683.333, 16666.667, 0, 4400, 5500, 22200);     /* Off: drifts through the whole refresh */
-    check_vsync_wait(16683.333, 16683.333, 50000 + 3900 - 3 * 16683.333, 1100, 3700, 4100);    /* Standard, locked */
-    check_vsync_wait(16683.333, 16683.333, 50000 + 900 - 3 * 16683.333, -3900, 700, 1100);     /* Ultra */
+    check_vsync_wait(16683.333, 16683.333, 50000 + 3900 - 3 * 16683.333, 1100, 3700, 4100);    /* a steady distance */
+    check_vsync_wait(16683.333, 16683.333, 50000 + 900 - 3 * 16683.333, -3900, 700, 1100);     /* rows ahead */
     check_vsync_wait(16683.333, 16683.333, 50000 - 400 - 3 * 16683.333, -4900, -600, -200);    /* the VSYNC before the end */
     check_vsync_wait(20000.0, 16666.667, 0, 4400, 5500, 22200);       /* PAL at 60 Hz: every fifth refresh repeats a field */
     int us = 7;
@@ -322,30 +322,28 @@ static void test_vsync_wait(void)
     CHECK(!n3_vsync_wait(4400 * 120, 120u, 0u, 0u, 2000000u, &us) && us == 7);          /* nothing came back */
 }
 
-/* missed= and the rule that gives 60 Hz back (n3_miss, n3_give_up), fed as the renderer does: a camera of 59.94 Hz, an LCD
- * at 60 Hz or in step with it, VSYNC stamps that come late while the renderer draws, and a report every 2 s. */
+/* missed= (n3_miss), fed as the renderer does: a camera of 59.94 Hz, an LCD at 60 Hz, and VSYNC stamps that come late while the
+ * renderer draws. steady: a camera of just the LCD's rate, so that a push keeps its distance to the VSYNC. */
 typedef struct {
-    int in_step, menu;
-    double phase;                 /* in step: from the usual push to its VSYNC */
+    int steady, menu;
+    double phase;                 /* steady: from the usual push to its VSYNC */
     double usual, jitter;         /* us from the end of a field to its push, and what is added evenly */
     double late_share, late_us;   /* so many fields come so much later: a weak signal */
     double stamps_late_us;        /* every third VSYNC stamp is late by up to this */
     int stall_at;                 /* this field comes 60 ms late, and those behind it wait for it */
-    double creep;                 /* us the phase shrinks every second: the camera drifts */
-    uint32_t drops;               /* rt_drops in every report */
 } miss_case;
-typedef struct { uint32_t missed, fields; int reports, gave_up; n3_verdict why; } miss_out;
+typedef struct { uint32_t missed, fields; } miss_out;
 static uint32_t miss_seed = 77u;
 static double miss_rand(void) { miss_seed = miss_seed * 1664525u + 1013904223u; return (double)(miss_seed >> 8) / 16777216.0; }
 
-/* One stretch of `seconds`; m and g go on from the stretch before. gave_up: the report that did, 0: none. */
-static miss_out miss_run(n3_miss *m, n3_give_up *g, miss_case c, double seconds)
+/* One stretch of `seconds`; m goes on from the stretch before. */
+static miss_out miss_run(n3_miss *m, miss_case c, double seconds)
 {
     static double clock = 1e6;
-    const double field = 16683.333, refresh = c.in_step ? 16683.333 : 16666.667, start = clock;
-    double vs = start + c.usual + c.phase + (c.in_step ? 0.0 : 5000.0), free_at = 0, report = start + 2e6;
-    miss_out o = { 0, 0, 0, 0, N3_KEEP };
+    const double refresh = 16666.667, field = c.steady ? refresh : 16683.333, start = clock;
+    double vs = start + c.usual + c.phase + (c.steady ? 0.0 : 5000.0), free_at = 0;
     if (m->period != refresh) n3_miss_restart(m, refresh);
+    m->fields = m->missed = 0u;
     const int n = (int)(seconds * 1e6 / field);
     for (int i = 0; i < n; i++) {
         const double end = start + i * field;
@@ -354,206 +352,88 @@ static miss_out miss_run(n3_miss *m, n3_give_up *g, miss_case c, double seconds)
         if (i == c.stall_at && i) push = end + 60000.0;
         if (push < free_at + 500.0) push = free_at + 500.0;
         free_at = push;
-        for (; vs - c.creep * i * field * 1e-6 <= push; vs += refresh) {
-            const double seen = vs - c.creep * i * field * 1e-6 + (miss_rand() < 0.33 ? c.stamps_late_us * miss_rand() : 20.0 * miss_rand());
+        for (; vs <= push; vs += refresh) {
+            const double seen = vs + (miss_rand() < 0.33 ? c.stamps_late_us * miss_rand() : 20.0 * miss_rand());
             n3_miss_vsync(m, (uint64_t)(seen < push ? seen : push));
         }
         n3_miss_push(m, (uint64_t)push, (uint64_t)end, !c.menu);
-        if (push >= report) {
-            report += 2e6;
-            o.reports++;
-            o.missed += m->missed;
-            o.fields += m->fields;
-            const n3_verdict v = n3_give_up_report(g, m, c.in_step, c.drops);
-            if (v != N3_KEEP && !o.gave_up) { o.gave_up = o.reports; o.why = v; }
-        }
     }
     clock = start + n * field;
-    return o;
+    return (miss_out){ m->missed, m->fields };
 }
 
 static void test_missed_refreshes(void)
 {
-    const miss_case steady = { .usual = 3300, .jitter = 100, .phase = 3300, .stamps_late_us = 0 };
-    const miss_case locked = { .in_step = 1, .usual = 3300, .jitter = 900, .phase = 3300, .stamps_late_us = 3000 };
+    const miss_case ntsc = { .usual = 3300, .jitter = 100, .phase = 3300, .stamps_late_us = 0 };
+    const miss_case steady = { .steady = 1, .usual = 3300, .jitter = 900, .phase = 3300, .stamps_late_us = 3000 };
     const miss_case weak = { .usual = 3300, .jitter = 900, .phase = 3300, .late_share = 0.10, .late_us = 3600, .stamps_late_us = 3000 };
     n3_miss m = { 0 };
-    n3_give_up g = { 0 };
 
-    /* 60 Hz, 2 min: a picture stays twice as long seven times, and only the 0.1 ms of spread around that moment counts */
-    miss_out o = miss_run(&m, &g, steady, 120);
-    printf("missed: 60 Hz, good signal %u of %u", o.missed, o.fields);
-    CHECK(o.fields > 6900u && o.missed <= 60u && !o.gave_up);
+    /* 2 min: a picture stays twice as long seven times, and only the 0.1 ms of spread around that moment counts */
+    miss_out o = miss_run(&m, ntsc, 120);
+    printf("missed: good signal %u of %u", o.missed, o.fields);
+    CHECK(o.fields > 6900u && o.missed <= 60u);
 
     /* the same LCD and a weak signal: a push that is late by a fifth of a refresh misses in a fifth of the cases */
-    o = miss_run(&m, &g, weak, 240);
+    o = miss_run(&m, weak, 240);
     /* 112: the even spread above its median. Of two late ones in a row the second repeats nothing, so it is somewhat less. */
     const double expect = (0.10 * 3600 + 112) / 16667.0, got = (double)o.missed / o.fields;
     printf(", weak %u of %u (%.4f, expected %.4f)", o.missed, o.fields, got, expect);
-    CHECK(got > 0.7 * expect && got < 1.1 * expect && !o.gave_up);
+    CHECK(got > 0.7 * expect && got < 1.1 * expect);
 
-    /* in step: the spread of a good signal never reaches the end of the phase, whatever the stamps do */
-    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
-    o = miss_run(&m, &g, locked, 120);
-    printf(", in step %u of %u", o.missed, o.fields);
-    CHECK(o.fields > 6900u && o.missed == 0u && !o.gave_up);
+    /* the spread of a good signal never reaches the VSYNC, whatever the stamps do */
+    memset(&m, 0, sizeof m);
+    o = miss_run(&m, steady, 120);
+    printf(", steady %u of %u", o.missed, o.fields);
+    CHECK(o.fields > 6900u && o.missed == 0u);
 
     /* a stall of 60 ms: the refreshes that passed, once, not for every field that waited */
-    miss_case stall = locked;
+    miss_case stall = steady;
     stall.stall_at = 600;
-    o = miss_run(&m, &g, stall, 20);
+    o = miss_run(&m, stall, 20);
     printf(", stall %u\n", o.missed);
-    CHECK(o.missed >= 3u && o.missed <= 4u && !o.gave_up);
-
-    /* the usual push itself comes at the last moment: every repeated picture counts, although no push is later than usual */
-    miss_case edge_of_lock = { .in_step = 1, .usual = 3300, .jitter = 1200, .phase = 1600, .stamps_late_us = 0 };
-    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
-    o = miss_run(&m, &g, edge_of_lock, 60);
-    printf("missed: at the end of a lock %u of %u\n", o.missed, o.fields);
-    CHECK(o.missed > o.fields / 5u && o.missed < o.fields * 3u / 10u && o.why == N3_GIVE_UP_MISSED);
+    CHECK(o.missed >= 3u && o.missed <= 4u);
 
     /* a push needs 1.25 ms before its VSYNC, and one in ten here has 1.0 */
-    miss_case latch = { .in_step = 1, .usual = 3300, .jitter = 100, .phase = 3300, .late_share = 0.1, .late_us = 2250 };
-    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
-    o = miss_run(&m, &g, latch, 60);
+    miss_case latch = { .steady = 1, .usual = 3300, .jitter = 100, .phase = 3300, .late_share = 0.1, .late_us = 2250 };
+    memset(&m, 0, sizeof m);
+    o = miss_run(&m, latch, 60);
     CHECK(o.missed > o.fields / 20u && o.missed < o.fields / 8u);
     latch.late_us = 1750;
-    m.fields = m.missed = 0u;
-    CHECK(miss_run(&m, &g, latch, 60).missed == 0u);
+    CHECK(miss_run(&m, latch, 60).missed == 0u);
 
     /* the latest stamp of a report is known */
     memset(&m, 0, sizeof m);
-    (void)miss_run(&m, &g, locked, 20);
+    (void)miss_run(&m, steady, 20);
     CHECK(m.stamp_us > 2500u && m.stamp_us < 3100u);
 
     /* the menu is open: nothing is judged */
     miss_case menu = weak;
     menu.menu = 1;
-    m.fields = m.missed = 0u;
-    o = miss_run(&m, &g, menu, 20);
+    o = miss_run(&m, menu, 20);
     CHECK(o.fields == 0u && o.missed == 0u);
 
     /* the VSYNCs move by 3 ms and nobody says so: the grid finds them again */
     memset(&m, 0, sizeof m);
-    (void)miss_run(&m, &g, locked, 10);
-    miss_case moved = locked;
+    (void)miss_run(&m, steady, 10);
+    miss_case moved = steady;
     moved.phase = 6300;
-    (void)miss_run(&m, &g, moved, 6);
+    (void)miss_run(&m, moved, 6);
     miss_case edge = moved;
     edge.late_share = 0.05; edge.late_us = 3800;                  /* they reach a VSYNC 6.3 ms after the push, not one 3.3 ms after */
-    m.fields = m.missed = 0u;
-    CHECK(miss_run(&m, &g, edge, 20).missed == 0u);
+    CHECK(miss_run(&m, edge, 20).missed == 0u);
 
     /* no VSYNC stamps at all, or a field without an end */
-    n3_miss none = { .period = 16683.333 };
+    n3_miss none = { .period = 16666.667 };
     for (int i = 1; i < 200; i++) n3_miss_push(&none, 1000000u + (uint64_t)i * 16683u, 996000u + (uint64_t)i * 16683u, 1);
     CHECK(none.fields == 0u && none.missed == 0u);
     n3_miss_push(&m, 5u, 0u, 1);
     CHECK(m.shown == -1);
 }
 
-static void test_give_up(void)
-{
-    miss_case locked = { .in_step = 1, .usual = 3300, .jitter = 900, .phase = 3300, .stamps_late_us = 3000 };
-    miss_case at60 = locked;
-    at60.in_step = 0;
-    n3_miss m = { 0 };
-    n3_give_up g = { 0 };
-
-    /* The weak signal of the logs: one window in five has 6 % of its pushes 2.5 ms late or more. Kept. */
-    (void)miss_run(&m, &g, at60, 20);
-    int gave = 0;
-    for (int i = 0; i < 60; i++) {
-        miss_case c = locked;
-        if (i % 5 == 0) { c.late_share = 0.08; c.late_us = 3000; }
-        gave += miss_run(&m, &g, c, 4).gave_up != 0;
-    }
-    CHECK(!gave);
-
-    /* 8 s in which every fourth push misses are no reason, 10 s are */
-    miss_case bad = locked;
-    bad.late_share = 0.25; bad.late_us = 4000;
-    miss_out o = miss_run(&m, &g, bad, 8.5);
-    CHECK(o.missed > 60u && !o.gave_up);
-    (void)miss_run(&m, &g, locked, 6);
-    o = miss_run(&m, &g, bad, 30);
-    printf("give up: %u of %u missed, in report %d\n", o.missed, o.fields, o.gave_up);
-    CHECK(o.gave_up >= 5 && o.gave_up <= 6 && o.why == N3_GIVE_UP_MISSED);
-
-    /* the same signal at 60 Hz: nothing to give back */
-    memset(&g, 0, sizeof g);
-    bad.in_step = 0;
-    CHECK(!miss_run(&m, &g, bad, 60).gave_up);
-
-    /* 7 in 100 are too few to give up, in every report */
-    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
-    miss_case few = locked;
-    few.late_share = 0.08; few.late_us = 4000;
-    o = miss_run(&m, &g, few, 200);
-    CHECK(o.missed * 100u > o.fields * 6u && o.missed * 100u < o.fields * 9u && !o.gave_up);
-
-    /* a signal that missed as much at 60 Hz before, for whatever reason, is no better there */
-    memset(&m, 0, sizeof m); memset(&g, 0, sizeof g);
-    bad.in_step = 1;
-    g.free_reports = 10u; g.free_fields = 1200u; g.free_missed = 200u;
-    o = miss_run(&m, &g, bad, 60);
-    CHECK(o.missed * 10u > o.fields && !o.gave_up);
-
-    /* so late that 60 Hz would miss them as well: whole refreshes */
-    memset(&g, 0, sizeof g);
-    bad.in_step = 1; bad.late_us = 16000;
-    o = miss_run(&m, &g, bad, 60);
-    CHECK(o.missed > 600u && !o.gave_up);
-
-    /* the camera drifts until the pushes come at the last moment */
-    memset(&g, 0, sizeof g);
-    miss_case creep = locked;
-    creep.creep = 40;
-    o = miss_run(&m, &g, creep, 120);
-    CHECK(o.gave_up >= 15 && o.why == N3_GIVE_UP_MISSED);
-
-    /* the decode thread runs out of its share in every report: only when it did not at 60 Hz */
-    miss_case drop = locked;
-    drop.drops = 1;
-    memset(&g, 0, sizeof g);
-    CHECK(!miss_run(&m, &g, drop, 40).gave_up);                     /* nothing seen at 60 Hz: no verdict */
-    (void)miss_run(&m, &g, at60, 14);
-    o = miss_run(&m, &g, drop, 40);
-    CHECK(o.gave_up == 5 && o.why == N3_GIVE_UP_DROPS);
-    memset(&g, 0, sizeof g);
-    at60.drops = 1;
-    (void)miss_run(&m, &g, at60, 14);
-    CHECK(!miss_run(&m, &g, drop, 40).gave_up);
-}
-
-/* A field pushed before its end: each refresh without a new one counts, and the usual time stays. */
-static void test_early_pushes(void)
-{
-    n3_miss m;
-    memset(&m, 0, sizeof m);
-    n3_miss_restart(&m, 16683.0);
-    m.usual = 4000;
-    uint64_t v = 1000000;
-    for (int i = 0; i < 60; i++, v += 16683) {
-        n3_miss_vsync(&m, v);
-        n3_miss_early(&m, v + 12000, v + 16683 + 7400);
-    }
-    CHECK(m.missed == 0 && m.fields >= 28 && m.usual == 4000 && !m.pushes);
-    /* one comes a whole refresh later: complete, with the next one early again and taking its place */
-    n3_miss_vsync(&m, v);
-    n3_miss_early(&m, v + 16000, v + 16683 + 7400);
-    CHECK(m.missed == 1);
-    v += 16683;
-    n3_miss_vsync(&m, v);
-    n3_miss_early(&m, v + 12000, v + 16683 + 7400);
-    CHECK(m.missed == 1 && m.usual == 4000);
-}
-
 int main(void)
 {
-    test_early_pushes();
     test_missed_refreshes();
-    test_give_up();
     test_vsync_wait();
     test_empty_window();
     test_known_percentiles();

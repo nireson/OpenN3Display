@@ -83,7 +83,7 @@ def test_race_push_is_gated_and_a_raced_surface_is_never_pushed_twice() -> None:
     skip = commit.index("if (!raced) {")
     assert skip < commit.index("if (g_dl.cap) {") < commit.index("rc = disp_push(disp_inst, plane, desc[slot]);")
     # the surface on VIDEO0 only ever takes rows of its own field
-    assert "g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot, with_rows);" in main
+    assert "g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot);" in main
     stage = _function(DISP, "try_prestage_yuv")
     assert "if (only_gen && (gen != only_gen || b != only_slot)) return 0;" in stage
     # dropped fields, replays and stale draws give the raced surface up before drawing elsewhere
@@ -94,7 +94,7 @@ def test_prestage_chunks_change_no_pixel_and_finish_on_all_cores() -> None:
     assert "#define PRESTAGE_CHUNK 64" in DISP
     stage = _function(DISP, "try_prestage_yuv")
     loop = stage[stage.index("while (y < upto) {"):stage.index("uint64_t dt = now_us() - t0;")]
-    assert "cubic_render_rows(" in loop and "y, y1, ov_fn, overlay);" in loop
+    assert "cubic_render_rows(" in loop and "y, y1, NULL, NULL);" in loop
     assert "!= commit0) break;" in loop
     assert "st->done_y = y;" in stage and "st->done_y = upto;" not in stage
 

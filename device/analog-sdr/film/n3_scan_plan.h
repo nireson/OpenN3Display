@@ -5,9 +5,7 @@
  * A surface goes to VIDEO0 with its blocks in the old colour. Each block is written in the new colour while the LCD is on its way
  * to it, a few rows at a time, every row the same time ahead of the scan. A row that the display has read by then shows the old
  * colour. Every refresh gets a new surface, so a block keeps its colour for as long as the time ahead stays the same.
- *
- * Row 0 is counted 33 lines (489 us) after the VSYNC here. early_scan() in n3_beam.h puts it at the VSYNC itself: a time ahead found
- * here is 489 us less there. */
+ * Row 0 is counted 33 lines (489 us) after the VSYNC (scan_at). */
 #ifndef N3_SCAN_PLAN_H
 #define N3_SCAN_PLAN_H
 #include "../n3_scan.h" /* the LCD's timing and the VSYNC's clock */

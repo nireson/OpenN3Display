@@ -42,7 +42,7 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
     # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC: 6), 8 strips only with the
     # exp_strips8 bench file since the parfor row-threshold fix (ANALOG_RESEARCH §40.2, tests/test_parfor_plan.py)
-    assert re.search(r"c\.n_strips\s*= g_strips8 \|\| \(g_race8 && fast\) \? CVBS_STRIPS_MAX : fast \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
+    assert re.search(r"c\.n_strips\s*= g_strips8 \|\| \(g_rows_ahead && fast\) \? CVBS_STRIPS_MAX : fast \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
@@ -298,7 +298,6 @@ typedef struct {
     int chroma_smooth, weak_adapt, rf_bw;
     const char *cmd_path;
 } input_ctl_t;
-static int old_latency = -1;
 static char sent[4096];
 static void send_analog_cmd(const char *path, const char *line)
 {
@@ -443,7 +442,7 @@ int main(void)
         if (!i) { first = ic; strcpy(want, sent); }
         CHECK(!memcmp(&ic, &first, sizeof ic) && !strcmp(sent, want));
         CHECK(ic.chroma_smooth == 1 && !ic.despike && !ic.mono_comb && !ic.weak_adapt && ic.show_osd);
-        CHECK(strstr(sent, "set-chroma-smooth 1\n") && strstr(sent, "set-low-latency 0\n"));
+        CHECK(strstr(sent, "set-chroma-smooth 1\n") && !strstr(sent, "low-latency"));
         save_analog_conf(&ic);
         f = fopen(ANALOG_CONF_PATH, "r");
         memset(text, 0, sizeof text);
@@ -451,14 +450,6 @@ int main(void)
         if (f) fclose(f);
         CHECK(!strstr(text, "low_latency") && strstr(text, "chroma_smooth=1\n") && strstr(text, "despike=0\n"));
     }
-    /* Only the bench file old_latency_mode brings the old modes back. */
-    for (int mode = -1; mode <= 2; mode++) {
-        old_latency = mode;
-        ic = fresh();
-        load_and_apply_analog_conf(&ic, 0, 0);
-        CHECK(strstr(sent, mode > 0 ? "set-low-latency 1\n" : "set-low-latency 0\n"));
-    }
-    old_latency = -1;
     /* A failed write, close or rename leaves the last good analog.conf and no .tmp behind. */
     for (int how = 0; how < 3; how++) {
         put("conf_v=3\nbrightness=5\n");

@@ -304,7 +304,6 @@ static int g_usb_2k_framing, g_spec_disabled, g_dual_fallback, g_dual_crashed, g
 static int g_rf_gain_idx = 12, g_dvr_want, g_cv_inited;
 static volatile u32 g_pa_prearm;
 static u32 g_rf_bw = 4u;
-static int g_low_latency;
 static int g_no_ant_iq, g_iq_dc = 1;  /* no file no_ant_iq; the CPU has FP16 */
 @CODE@
 
@@ -615,9 +614,8 @@ int main(void)
 {
     static const u32 set[] = { 0u, 2u, ANT_DUAL, ANT_QUAD };
     fd = 3; hook_alive = 1; caps = 0x1ffu; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
-    for (int low = 0; low < 2; low++)
     for (u32 bw = 4u; bw < 6u; bw++) for (u32 multi = 0u; multi < 2u; multi++) for (int fast = 0; fast < 2; fast++) {
-        g_low_latency = low; g_rf_bw = bw; g_bw5_multi = multi; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
+        g_rf_bw = bw; g_bw5_multi = multi; g_video_mode = fast; g_hook_caps = 0x1ffu; g_iq_dc = 1;
         for (int i = 0; i < 4; i++) {
             g_ant_set = cur_ant = set[i]; g_radio_new = 1; g_tune_quad4r = 0u;
             g_tune_quad4r = quad4r_wanted(); g_radio_new = 0; g_quad_pa_checked = 1;
@@ -635,8 +633,7 @@ int main(void)
     assert out[:4] == [ten, ten_fast] * 2                 # 10 MHz: the file changes nothing, fast mode is 2:1
     # 20 MHz: never the 2:1 decimator, which the hook refuses there, and never mask 0x0c
     assert out[4:8] == [one, one, four, four]
-    # Low Latency Mode changes no request: Quad stays Quad, at 10 MHz too
-    assert out[8:] == out[:8]
+    assert len(out) == 8
 
 
 def test_black_and_white_at_20_mhz_is_the_full_picture_without_colour(tmp_path: Path) -> None:

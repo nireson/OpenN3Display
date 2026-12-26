@@ -3310,6 +3310,8 @@ Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner
 
 ## 47. Low latency without a mode (step 1, 2026-12-24)
 
+**Removed since:** the way this section describes is no longer in the code (§50). Files, tests and switches named here are in the history.
+
 Branch `feat/always-ll`, on top of the first round of fixes (§46.4). Written before it had run on goggles; **the first runs were on 2026-12-25** `[LIVE]`: tethered, 10 and 20 MHz, one camera. Still open: a menu session, a picture that really breaks up, PAL. How it works, numbers and switches: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md). What to check: [AGENT_KT §7.2](AGENT_KT.md), item 12.
 
 The owner wants no separate mode. About 10 of the 32 ms from antenna to light in Off were the wait for an LCD out of step `[MODEL]`, and the LCD in step needs none of the other things the mode did to the picture.
@@ -3343,7 +3345,9 @@ Files, after the reviews: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `033e27b3
 
 ## 48. Early rows, fast lock and hardware replay joined (2026-12-25, PC only)
 
-Branch `feat/all`, on top of §47. **Nothing of it has run on goggles**, and no number here is measured on them. Each part is off without its bench file: `early_rows` (and `early_hold`), `fast_lock`, `hw_replay`. How they work: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md) and `n3_vdec.h`. What to check: [AGENT_KT §7.2](AGENT_KT.md), item 13.
+**Removed since:** early rows and `fast_lock` are no longer in the code; the hardware replay is (§50). Files, tests and switches named here are in the history.
+
+Branch `feat/all`, on top of §47. **Nothing of it has run on goggles**, and no number here is measured on them. Each part is off without its bench file: `early_rows` (and `early_hold`), `fast_lock`, `hw_replay`. How they work: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md) and `n3_vdec.h`. What to check: [AGENT_KT §7.2](AGENT_KT.md), item 14 (only the hardware replay is left).
 
 **The simulation** `[MODEL]`: the whole of `n3_analog_disp.c` and its LCD watcher, compiled for the PC, against a simulated receiver, display controller, `VIDEO0` queue, menu keys and disk. It knows for each refresh which field every row came from. The time for scaling, the time the disk needs and the jitter are assumptions, so it finds faults of order and timing between the parts, and does not predict latency, CPU load or what the panel does. It is a scratch program and not in git.
 
@@ -3434,3 +3438,23 @@ drawn just before the LCD reads it. Then the LCD can keep DJI's 60 Hz with any c
 **Drawing** takes about 9.5 µs a row on the goggles in earlier logs, the LCD 14.8 µs. With radio and decoder the thread took 66 % of the core and no row came after the scan `[LIVE]`. With a recording at the same time it is open.
 
 Files: `s2_sdr_daemon` `73877915`, `n3_analog_disp` `80ee13f5`. The launcher and the radio hooks are those of §47.
+
+## 50. The old screen timing code is gone (2026-12-26, PC only)
+
+Branch `feat/all`, on top of §49. Once rows ahead of the scan had passed near, weak and on film, everything that set the LCD's timing was removed, and all that needed it:
+
+- the LCD in step with the camera (`lcd_step`), its watcher process, the register writes, `fast_lock`, the marks for a crash, and the way back to 60 Hz (`--lcd-restore`, the launcher's `lcd_restore`);
+- the old modes (`old_latency_mode`, `set-low-latency`), Ultra and early rows (`early_rows`, `early_hold`);
+- the film tool that changed the timing (`n3_lcd_film`). `n3_scan_film` stays, it never did.
+
+**Nothing has to be given back on anyone's goggles:** no release up to v0.6.3 has any of this code, and the timing was volatile: a power cycle ends it.
+
+Left: rows ahead of the scan, and whole pictures at 60 Hz as its fallback. The bench file for whole pictures is now `no_rows_ahead` (was `no_lcd_step`). `exp_race` of v0.6.3 stays; it changes no timing and works only with that file.
+
+Three small things changed with it `[OFFLINE]`: whole pictures at NTSC still use six strips; the thread that stamps the VSYNCs raises its own priority at the first one (it was done from outside); a report no longer has `why=`, `phase_us=`, `drift_ppm=` and `lcd_changes=`, and `timing=stock60` is called `whole`.
+
+**Not run on goggles yet.** The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.
+
+**Tests `[OFFLINE]`:** all 87 test files: 1,702 passed, 3 skipped (`test_tail_workers.py` needs Linux; its two C programs compile for a Linux target, and the tail test ran on Windows with a stand-in for the futex call). An independent review compared the renderer, the receiver and the launcher with the build before, with and without the bench file, and found no fault. It found two gaps in the tests, closed since: `test_prestage.py` compares the rows that are scaled early with a picture drawn in one go, and `test_session_logs.py` has the rule for `missed=`.
+
+Files: `s2_sdr_daemon` `510bbd2f`, `n3_analog_disp` `4f5d74dc`, `n3_analog_launcher.sh` `ef6ab38b`. The radio hooks are those of §47.

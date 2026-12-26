@@ -75,10 +75,10 @@ static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p
 }
 
 /* vsync_wait_us= : the mean time from the end of a field to the VSYNC that shows it, without touching the display. lat_us=
- * ends at the push and does not contain the wait for the LCD after it: about 3 to 17 ms at 60 Hz, where the LCD drifts
+ * ends at the push and does not contain the wait for the LCD after it: about 3 to 17 ms, since the LCD drifts
  * against the camera. VIDEO0 gives a surface back just after the VSYNC that replaces it, so from push to that is the wait
- * for its own VSYNC, plus the time it stayed on the LCD, plus N3_RECYCLE_LATE_US (an estimate from runs of Ultra).
- *   pushed_sum, pushed_n: push minus end of the field, below 0 for a field sent early (Ultra)
+ * for its own VSYNC, plus the time it stayed on the LCD, plus N3_RECYCLE_LATE_US (an estimate from bench runs).
+ *   pushed_sum, pushed_n: push minus end of the field
  *   recyc_sum, recyc_n:   push to return; shown_us: from the last return of the window before to the last of this one
  * 0: not known, because other surfaces (a clip, the grey screen) were shown too. */
 #define N3_RECYCLE_LATE_US 200
@@ -94,10 +94,9 @@ static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t 
 
 /* missed= : refreshes that repeated the old picture because a push came later than usual. A field is due at the refresh its
  * push reaches with the usual time from the end of the field to the push; every refresh from there on that passes without a
- * new picture counts, once. So neither the picture that repeats every 17 s at 60 Hz counts, nor a field the receiver never
- * sent. With the LCD in step every field has a refresh of its own: there the field after the last one is due at the refresh
- * after its, also when the usual push itself comes at the last moment. A push reaches a refresh until N3_PUSH_LATCH_US before
- * its VSYNC.
+ * new picture counts, once. So neither the picture that repeats every 17 s with an NTSC camera counts, nor a field the receiver
+ * never sent. A push reaches a refresh until N3_PUSH_LATCH_US before its VSYNC. Whole pictures only: rows drawn ahead of the scan
+ * have counts of their own (n3_scan_out.h).
  *
  * The VSYNC stamps come up to some ms late while the renderer draws, never early: the grid follows an early one fast and a
  * late one slowly. When N3_MISS_LATE_RUN in a row were late the VSYNCs themselves have moved. */
@@ -105,21 +104,17 @@ static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t 
 #define N3_MISS_SURE 30u              /* VSYNCs and pushes before anything is counted */
 #define N3_MISS_LATE_US 500.0
 #define N3_MISS_LATE_RUN 180u
-#define N3_MISS_IN_STEP_US 16675.0    /* between the refresh times of 60 Hz, 16667, and of the LCD in step, 16683 */
-#define N3_MISS_NEXT_US 25000u        /* one field after the other, none left out between them */
 typedef struct {
-    double edge, period;              /* a VSYNC of the grid, and the refresh time of the LCD's timing now */
+    double edge, period;              /* a VSYNC of the grid, and the LCD's refresh time */
     uint32_t edges, late_run;         /* edges 0: no grid */
     int64_t refresh, shown;           /* the number of `edge`; that of the last push, below 0: not known */
     int usual;                        /* us from the end of a field to its push: the median */
     uint32_t pushes;                  /* that went into `usual` */
     uint32_t fields, missed;          /* judged, this report */
-    uint64_t late_us;                 /* how much later than usual all of them were, this report */
-    uint64_t ended;                   /* the last field pushed */
     uint32_t stamp_us;                /* the latest VSYNC stamp against the grid, this report */
 } n3_miss;
 
-/* The timing of the LCD changed, or its VSYNCs did: a new grid. */
+/* A new grid. */
 static inline void n3_miss_restart(n3_miss *m, double period)
 {
     m->period = period;
@@ -161,83 +156,15 @@ static inline void n3_miss_push(n3_miss *m, uint64_t pushed, uint64_t ended, int
 {
     if (!ended || pushed < ended || pushed - ended > 100000u) { m->shown = -1; return; }
     const int lag = (int)(pushed - ended);
-    const int next = m->shown >= 0 && m->period > N3_MISS_IN_STEP_US && ended - m->ended < N3_MISS_NEXT_US;
-    m->ended = ended;
     if (!m->pushes) m->usual = lag;
     m->usual += lag > m->usual + 10 ? 20 : lag < m->usual - 10 ? -20 : 0;
     if (m->pushes < N3_MISS_SURE) m->pushes++;
     if (!judge || m->edges < N3_MISS_SURE || m->pushes < N3_MISS_SURE) { m->shown = -1; return; }
     const int64_t due = n3_miss_refresh(m, (double)ended + m->usual), is = n3_miss_refresh(m, (double)pushed);
-    const int64_t from = next || m->shown >= due ? m->shown + 1 : due;
+    const int64_t from = m->shown >= due ? m->shown + 1 : due;
     if (is > from) m->missed += (uint32_t)(is - from);
     if (is > m->shown) m->shown = is;
-    if (lag > m->usual) m->late_us += (uint64_t)(lag - m->usual);
     m->fields++;
-}
-
-/* The same for a field that went out before it was complete (n3_beam.h). It says nothing about the usual time. */
-static inline void n3_miss_early(n3_miss *m, uint64_t pushed, uint64_t ended)
-{
-    if (!ended || ended - pushed > 100000u) { m->shown = -1; return; }
-    const int next = m->shown >= 0 && m->period > N3_MISS_IN_STEP_US && ended - m->ended < N3_MISS_NEXT_US;
-    m->ended = ended;
-    if (m->edges < N3_MISS_SURE) { m->shown = -1; return; }
-    const int64_t is = n3_miss_refresh(m, (double)pushed);
-    if (next) {
-        if (is > m->shown + 1) m->missed += (uint32_t)(is - m->shown - 1);
-        m->fields++;
-    }
-    if (is > m->shown) m->shown = is;
-}
-
-/* Give the LCD's 60 Hz back when the lock does harm. Cautious, since that costs a timing change and holds until the next
- * channel: only after N3_GIVE_UP_REPORTS reports in a row (10 s) with the LCD in step in which
- *   - every one missed 1 refresh in 20, all together 1 in 10, and twice what 60 Hz would miss: with the LCD drifting through
- *     the whole refresh, a push that is `late` us later than usual misses its own with the chance late / refresh time. What
- *     was counted at 60 Hz before must be lower by half too, when enough of it was seen; or
- *   - every one had the decode thread run out of its real-time share (rt_drops), and at 60 Hz it did so half as often at most. */
-#define N3_GIVE_UP_REPORTS 5u
-#define N3_GIVE_UP_FIELDS 60u         /* a report with fewer judged fields says nothing (menu, clip, no picture) */
-typedef struct {
-    uint32_t bad, dropping;           /* reports in a row */
-    uint32_t fields, missed, drops;   /* in them */
-    uint64_t late_us;
-    uint32_t free_reports, free_fields, free_missed, free_drops;   /* at 60 Hz, the newest count most */
-} n3_give_up;
-typedef enum { N3_KEEP, N3_GIVE_UP_MISSED, N3_GIVE_UP_DROPS } n3_verdict;
-
-/* With every report: `in_step` all the time since the last one, drops: rt_drops since then. Starts m's next report. */
-static inline n3_verdict n3_give_up_report(n3_give_up *g, n3_miss *m, int in_step, uint32_t drops)
-{
-    const uint32_t fields = m->fields, missed = m->missed;
-    const uint64_t late_us = m->late_us;
-    m->fields = m->missed = 0u;
-    m->late_us = 0u;
-    if (fields < N3_GIVE_UP_FIELDS) { g->bad = g->dropping = 0u; return N3_KEEP; }
-    if (!in_step) {
-        g->bad = g->dropping = 0u;
-        if (g->free_reports >= 60u) { g->free_reports /= 2u; g->free_fields /= 2u; g->free_missed /= 2u; g->free_drops /= 2u; }
-        g->free_reports++;
-        g->free_fields += fields;
-        g->free_missed += missed;
-        g->free_drops += drops;
-        return N3_KEEP;
-    }
-    if (!g->bad) { g->fields = g->missed = 0u; g->late_us = 0u; }
-    if (!g->dropping) g->drops = 0u;
-    g->bad = missed * 20u >= fields ? g->bad + 1u : 0u;
-    g->dropping = drops ? g->dropping + 1u : 0u;
-    g->fields += fields;
-    g->missed += missed;
-    g->late_us += late_us;
-    g->drops += drops;
-    const int seen = g->free_reports >= N3_GIVE_UP_REPORTS;
-    if (g->bad >= N3_GIVE_UP_REPORTS && g->missed * 10u >= g->fields &&
-        (double)g->missed >= 2.0 * (double)g->late_us / m->period &&
-        (!seen || (uint64_t)g->missed * g->free_fields >= 2u * (uint64_t)g->free_missed * g->fields)) return N3_GIVE_UP_MISSED;
-    if (g->dropping >= N3_GIVE_UP_REPORTS && seen &&
-        (uint64_t)g->drops * g->free_reports >= 2u * (uint64_t)g->free_drops * g->dropping) return N3_GIVE_UP_DROPS;
-    return N3_KEEP;
 }
 
 /* Receiver side: the slot's capture stamp. arr_us is when the field's last samples arrived (0 if unknown,

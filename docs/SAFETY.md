@@ -17,18 +17,10 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 
 ---
 
-### Display registers
+### LCD timing
 
-With a steady NTSC picture Analog changes the LCD timing through `/dev/mem` (`device/analog-sdr/n3_lcd_regs.h`): one page of the display controller (`0xf3480000`) and one of the panel's link (`0xf3502000`). Nothing else is mapped.
-
-- Only words the driver itself writes for a known timing, only between two pictures, and only if the link's version word and the whole current timing are ones measured on the N3. Otherwise the driver makes the change.
-- With the display off only the word that says so is read. The one exception is the way back to 60 Hz at the end of a session: it asks the driver, which may turn the display on. `[OFFLINE]`
-- Volatile: 60 Hz comes back with a PAL picture and when Analog ends, and always with a power cycle.
-- One writer at a time: a process of its own changes the timing and gives 60 Hz back when the renderer ends or is killed. If both were killed, `n3_analog_launcher.sh` runs the renderer's binary once with `--lcd-restore` (`n3_lcd_restore.h`) as part of the stop, or of the next start. It waits up to 5 s until no renderer and no such process is left, else it leaves the display alone, and it is given up after 3 s: DJI's UI comes back in any case, at the latest with 59.94 Hz until the next power cycle. After a normal session it only reads. An older renderer in `/vendor` does not know the option and is not asked. `[OFFLINE]`
-- A session that ended without a clean stop within a minute after a change keeps the next one at 60 Hz (`lcd_step_mark`). At most 40 changes a session. `[OFFLINE]`
-- If the panel takes the change badly, or two starts in a row find that mark, `lcd_step_off` in `/data/local/tmp/odji` keeps the LCD at 60 Hz. The first start after another version was installed removes it. `[OFFLINE]` For the bench, a file `no_lcd_step` there does the same for good.
-- With the bench file `fast_lock` the output stays off for up to 6 ms at such a change. This happens before the first picture or while there is none, never in front of a clip. If the LCD stays dark after it, the renderer ends the other process and asks the driver for 60 Hz. Not once on goggles: the film of `n3_lcd_film` comes first. `[OFFLINE]`
-- Measured on one N3. Details and what can go wrong: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+**Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs at DJI's 60 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
+an unreleased build did, and about 1 change in 100 left the panel's link failing, which hangs the goggles after some three minutes ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)).
 
 ## Atomic `/vendor` Push Protocol & Built-In Safety Guards
 

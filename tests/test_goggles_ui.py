@@ -252,7 +252,7 @@ def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
     assert "draw_osd_banner(" not in disp and "draw_text(" not in disp
     assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 5  # test picture, start-up, clip, no picture, live
     calls = re.findall(r"render_nv12\(([^;]*)\);", live)
-    assert len(calls) == 7 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui, .under = " in live
+    assert len(calls) == 7 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui" in live
     assert "ui_compose(out, y, chroma, overlay->ui);" in _function(disp, "compose_live_row")
 
 
