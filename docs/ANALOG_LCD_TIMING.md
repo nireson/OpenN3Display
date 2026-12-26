@@ -5,7 +5,7 @@ How Analog keeps its delay short, why, the limits, and what was measured. One Go
 NTSC cameras, 20 to 26 December 2026, unless a line says otherwise. **Live PAL video was never tested.**
 
 **There is no Low Latency Mode, and nothing changes the LCD's timing.** The LCD runs at DJI's 60 Hz from start to end, and each row is drawn just before the LCD reads it. `[LIVE]` on 2026-12-26, one unit and one NTSC
-camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). A picture that breaks up, the menu, clips and recording are still open. The build of today, without the code of the ways before, has not run on goggles.
+camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). A picture that breaks up, the menu, clips and recording are still open. The build without the code that changed the LCD's timing passed near on the same day, 5 minutes (§50); weak signal and film were with the build before it.
 
 What came before it was never in a release: the LCD set to the camera's 59.94 Hz, with the modes Standard and Ultra, early rows and `fast_lock`. It was taken out on 2026-12-26 ([why](#removed-the-lcd-in-step-with-the-camera)). The full text about it is in the history of this file, commit `c073040`.
 
