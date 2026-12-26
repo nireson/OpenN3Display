@@ -3455,7 +3455,19 @@ Three small things changed with it `[OFFLINE]`: whole pictures at NTSC still use
 
 **Near the transmitter `[LIVE]`, 2026-12-26:** 5 minutes, QUAD at 10 MHz, guarded, camera still, -20 dB. As in §49: 18,151 pictures, 0 with late rows, 19 shown twice (3.8 a minute), 0 rows after the scan, 59.9 shown a second (lowest 59.4), sync 99.7 %, nothing lost, 42 °C. End of a field to its VSYNC -1.2 ms on average, both threads 65 % of the core. The stop took 11.8 s and DJI's side came back.
 
-**Not run with this build:** weak signal, film, whole pictures (`no_rows_ahead`), and the menu, another channel, transmitter off and on, recording, 20 MHz, PAL. The change to whole pictures because of late rows has never happened on goggles. The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.
+**Everyday use `[LIVE]`, the same day and place, over USB:**
+
+| | Result |
+| --- | --- |
+| Transmitter off, 7 s and 69 s | rows ahead at once and 1 s after the picture; one picture with late rows, at the first switch off |
+| Menu open for 27 s | whole pictures meanwhile, rows ahead in the next report after it |
+| A1 to A2 and back | sync lost on A2, rows ahead again with the picture |
+| 20 MHz, QUAD, 45 s | 59.9 shown a second (lowest 59.2), sync 99.9 %, nothing lost, 1 picture with late rows |
+| 20 MHz, DUAL, 45 s | 59.9 shown (lowest 59.5), sync 100 %, nothing lost, 0 late |
+
+**Open `[LIVE]`:** once in the 10 MHz session with the menu and the channels, about 95 s in, with a steady picture, the drawing was overtaken: 76 rows of one refresh showed an older picture. In §49's film session the same happened once with 364 rows, in the seconds when DJI's UI attached. The log has no cause for the first. Not in the other sessions of the day. To watch in the next runs.
+
+**Not run with this build:** a picture that breaks up (a hand on the antenna was not enough at -20 dB), weak signal, film, whole pictures (`no_rows_ahead`) for longer, recording and replay (the USB cable hands the SD card to the PC, so they need a session from the menu without the cable), PAL. The change to whole pictures because of late rows has never happened on goggles. The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.
 
 **Tests `[OFFLINE]`:** all 87 test files: 1,702 passed, 3 skipped (`test_tail_workers.py` needs Linux; its two C programs compile for a Linux target, and the tail test ran on Windows with a stand-in for the futex call). An independent review compared the renderer, the receiver and the launcher with the build before, with and without the bench file, and found no fault. It found two gaps in the tests, closed since: `test_prestage.py` compares the rows that are scaled early with a picture drawn in one go, and `test_session_logs.py` has the rule for `missed=`.
 

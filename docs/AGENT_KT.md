@@ -352,7 +352,10 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [x] (2026-12-26) **5 minutes near with whole pictures** (`no_lcd_step` then, `no_rows_ahead` now)**:** the same build with whole pictures, to compare `missed`, `load`, `rt_drops`, `dec_us`, temperature.
    - [x] (2026-12-26, -59 dB) **5 minutes weak, no file, then with whole pictures:** the picture must not be worse, `rt_drops` not up. Whether the change to whole pictures comes too often.
    - [x] (2026-12-26, 120) **Film at 120 or 240 pictures a second while the camera turns quickly:** no line where two pictures meet, also in the first 60 and the last 132 rows, no jump. Every film from its first second.
-   - [ ] **The thread's start and stop:** menu open and closed ten times, another channel, transmitter off for 2 s, a clip, a recording: the picture always comes back, no old picture, no stop.
+   - [x] (2026-12-26) **The thread's start and stop:** menu, another channel and back, transmitter off for 7 s and 69 s: the picture always came back, no stop (ANALOG_RESEARCH §50).
+   - [ ] The same with a clip and a recording, in a session from the menu **without the USB cable** (it hands the SD card to the PC), and with a picture that breaks up.
+   - [ ] **Rows overtaken by the LCD:** `behind_rows` was 76 once in a steady session, cause unknown (ANALOG_RESEARCH §50). Look for it in every log.
+   - [x] (2026-12-26) **20 MHz, 45 s each:** QUAD and DUAL, nothing lost.
    - [ ] **Heaviest load:** Quad at 20 MHz with Chroma smooth, Streak filter and ADAPTIVE: `rt_drops` must not rise.
    - [ ] **Recording** near and at -55 dB, 3 minutes, menu closed and open, MP4 to the SD card: `lost=0`, shown frames at least 59, share of `halved`. Then AVI. Whole pictures lost 16 % of a clip before the repair (§46.4).
    - [ ] **DJI's side turns the display off** (loss of the guard, suspend, a crash of its UI): the picture comes back, or the session ends.
