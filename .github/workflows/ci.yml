@@ -51,7 +51,7 @@ jobs:
           # The VIDEO0 receiver's framing loop over real loopback sockets.
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
           # Threads of the decoder and the renderer (pthreads, futexes, ThreadSanitizer): skipped on Windows.
-          pytest -v -rs tests/test_iq_need_cut.py tests/test_tail_workers.py
+          pytest -v -rs tests/test_iq_need_cut.py tests/test_tail_workers.py tests/test_log_pipe.py
 
   manifests:
     runs-on: ubuntu-latest

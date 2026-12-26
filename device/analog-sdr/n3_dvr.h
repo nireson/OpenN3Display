@@ -102,6 +102,9 @@ static void browse(void) {
     }
     qsort(clips, clip_count, sizeof clips[0], clip_order);
 }
+#ifndef SPAWN_ACTIONS /* n3_log_pipe.h: where the new process writes its log */
+#define SPAWN_ACTIONS NULL
+#endif
 /* ---- DVR service thread (audit P1-8) ----
  * Directory scans on the SD card, opening a clip (up to ~1 MiB of moov) and
  * posix_spawn of the MP4 worker can each block for tens or hundreds of ms.
@@ -140,7 +143,7 @@ static void svc_spawn(void) {
     char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, NULL};
     extern char **environ;
     pid_t pid = 0;
-    svc.spawn_pid = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ) ? 0 : pid;
+    svc.spawn_pid = posix_spawn(&pid, "/proc/self/exe", SPAWN_ACTIONS, NULL, args, environ) ? 0 : pid;
 }
 /* A thread started by the real-time display thread inherits its class and its core. */
 static void background_thread(void) {

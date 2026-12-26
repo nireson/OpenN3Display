@@ -255,6 +255,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
     return vaddq_u8(vrshrn_high_n_u16(vrshrn_n_u16(lo, 8), hi, 8), vdupq_n_u8(offset));
 }
 
+#include "n3_log_pipe.h"
 #include "n3_shm.h"
 #include "n3_overlay_yuv.h"
 #include "n3_ui_draw.h"
@@ -2064,6 +2065,7 @@ int main(int argc, char **argv)
     devs[1] = (duss_hal_dev_desc_t){ "/dev/dji_display", attach_disp, detach_disp, NULL };
     devs[2] = (duss_hal_dev_desc_t){ NULL, NULL, NULL, NULL };
 
+    log_pipe_start(); /* DJI's threads write to the log from here on */
     int rc = hal_init(devs);
     if (rc != 0) { fprintf(stderr, "hal_init ret=%d\n", rc); _exit(1); }
 
@@ -2605,7 +2607,8 @@ report:;
             g_dl_wait_us = 0;
             char missed_text[12] = "na";
             if (miss.fields) snprintf(missed_text, sizeof missed_text, "%u", (unsigned)miss.missed);
-            char rows_text[320] = "";
+            char rows_text[400] = "", log_text[24] = "";
+            if (log_pipe.on) snprintf(log_text, sizeof log_text, " log_us=%u", __atomic_exchange_n(&log_pipe.worst_us, 0u, __ATOMIC_RELAXED));
             scan_counts rows = {0};
             if (scan_there) scan_say(&rows, now - t_report, rows_text, sizeof rows_text, wait_text, sizeof wait_text);
             if (scan_report(&scan_whole, rows.pictures, rows.late, now))
@@ -2616,14 +2619,14 @@ report:;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
                             " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n"
                             /* one write for both lines: a write to /data can wait for the disk */
-                            "state: timing=%s missed=%s vsync_wait_us=%s vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s\n",
+                            "state: timing=%s missed=%s vsync_wait_us=%s vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
                     (unsigned)restage_n, dl, vs,
                     scan_runs ? "rows" : "whole", missed_text,
                     wait_text, (unsigned)miss.stamp_us, (unsigned)g_lat.p99, k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta),
-                    (unsigned)((load_to - load_from) * 100u / (now - t_report)), rows_text);
+                    (unsigned)((load_to - load_from) * 100u / (now - t_report)), rows_text, log_text);
             load_from = load_to;
             restage_n = 0;
             miss.fields = miss.missed = miss.stamp_us = 0;

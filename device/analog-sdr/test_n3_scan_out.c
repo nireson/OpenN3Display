@@ -47,6 +47,7 @@ typedef struct {
     double stamp_late;       /* one VSYNC stamp in 20 comes up to so much later than the 100 us all may have */
     double slow_strip;       /* one strip in 200 takes up to so much longer */
     double stall;            /* one block in 2000 takes up to so much longer: another thread had the core */
+    double hang;             /* one block in 5000 takes so much longer: until the receiver has used the fields again */
     double row_us;           /* to draw a row */
     int lost;                /* one field in so many breaks off in the middle, */
     int gap;                 /* and so many after it do not come at all */
@@ -124,6 +125,7 @@ static struct {
     int refreshes, repeats, mixed, skipped;
     long wild; /* rows */
     double sum, most;
+    double drew; /* the longest a block took */
     uint32_t last;
 } R;
 static void refresh_over(void)
@@ -202,7 +204,10 @@ static void rows_drawn(const cubic_geometry *g, cubic_rows *c, const uint8_t *sr
     if (k == on && T > V + scan_at(DISP_H) && !S.too_slow) FAIL("draws on a surface that was shown");
     if (S.real) cubic_render_rows(g, c, src, pitch, dst, stride, y0, y1, fn, ov);
     const uint32_t gen = mem.slot[s].gen;
-    go(T + (y1 - y0) * S.row_us * (0.9 + 0.2 * noise()) + (S.stall > 0 && noise() < 0.0005 ? noise() * S.stall : 0));
+    const double began = T;
+    static int blocks;
+    go(T + (y1 - y0) * S.row_us * (0.9 + 0.2 * noise()) + (S.stall > 0 && noise() < 0.0005 ? noise() * S.stall : 0) + (S.hang > 0 && ++blocks % 5000 == 0 ? S.hang : 0));
+    if (T - began > R.drew) R.drew = T - began;
     for (int y = y0; y < y1; y++) tag[k][y] = gen;
 }
 #define cubic_render_rows rows_drawn
@@ -319,7 +324,8 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
     CHECK(!s.too_slow && !s.no_recycle && !gave_up);
     CHECK(R.refreshes > 55 * (s.seconds - 8));
     if (R.wild / secs > s.wild) FAIL("%.1f rows a second are older than the last field", R.wild / secs);
-    if (!s.stall && scan.count.behind) FAIL("%u rows were drawn behind the scan", scan.count.behind);
+    if (scan.count.slow[SCAN_IN_DRAW] + 1 < R.drew) FAIL("a block took %.0f us, the report says %u", R.drew, scan.count.slow[SCAN_IN_DRAW]);
+    if (!s.stall && !s.hang && scan.count.behind) FAIL("%u rows were drawn behind the scan", scan.count.behind);
     if (100.0 * (R.refreshes - R.repeats) / R.refreshes < least_pct_new) FAIL("%d of %d refreshes repeat", R.repeats, R.refreshes);
     if (R.sum / R.refreshes / 1000 > mean_ms) FAIL("the mean is above %.1f ms", mean_ms);
     if (R.most / 1000 > most_ms) FAIL("the worst is above %.1f ms", most_ms);
@@ -402,7 +408,7 @@ int main(int argc, char **argv)
         rules();
     }
     int n = 0;
-#define LAST 24 /* this one ends the program */
+#define LAST 25 /* this one ends the program */
 #define PLAY(...) do { if (++n == which || (which < 0 && n < LAST)) play(__VA_ARGS__); } while (0)
     PLAY((setup){ "pictures", ntsc, .seconds = 7.5, .row_us = 9.5, .real = 1 }, 99, 27, 27, 0);
     PLAY((setup){ "NTSC", ntsc, .seconds = 45, .row_us = 9.5 }, 99.8, 17.5, 26.5, 0);
@@ -427,6 +433,7 @@ int main(int argc, char **argv)
     PLAY((setup){ "60.00, another phase", SCAN_PERIOD_US, .seconds = 30, .row_us = 9.5, .phase = 11000 }, 99.6, 20, 30, 0);
     PLAY((setup){ "60.00, another phase", SCAN_PERIOD_US, .seconds = 30, .row_us = 9.5, .phase = 14000 }, 99.6, 20, 30, 0);
     PLAY((setup){ "60.00, the next field not begun", SCAN_PERIOD_US, .seconds = 30, .row_us = 9.5, .phase = 4200 }, 99.6, 11, 25, 0);
+    PLAY((setup){ "NTSC, a block hangs", ntsc, .seconds = 60, .row_us = 9.5, .hang = 60000, .wild = 1e9 }, 90, 40, 300, 9);
     PLAY((setup){ "VIDEO0 gives nothing back", ntsc, .seconds = 15, .row_us = 9.5, .no_recycle = 600 }, 0, 99, 999, 99);
     return 0;
 }

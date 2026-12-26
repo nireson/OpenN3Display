@@ -162,7 +162,7 @@ def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
 def test_the_state_line() -> None:
     """state: one line a report."""
     keys = ("timing=%s missed=%s vsync_wait_us=%s "
-            "vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s")
+            "vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s%s")
     assert f'"state: {keys}\\n"' in DISP and 'scan_runs ? "rows" : "whole", missed_text,' in DISP
     assert "if (!rc) field_pushed(pushed, sts);" in DISP
     # missed= counts pictures with sync only, of NTSC's size. Noise has fields too.

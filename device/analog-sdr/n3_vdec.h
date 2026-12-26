@@ -545,6 +545,9 @@ static int vdec_ready(uint64_t until) {
         vdec_fail(got < 0 ? "did not open in time" : !got ? "process ended" : "frames", 0);
     return 0;
 }
+#ifndef SPAWN_ACTIONS /* n3_log_pipe.h: where the new process writes its log */
+#define SPAWN_ACTIONS NULL
+#endif
 /* Starts the process and waits until it can decode. On the clip service's thread. */
 static int vdec_start(void) {
     const uint64_t from = vdec_now();
@@ -564,7 +567,7 @@ static int vdec_start(void) {
     char *args[] = {"n3_vdec", "--vdec", fd, NULL};
     extern char **environ;
     (void)fcntl(ends[1], F_SETFD, 0);
-    const int rc = posix_spawn(&vdec.pid, "/proc/self/exe", NULL, NULL, args, environ);
+    const int rc = posix_spawn(&vdec.pid, "/proc/self/exe", SPAWN_ACTIONS, NULL, args, environ);
     close(ends[1]);
     vdec.fd = ends[0];
     if (rc) {

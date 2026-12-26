@@ -173,6 +173,8 @@ Not with `no_rows_ahead`. With `timing=rows` `lat_us` is 0/0: a picture is hande
 | `close=` | pushes that ended under 1.25 ms before their VSYNC: they may have missed it |
 | `behind_rows=` | rows drawn after the scan had begun them. Has to be 0 |
 | `need_us=`, `extra_us=` | how much later than the scan's own pace a field comes in; the reserve added after late rows |
+| `slow_us=` | the longest standstill of the drawing thread, µs: in a push / drawing a block / beyond the longest wait it asked for (up to 4 ms late after the receiver woke it is not seen) / for the main loop's lock |
+| `log_us=` | the longest write to the log file, µs, on its own thread. Missing with the bench file `log_direct` |
 | `rows_load=` | the drawing thread, in % of one core. `load=` is the main loop on the same core, without it |
 | `clock_late_us=`, `clock_lost=` | how late the VSYNC stamps are, mean and most; how often their clock began anew |
 

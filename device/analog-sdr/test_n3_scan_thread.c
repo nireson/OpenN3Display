@@ -133,12 +133,17 @@ int main(void)
         scan_counts got;
         char text[320] = "", wait[16] = "na";
         o.clock.late_most = 5000;
+        for (int i = 0; i < SCAN_STEPS; i++) o.count.slow[i] = (uint32_t)i + 1u;
         scan_share(&o);
+        o.count.slow[0] = 4;
         o.clock.late_most = o.clock.late_sum = 60;
         o.clock.late_n = 1;
         scan_share(&o);
         scan_say(&got, 2000000, text, sizeof text, wait, sizeof wait);
         if (!strstr(text, "clock_late_us=60/5000 ") || o.clock.late_n || o.clock.late_most > 0) FAIL("%s", text);
+        if (!strstr(text, "slow_us=4/2/3/4")) FAIL("%s", text);
+        scan_say(&got, 2000000, text, sizeof text, wait, sizeof wait);
+        if (!strstr(text, "slow_us=0/0/0/0")) FAIL("%s", text);
     }
     pthread_create(&a, NULL, display, NULL);
     pthread_create(&b, NULL, receiver, NULL);

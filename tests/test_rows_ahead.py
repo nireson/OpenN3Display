@@ -46,7 +46,7 @@ def _play(exe: Path, cases: range | list[int]) -> str:
 
 def test_every_camera_against_the_lcd(tmp_path: Path) -> None:
     """0: the clock and the rules alone; the last one: VIDEO0 keeps every surface, and the program has to end as next_surface() does."""
-    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 24
+    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 25
     exe = _build(tmp_path)
     assert _play(exe, range(CASES)) == ""
     assert "VIDEO0 frame recycle timeout" in _play(exe, [CASES])
@@ -85,10 +85,11 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
     ("    if (now <= v + scan_at(y)) return y;\n", "    return y;\n", 11, "NTSC, drawing stalls"),                        # goes on behind the scan
     ("o->cur.late || o->cur.behind;", "o->cur.late;", 16, "drawing slower than the LCD"),                                # nobody notices
     ("        if (active.gen == o->blame) scan_went(&o->feed, 1);\n", "        scan_went(&o->feed, 1);\n", 15, "NTSC, fades"), # more reserve for a fade
+    ("                scan_took(&o->count, SCAN_IN_DRAW, (double)now_us() - now); /* it stood still until both fields were gone */\n", "", 24, "NTSC, a block hangs"),
     ("        cubic_cache_reset(&o->cache);\n        scan_take_ui(o);\n", "        scan_take_ui(o);\n", 1, "pictures"),
     ("if (to > y + SCAN_BLOCK) to = y + SCAN_BLOCK;", "if (to > y + SCAN_BLOCK) to = y + 2 * SCAN_BLOCK, y += 2;", 1, "pictures"),
 ], ids=["spare", "slack", "need", "one_a_refresh", "latch", "order", "stamps", "on_time_again", "never_early", "catch_up", "catch_up_slowly", "not_begun", "on_time_between", "jump",
-        "too_slow", "fades", "cache", "rows"])
+        "too_slow", "fades", "hang", "cache", "rows"])
 def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str, case: int, name: str) -> None:
     assert RULES.count(good) + OUT.count(good) == 1, good
     assert f"FAIL {name}: " in _play(_build(tmp_path, RULES.replace(good, bad), OUT.replace(good, bad)), [case])

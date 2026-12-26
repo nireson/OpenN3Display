@@ -20,6 +20,10 @@ typedef struct {
     double v;                /* the VSYNC that starts it */
 } scan_picture;
 
+/* Where the thread can stand still, us at the longest: in the push; drawing a block; after the longest wait it asked for (so up to
+ * SCAN_LOOK_US late after the receiver woke it is not seen); for the main loop's lock. */
+enum { SCAN_IN_PUSH, SCAN_IN_DRAW, SCAN_IN_WAKE, SCAN_IN_LOCK, SCAN_STEPS };
+
 /* Since the last report. */
 typedef struct {
     uint32_t pictures, late; /* out; with rows of the picture before, or drawn too late */
@@ -30,6 +34,7 @@ typedef struct {
     uint64_t busy_us;        /* the thread's own time on the core */
     int64_t wait_sum;        /* from the end of a field to the VSYNC that starts it, below 0: the VSYNC came first */
     uint32_t wait_n;
+    uint32_t slow[SCAN_STEPS];
 } scan_counts;
 
 typedef struct {
@@ -64,6 +69,11 @@ static struct {
     ui_list list;
     int status_line, fresh;
 } scan_ui = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static void scan_took(scan_counts *c, int step, double us)
+{
+    if (us > c->slow[step]) c->slow[step] = (uint32_t)us;
+}
 
 static scan_source scan_open(const sdr_shm3_t *shm, uint32_t slot)
 {
@@ -188,11 +198,14 @@ static int scan_push(scan_out *o, const sdr_shm3_t *shm, const scan_source *acti
         o->again = (scan_again){0};
     }
     __atomic_store_n(&submitted[surface], seq + 1u, __ATOMIC_RELEASE);
+    const double from = (double)now_us();
     if (disp_push_counted(scan_inst, scan_plane, desc[surface])) {
         fprintf(stderr, "VIDEO0 push failed\n");
         _exit(1);
     }
-    if ((double)now_us() > v - SCAN_LATCH_US) o->count.close++;
+    const double out = (double)now_us();
+    scan_took(&o->count, SCAN_IN_PUSH, out - from);
+    if (out > v - SCAN_LATCH_US) o->count.close++;
     o->seq = seq + 1u;
     o->next = (scan_picture){ .from = *s, .surface = surface, .v = v };
     if (s != active && active->h == s->h && active->stride == s->stride && !((active->fmt ^ s->fmt) & ~SHM3_FMT_PARITY)) o->next.old = *active;
@@ -266,6 +279,7 @@ static int scan_turn(scan_out *o, const sdr_shm3_t *shm, int want)
             p->late = p->on_old = 1;
             to = scan_draw(o, shm, &p->old, p->y, dst, &o->cache_old);
             if (to <= p->y && (gone || now > p->v + 2 * SCAN_PERIOD_US)) { /* there is nothing to draw */
+                scan_took(&o->count, SCAN_IN_DRAW, (double)now_us() - now); /* it stood still until both fields were gone */
                 o->count.behind += (uint32_t)(DISP_H - p->y);
                 p->behind = 1;
                 scan_finish(o);
@@ -276,6 +290,7 @@ static int scan_turn(scan_out *o, const sdr_shm3_t *shm, int want)
         }
         if (to > p->y) {
             const double at = (double)now_us();
+            scan_took(&o->count, SCAN_IN_DRAW, at - now);
             for (int y = p->y; y < to; ++y) if (at > p->v + scan_at(y)) {
                 o->count.behind++;
                 p->behind = 1;
@@ -315,6 +330,7 @@ static void scan_add(scan_counts *to, const scan_counts *c)
     to->busy_us += c->busy_us;
     to->wait_sum += c->wait_sum;
     to->wait_n += c->wait_n;
+    for (int i = 0; i < SCAN_STEPS; i++) scan_took(to, i, c->slow[i]);
 }
 
 #ifndef SCAN_NO_THREAD
@@ -378,7 +394,9 @@ static void *scan_thread(void *arg)
     const sdr_shm3_t *shm = NULL;
     for (;;) {
         scan_follow(o);
+        const uint64_t asked = now_us();
         pthread_mutex_lock(&scan_ctl.lock);
+        scan_took(&o->count, SCAN_IN_LOCK, (double)(now_us() - asked));
         if (!scan_ctl.running) {
             if (scan_ctl.want) {
                 shm = scan_ctl.shm;
@@ -408,7 +426,9 @@ static void *scan_thread(void *arg)
         } else if (wait > 0) {
             if (o->count.pictures || o->count.held) scan_share(o);
             const struct timespec ts = { 0, (long)wait * 1000 };
+            const uint64_t asleep = now_us();
             syscall(SYS_futex, (uint32_t *)&shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
+            scan_took(&o->count, SCAN_IN_WAKE, (double)(now_us() - asleep) - wait);
         }
     }
     return NULL;
@@ -465,11 +485,12 @@ static void scan_say(scan_counts *c, uint64_t window_us, char *text, size_t size
     pthread_mutex_lock(&scan_ctl.lock);
     *c = scan_ctl.count;
     scan_ctl.count = (scan_counts){0};
-    snprintf(text, size, " rows=%s pictures=%u rows_late=%u held=%u left_out=%u close=%u behind_rows=%u need_us=%d extra_us=%d clock_late_us=%d/%d clock_lost=%d rows_load=%u%%",
+    snprintf(text, size, " rows=%s pictures=%u rows_late=%u held=%u left_out=%u close=%u behind_rows=%u need_us=%d extra_us=%d clock_late_us=%d/%d clock_lost=%d rows_load=%u%% slow_us=%u/%u/%u/%u",
              scan_runs ? "ahead" : __atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE) ? "whole" : "no_clock", c->pictures, c->late, c->held,
              c->left_out, c->close, c->behind, scan_ctl.need_us, scan_ctl.extra_us,
              scan_ctl.late_n ? (int)(scan_ctl.late_sum / scan_ctl.late_n) : 0, (int)scan_ctl.late_most, scan_ctl.lost,
-             (unsigned)(c->busy_us * 100u / (window_us ? window_us : 1u)));
+             (unsigned)(c->busy_us * 100u / (window_us ? window_us : 1u)),
+             c->slow[SCAN_IN_PUSH], c->slow[SCAN_IN_DRAW], c->slow[SCAN_IN_WAKE], c->slow[SCAN_IN_LOCK]);
     scan_ctl.late_sum = scan_ctl.late_most = 0;
     scan_ctl.late_n = 0;
     pthread_mutex_unlock(&scan_ctl.lock);
