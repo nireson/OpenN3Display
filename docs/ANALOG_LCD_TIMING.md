@@ -406,7 +406,17 @@ with 2 ms, 0 of 12 with 4 ms and 2 of 12 with 6 ms.
 
 `n3_scan_film` answers another question, and leaves the LCD's timing alone: how late may a row still be written into the surface that the LCD is drawing? Rows written just ahead of the scan would need no change of the LCD's timing at all.
 Each refresh gets a new surface, and eight blocks in it get their new colour 12, 8, 4, 3, 2, 1.5, 1, 0.5, 0 and -1 ms ahead of the scan (the number in the picture). White and red blocks were in time, black and grey ones too late; -1 ms has to be
-black. The film shows how far ahead of its scan the display reads. `[OFFLINE]`: it ran only on simulated displays.
+black. The film shows how far ahead of its scan the display reads.
+
+`[LIVE]` on the bench, 2026-12-26, one run at DJI's 60 Hz, filmed at 120 pictures a second: all blocks were in time from 12 down to 0.5 ms, and all were too late at 0 and -1 ms, in both rounds and in every picture between the changes. The rows were in memory 476 to 501 µs ahead
+at 0.5 ms and -32 to 1 µs at 0; the log counts no disturbance. So `VIDEO0` reads the surface itself, row by row with the scan, no earlier than about 13 µs + 14.8 µs a row after the VSYNC callback. A row written after the push is shown in the same refresh.
+
+What this run does not show:
+
+- The times count from the VSYNC callback plus 33 lines (489 µs). A constant offset of the callback stays hidden; a renderer on the same callback has the same offset. `early_scan()` puts row 0 at the callback, so 2 ms here are 1.51 ms there.
+- Only rows 60 to 947 were tested, not the first 60 and the last 132. At 2 and 1.5 ms the first block cannot be shown.
+- `VIDEO0` was alone: no radio, decoder, second plane or recording, and 0.2 MB of new rows a refresh, not 3.1 MB. The reserve that the renderer needs has to be measured in the renderer.
+- It shows which rows were read, not when the LCD lights them. No delay was measured.
 
 ```powershell
 adb push build/n3_scan_film /data/local/tmp/odji/
