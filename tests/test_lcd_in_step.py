@@ -44,7 +44,7 @@ static int bad;
 typedef enum { N3_LCD_LOCKED, N3_LCD_WAITS, N3_LCD_MISSED, N3_LCD_OVERLOAD } n3_lcd_why_t;
 typedef struct { int locked; n3_lcd_why_t why; int phase_us, drift_ppm, drift_known; unsigned changes; uint64_t since_us; } n3_lcd_info;
 static n3_lcd_info lcd;
-static int gave_up = -1, ready, passed_on;
+static int gave_up = -1, ready, passed_on, scan_runs;
 static uint64_t now;
 static uint64_t now_us(void) { return now; }
 static void n3_lcd_say(n3_lcd_info *o) { *o = lcd; }
@@ -278,7 +278,7 @@ int main(void)
 def test_the_lcd_step_is_decided_once_at_start() -> None:
     main = DISP[DISP.index("\nint main("):]
     start = main.index("old_latency = old_latency_read();")
-    assert "const int lcd_step = old_latency != 0 && access(NO_LCD_STEP_PATH, F_OK) != 0;" in main
+    assert "const int lcd_step = old_latency != 0 && !plain && (old_latency > 0 || in_step);" in main   # test_rows_ahead.py
     assert start < main.index("n3_lcd_start(lcd_step);") < main.index("load_and_apply_analog_conf(&ic")
     assert len(re.findall(r"\bold_latency = ", DISP)) == 2                    # its -1, and the start
     # Off's cubic scaler, unless the file asks for the old Standard or Ultra; early rows only for the old Ultra

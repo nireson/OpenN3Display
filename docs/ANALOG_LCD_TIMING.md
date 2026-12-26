@@ -22,7 +22,45 @@ Read the numbers with these boundaries in mind:
 - Results of different sessions were not paired. Compare two schedules against the signal's own field clock: the last
   samples of a field arrive in USB packets about 1 ms apart, so the arrival time itself moves by ±0.6 ms.
 
-## What runs
+**Since 2026-12-26 a start draws the rows just ahead of the scan, and the LCD stays at DJI's 60 Hz** ([next section](#rows-ahead-of-the-scan-the-normal-way)).
+`[MODEL]` only: it has not run on goggles as a whole. Everything after that section describes the way before it, whole pictures with the LCD
+in step, which a bench file `lcd_step` still starts. It goes once the new way has passed on goggles.
+
+## Rows ahead of the scan, the normal way
+
+**Why.** Waiting for whole pictures costs a pilot the most: a field was drawn only when it was complete, and then waited for the next refresh. Putting the LCD
+in step with the camera made that wait shorter, but every correction can make the picture jump sideways (["The film before fast_lock"](#the-film-before-fast_lock)),
+and how often one is due depends on the camera and the goggles. Here nothing is corrected. The LCD keeps its own time and any camera may slide past it.
+
+**How.** `VIDEO0` reads a surface row by row with the scan ([the film of the scan](#the-film-of-the-scan), `[LIVE]`). So a picture is handed over about 3 ms before a VSYNC with nothing
+drawn in it, and each block of 16 rows is drawn when the receiver has decoded it, before the LCD gets there.
+
+- **Which picture** (`n3_scan.h`): at most one new one a refresh, always the oldest newer one. It goes out only if all its rows will be in time, judged by how the fields before it came in
+  (`need_us`). Otherwise the last picture is shown for one more refresh.
+- **Two clocks:** an NTSC camera is 0.1 % slower than the LCD, so one picture is shown twice about every 17 s. PAL has 50 fields and 60 refreshes: 10 a second are shown twice, as at any 60 Hz.
+- **Late rows:** 0.9 ms before the LCD gets to a row that is still not decoded, it is taken from the last complete picture, for that refresh. After that pictures go out with up to 4 ms more reserve,
+  which wears off again; a field that breaks off does not count for that. If the drawing itself was held up and the LCD has passed it, it goes on 64 rows ahead of the scan. The rows
+  between show an older picture for that refresh. If over 25 % of the pictures have late rows in three reports in a row, whole pictures for 30 s.
+- **If `VIDEO0` keeps every surface** for 250 ms, the renderer ends with `VIDEO0 frame recycle timeout`, as with whole pictures, and the launcher brings DJI's picture back.
+- **Who draws** (`n3_scan_out.h`): a thread of its own on core 3, one FIFO priority above the main loop. The main loop starts it after a whole picture and stops it for the menu, a clip,
+  a message card, a channel search, no signal or a lost VSYNC clock.
+- **At a start** whole pictures come first: the VSYNC's clock needs 256 refreshes, about 4.3 s. If the LCD is not at 60 Hz, it stays with whole pictures.
+- NTSC fields come in eight strips of 30 lines for this, PAL ones in four, as before.
+
+`[MODEL]`, from the simulator (`test_n3_scan_out.c`: made-up camera, receiver, VSYNC stamps, `VIDEO0` and LCD; the drawing code is the real one). From the antenna to the LCD's row 540, for the middle of a field:
+
+| Camera | Mean | Longest | |
+| --- | ---: | ---: | --- |
+| NTSC, also 100 ppm faster or slower | 14.9 ms | 22.6 ms | one picture twice in 17 s, none put together from two |
+| 60.00 fields a second | 11.1 ms | | |
+| 262 lines | 17.7 ms | 26.0 ms | |
+| PAL | 21.0 ms | 29.4 ms | 10 shown twice a second |
+
+Not in there: the camera and the LCD's response. The same limits as for the film of the scan hold: one unit, only rows 60 to 947 were filmed. The simulator calls the drawing part without its thread. The thread's start and stop
+ran on a PC only (`test_n3_scan_thread.c`), without the goggles' core, priorities and load `[OFFLINE]`. A session killed twice over can leave the LCD at 59.94 Hz, if the launcher's restore fails as well:
+the log then says `the LCD is not at 60 Hz: whole pictures`, until the goggles are switched off and on.
+
+## What runs in step (bench file `lcd_step`)
 
 There is nothing to choose. The NTSC column ran on goggles on 2026-12-25 `[LIVE]`, the rest is `[OFFLINE]`:
 
@@ -286,9 +324,9 @@ With 1 and 2 the give-up rule is off. The menu shows Status, Streak filter and C
 `[LIVE]` **Recording** never uses the surface on the LCD: both formats copy the receiver's complete field. An MP4 + HUD clip of 161 s on an SD card lost no picture in Standard or Ultra, which send
 single fields. The normal way sends whole 480-line pictures, as Off did, and Off lost 16 % of one clip (issue 68, ANALOG_RESEARCH §46.4). The repair has not run on goggles.
 
-## Early rows without a mode (bench file `early_rows`)
+## Early rows in step (bench file `early_rows`)
 
-`[OFFLINE]` and `[MODEL]`: nothing of this has run on goggles. Without the file nothing below happens.
+`[OFFLINE]` and `[MODEL]`: nothing of this has run on goggles. Without the files `lcd_step` and `early_rows` nothing below happens.
 
 | In the file | A field goes to `VIDEO0` | End of field to VSYNC |
 | --- | --- | ---: |
@@ -337,10 +375,11 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | Switch | Effect | Read |
 | --- | --- | --- |
 | `old_latency_mode` with 0, 1 or 2 in it | the old Off, Standard or Ultra, in the receiver and the renderer. Anything else in it is ignored | at start |
-| `early_rows` with 1, 2 or 3 in it | early rows, see above. Only on NTSC with the LCD in step, not with `old_latency_mode` or `no_lcd_step`. Anything else in it is ignored with a log line | at start |
+| `lcd_step` | whole pictures and the LCD in step with the camera, the way before 2026-12-26 | at start |
+| `early_rows` with 1, 2 or 3 in it | early rows, see above. Only on NTSC with `lcd_step`, not with `old_latency_mode` or `no_lcd_step`. Anything else in it is ignored with a log line | at start |
 | `early_hold` with 20 to 400 in it | with `early_rows`: rows from 720 on are drawn only when the calculated scan is so many rows away. For a film: the smallest number without old rows in the picture's lower third shows where the scan really is | at start |
-| `no_lcd_step` | the LCD stays at 60 Hz and is never touched, all the rest as always. Also for a panel that dislikes the change | at start |
-| `fast_lock` | the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
+| `no_lcd_step` | whole pictures at plain 60 Hz: neither rows ahead of the scan nor the LCD in step. To compare with | at start |
+| `fast_lock` | only with `lcd_step`: the phase is set by delayed restarts of the output ([above](#fast_lock-in-step-in-under-a-second)). Film it first | at start |
 | `hw_replay` | MP4 clips play on the hardware decoder, in a process of its own; at any error the software decoder goes on (`n3_vdec.h`). First run `n3_analog_disp --vdec-check CLIP.MP4` | at start |
 | `lcd_step_off` | as above, written by the watcher itself; delete it to try again | at start |
 | `lcd_delay` | not a switch: the watcher's note that a delayed restart is about to be made or under way. One that is found at a start was cut short, and the output is put right | at start |
@@ -358,7 +397,7 @@ A line every 2 s in the renderer's log says what the LCD does (`[LIVE]` in this 
 
 | Key | Meaning |
 | --- | --- |
-| `timing=` | `whole`: in step, complete pictures. `early`: early rows (`early_rows` 1, or the old Ultra). `race`: rows just ahead of the scan (`early_rows` 2 and 3). `stock60`: 60 Hz |
+| `timing=` | `whole`: in step, complete pictures. `early`: early rows (`early_rows` 1, or the old Ultra). `race`: rows just ahead of the scan (`early_rows` 2 and 3). `stock60`: 60 Hz. `rows`: rows ahead of the scan |
 | `why=` | `locked`, `waits` (for the phase), `menu`, `no_picture` (the lock may still be kept), `not_ntsc`, `camera_drifts`, `missed`, `overload`, `change_limit`, `output_off`, `panel_link`, `crash_mark`, `lcd_step_off`, `no_lcd_step`, `no_mark` (the mark cannot be written), `gave_up` |
 | `phase_us=` | mean time from a push to its VSYNC, as last measured in a lock |
 | `drift_ppm=` | below 0 the VSYNC comes nearer. `na` until a lock has lasted 20 s |
@@ -368,6 +407,22 @@ A line every 2 s in the renderer's log says what the LCD does (`[LIVE]` in this 
 | `vsync_late_us=` | the latest VSYNC stamp of these 2 s against their own pace. Above about 500 the stamps wait for a busy core, and `phase_us` and `missed` are not exact |
 | `lat_p99_us=` | the 99th percentile that belongs to `lat_us` |
 | `load=` | the renderer's main thread, in % of one core, without its two helpers |
+
+Only with `timing=rows`. `lat_us` is 0/0 then: a picture is handed over before it is drawn. `fps=` counts what was sent, not what was decoded.
+
+| Key | Meaning |
+| --- | --- |
+| `rows=` | `ahead`: it runs. `whole`: whole pictures now (menu, clip, no signal, too many late rows). `no_clock`: the VSYNC's clock is not known yet, or the LCD is not at 60 Hz |
+| `pictures=` | sent in this way in these 2 s |
+| `held=` | refreshes that showed the last picture once more |
+| `rows_late=` | pictures with rows of the picture before, or drawn too late |
+| `left_out=` | pictures never shown, to get back a refresh that a stall had cost |
+| `close=` | pushes that ended under 1.25 ms before their VSYNC: they may have missed it |
+| `behind_rows=` | rows drawn after the scan had begun them. Has to be 0 |
+| `need_us=`, `extra_us=` | how much later than the scan's own pace a field comes in; the reserve added after late rows |
+| `rows_load=` | the drawing thread, in % of one core. `load=` is the main loop on the same core, without it |
+| `clock_late_us=`, `clock_lost=` | how late the VSYNC stamps are, mean and most; how often their clock began anew |
+| `vsync_wait_us=` | as above, from this thread. Below 0: the VSYNC came before the end of the field |
 
 Only with `early_rows`:
 

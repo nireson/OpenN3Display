@@ -337,6 +337,7 @@ int main(int argc, char **argv)
             if (mean > stamp_mean[s]) stamp_mean[s] = mean;
             if (vsyncs.late_most > stamp_most[s]) stamp_most[s] = vsyncs.late_most;
             vsyncs.late_n = 0;
+            vsyncs.late_sum = vsyncs.late_most = 0;
             pthread_mutex_unlock(&clock_lock);
         }
         if (loop >= loops) { whole = last == loops * SCAN_STEPS - 1; break; }

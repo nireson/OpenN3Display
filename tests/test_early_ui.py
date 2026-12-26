@@ -67,7 +67,7 @@ static struct { int cap; } g_dl;
 static struct { int strip_on; } g_rc = {0};
 static struct { int status_line; } view;
 static struct { int level; uint32_t sent; } early; /* the file is there or not; no row goes out early here */
-static int old_latency = -1;
+static int old_latency = -1, scan_runs;
 static ui_list ui;
 static struct ui_cache status_cache;
 static uint32_t work_canvas[CANVAS_W * CANVAS_H], restage_n;
@@ -258,6 +258,6 @@ def test_wiring() -> None:
     # and after a field that went out early the list for the next one is made all the same
     assert "early_ui_make(&ui, ic.menu.page == MP_CLOSED, view.status_line, &status_cache);" in _between("            if (went_early) {", "            }\n")
     # every search in the cache for another list makes the early one useless: its parts are the other list's then
-    live = main[main.index("ui_draw(&ui, &view);\n        if (!(sfmt"):]
+    live = main[main.index("        if (!(sfmt & SHM3_FMT_YUV)) {\n            early_ui.made = 0;"):]
     assert len(re.findall(r"early_ui\.made = 0;[^\n]*\n\s+if \(view\.status_line\) ui_cache_find\(&status_cache, &ui\);", live)) == 2
     assert live.count("ui_cache_find(") == 2

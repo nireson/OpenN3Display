@@ -266,7 +266,7 @@ def test_the_files_are_read_once_at_start() -> None:
     assert main.count("early_read(") == 1 and main.index("early_read(lcd_step && old_latency < 0);") < main.index("while (!g_stop)")
     assert '"/data/local/tmp/odji/early_rows"' in DISP and '"/data/local/tmp/odji/early_hold"' in DISP
     receiver = DAEMON[DAEMON.index("c_main("):]
-    assert receiver.index("g_old_latency = read_old_latency();") < receiver.index("g_race8 = read_race8();") < receiver.index("spawn_worker_thread(demod_worker_main")
+    assert receiver.index("g_old_latency = read_old_latency();") < receiver.index("g_race8 = read_rows_ahead() || read_race8();") < receiver.index("spawn_worker_thread(demod_worker_main")
 
 
 def test_without_the_file_nothing_is_decided_and_the_lcd_is_not_asked() -> None:
@@ -274,7 +274,7 @@ def test_without_the_file_nothing_is_decided_and_the_lcd_is_not_asked() -> None:
     assert "if (early.level) n3_lcd_early_range(" in DISP and DISP.count("n3_lcd_early_range(") == 1
     assert main.count("n3_lcd_want_early(") == main.count("n3_lcd_want_beam(") == 1   # test_one_wish_a_turn
     may = _between("            const int may = ", ";", main)
-    for need in ("early.level", "!early.whole", "with_rows", "!strip_was", "ic.menu.page == MP_CLOSED", "!ic.scanning", "shm->mode == 1u", "!g_dl.cap", "!g_race.on"):
+    for need in ("early.level", "!scan_runs", "!early.whole", "with_rows", "!strip_was", "ic.menu.page == MP_CLOSED", "!ic.scanning", "shm->mode == 1u", "!g_dl.cap", "!g_race.on"):
         assert need in may, need
     assert main.count("early_decide(") == main.count("early_send(") == 1
     assert main.index("if (may && staged.gen") < main.index("early_decide(") < main.index("early_send(")
@@ -306,7 +306,7 @@ int main(void)
         early = (early_state){ .level = C[i].level, .whole = C[i].whole, .good = EARLY_GOOD_REPORTS };
         ic.menu.page = C[i].page;
         last_frame_us = C[i].gone ? at - 400000 : at;
-""" + _between("        const int beam_on = ", "        if (was_playing && !playing)") + r"""
+""" + _between("        const int beam_on = ", "        /* Whole pictures from here on, or a clip.") + r"""
         (void)beam_on;
         printf("\n");
     }
@@ -398,7 +398,7 @@ static uint64_t tail_follow(const sdr_shm3_t *s, uint32_t c, int a, int most, vo
 static void early_send(const sdr_shm3_t *s, const yuv_stage_t *st, void *i, int8_t p, int slot, void *dst, const live_overlay *o, uint64_t v, beam_times *t)
 { (void)s; (void)st; (void)i; (void)p; (void)dst; (void)o; (void)v; if (slot < 0) turns = -1000; pushes++; *t = (beam_times){ at, 0, at + 10000, 9000 }; }
 static uint32_t last_commit;
-static int pending_slot, strip_was, by_beam_cut;
+static int pending_slot, strip_was, by_beam_cut, scan_runs;
 static yuv_stage_t staged;
 static beam_times by_early;
 /* two turns of the main loop before the field is complete; the second is woken by its next rows */
@@ -474,6 +474,11 @@ int main(void)
         settled = 0; CHECK(field() == 0); settled = 1;   /* just locked, or about to change: where the VSYNCs are is not known */
         mem.mode = 2u; CHECK(field() == 0); mem.mode = 1u;
         CHECK(field() == 1);
+        /* the thread of n3_scan_out.h sends the pictures: nothing is drawn or sent here */
+        const int sent = pushes;
+        scan_runs = 1; CHECK(field() == -3 && !stages && !tails && pushes == sent); scan_runs = 0;
+        for (step = 0; step < 6; step++) field();
+        CHECK(field() == 1);
     }
     return turns < 0;
 }
@@ -493,11 +498,11 @@ def test_a_field_reaches_the_lcd_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("good, bad", [
-    ("            if (!out)\n", ""),                                                       # drawn again into the next surface
+    ("            if (!out && !scan_runs)\n", "            if (!scan_runs)\n"),                                                       # drawn again into the next surface
     ("            sent = 1;\n            by_beam = by_early;", "            by_beam = by_early;"),   # pushed again when complete
     ("            if (!may) early.in_phase = 0;", "            (void)0;"),                  # the menu counts as a weak signal
     ("!strip_was && ic.menu.page == MP_CLOSED && !ic.scanning &&\n", "!strip_was && !ic.scanning &&\n"),
-    ("!by_beam_cut && !out && !g_race.on", "!by_beam_cut && !g_race.on"),
+    ("!by_beam_cut && !out && !scan_runs && !g_race.on", "!by_beam_cut && !scan_runs && !g_race.on"),
     ("lcd.locked && n3_lcd_beam_ready(tn) ? n3_lcd_last_vsync(tn) : 0", "lcd.locked ? n3_lcd_last_vsync(tn) : 0"),
 ], ids=["staged_again", "sent_twice", "menu_counts", "menu", "tail", "just_locked"])
 def test_the_main_loop_sees_a_fault(tmp_path: Path, good: str, bad: str) -> None:

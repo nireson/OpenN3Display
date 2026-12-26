@@ -1432,13 +1432,14 @@ static volatile u32 g_tail_overlap = 1u;
 #define PATH_OLD_LATENCY       ODJI_DIR "/old_latency_mode"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 #define PATH_EARLY_ROWS        ODJI_DIR "/early_rows"
+#define PATH_LCD_STEP          ODJI_DIR "/lcd_step"
 #define PATH_NO_LCD_STEP       ODJI_DIR "/no_lcd_step"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
  * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
  * always, except with no_bw5_multi (IQ_DC_ACTIVE). */
 #define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
 static int g_strips8       = 0;
-static int g_race8         = 0;       /* early_rows 3 */
+static int g_race8         = 0;       /* rows ahead of the scan (the normal way), or early_rows 3 with lcd_step */
 static int g_old_latency   = -1;      /* old_latency_mode; -1 = not there: the one way of working */
 static int g_di_par        = 0;       /* the decode threads share the deinterlacer's rows (demod_ensure_config) */
 static int g_old_rt        = 0;
@@ -5012,7 +5013,14 @@ static int read_old_latency(void)
     return n == 1 && v >= '0' && v <= '2' ? v - '0' : -1;
 }
 
-/* The renderer reads the same three files: it races the scan with eight strips only if this says so too. */
+/* The renderer draws the rows just ahead of the scan (n3_scan.h) and reads the same files: eight strips on NTSC, for a push after the
+ * first 30 lines. */
+static int read_rows_ahead(void)
+{
+    return g_old_latency < 0 && !path_exists(PATH_LCD_STEP) && !path_exists(PATH_NO_LCD_STEP);
+}
+
+/* The renderer reads the same files: with lcd_step it races the scan with eight strips only if this says so too. */
 static int read_race8(void)
 {
     char t[16];
@@ -5026,7 +5034,7 @@ static int read_race8(void)
         if (v || t[i] != '3') return 0;
         v = 1;
     }
-    return v && g_old_latency < 0 && !path_exists(PATH_NO_LCD_STEP);
+    return v && g_old_latency < 0 && path_exists(PATH_LCD_STEP) && !path_exists(PATH_NO_LCD_STEP);
 }
 
 static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low_latency)
@@ -5869,8 +5877,8 @@ int c_main(int argc, char **argv)
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
     g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
     g_old_latency = read_old_latency();
-    g_race8 = read_race8();
-    if (g_race8) out_str("[sdr] " PATH_EARLY_ROWS " 3: 8 decoder strips per NTSC field\n");
+    g_race8 = read_rows_ahead() || read_race8();
+    if (g_race8) out_str("[sdr] rows ahead of the scan: 8 decoder strips per NTSC field\n");
     if (g_old_latency >= 0) __atomic_store_n(&g_low_latency, g_old_latency > 0, __ATOMIC_RELAXED);
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
     n3_iqdc_init(&g_iq_dcs);

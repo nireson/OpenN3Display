@@ -58,7 +58,7 @@ def test_flags_are_opt_in() -> None:
 def test_probe_stops_itself_and_stays_off_the_rt_budget_of_other_cores() -> None:
     probe = _function(DISP, "vsync_probe_main")
     assert "CPU_SET(3, &cores);" in probe                      # the display core, never the daemon's 1-2
-    assert ".sched_priority = DISPLAY_FIFO_PRIO + 1" in probe
+    assert ".sched_priority = SCAN_FIFO + 1" in probe
     assert "if (n3_vs_dead(&vs)) break;" in probe              # a wait that does not block
     assert "if (++errs >= 32u) break;" in probe                # a wait that keeps failing
     assert "usleep(2000);" in probe                            # never spins on errors

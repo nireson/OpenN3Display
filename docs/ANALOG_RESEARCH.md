@@ -3385,3 +3385,35 @@ A negative number: the scan begins before the field ends. These are the phases a
 Without files the renderer still does the same as before the repairs: 13 simulated sessions of it, and 168,635 register writes and driver calls of the watcher, same in kind, value and time `[OFFLINE]`. The 160 sessions "with files" ran again without a fault `[MODEL]`.
 
 Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `b33374f4`, two builds with the same bytes. The launcher and the radio hooks are those of §47.
+
+## 49. Rows ahead of the scan as the normal way (2026-12-26, PC only)
+
+Branch `feat/all`, on top of §48. How it works, the switches and the log's words: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md), "Rows ahead of the scan". **It has not run on goggles**; what is `[LIVE]` is only the film of
+the scan that it rests on (rows in memory 0.5 ms ahead of the scan are shown in the same refresh; one unit, rows 60 to 947, `VIDEO0` alone).
+
+**Why.** The film of the LCD's timing changes showed sideways jumps, and how often such a change is due depends on the camera and the goggles. The cause behind both, the wait for whole pictures, goes away when each row is
+drawn just before the LCD reads it. Then the LCD can keep DJI's 60 Hz with any camera.
+
+**Simulator** `[MODEL]` (`test_n3_scan_out.c`, 24 cases): the table is in ANALOG_LCD_TIMING. With faults in it:
+
+| Case | Mean / longest | Pictures of two fields |
+|---|---:|---:|
+| One stamp in 20 up to 14 ms late | 14.9 / 22.6 ms | none |
+| One strip in 200 up to 4 ms late | 16.1 / 26.0 ms | 0.07 a second |
+| Fades: half a field and two more missing, every 4 s | 15.0 / 71.1 ms | 0.7 a second, only at the fades |
+| Drawing held up for up to 8 ms, one block in 2,000 (some two a second) | about 16 / 90 ms | about 1 a second |
+| Drawing slower than the LCD (15.5 and 18 µs a row) | whole pictures after three reports | |
+
+**Found by four independent reviews of the first version** `[OFFLINE]`, each repaired with a test that fails without it:
+
+- `VIDEO0` keeping every surface would have left the last picture on the LCD for good, with 60 fps in the log. The old 250 ms limit applies again.
+- One VSYNC stamp 9 to 13 ms late began the clock anew in a third of the cases: 4.3 s of whole pictures each time. Stamps up to 14 ms late do nothing now, also several in a row.
+- After a stall the drawing went on behind the scan for hundreds of rows. It jumps ahead now.
+- Drawing that is always too slow was not counted, so whole pictures never came.
+- Fades drove the reserve to its 4 ms for minutes.
+- A camera at exactly 60.00 Hz could stay one refresh behind for good, at about a tenth of its phases.
+- `exp_race` left on the goggles would have replaced the new way. The CPU time of the drawing thread was in no number of the log.
+
+**Drawing** takes about 9.5 µs a row on the goggles in earlier logs, the LCD 14.8 µs. That margin with radio, decoder and recording at once is the first thing to look at on the goggles (`rows_load=`, `behind_rows=`).
+
+Files: `s2_sdr_daemon` `73877915`, `n3_analog_disp` `80ee13f5`. The launcher and the radio hooks are those of §47.

@@ -23,9 +23,9 @@ HARNESS = r'''
 typedef uint8_t u8; typedef int8_t s8; typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64; typedef int64_t s64;
 #define O_RDONLY 0
 static const char *file;                          /* what is in old_latency_mode */
-static const char *rows; static int no_step;     /* in early_rows; no_lcd_step is there */
+static const char *rows; static int no_step, in_step;     /* in early_rows; no_lcd_step, lcd_step is there */
 static s64 sys_open(const char *p, int f, int m) { (void)f; (void)m; return file && strstr(p, "old_latency_mode") ? 3 : rows && strstr(p, "early_rows") ? 4 : -1; }
-static int path_exists(const char *p) { return no_step && strstr(p, "no_lcd_step"); }
+static int path_exists(const char *p) { return strstr(p, "/no_lcd_step") ? no_step : in_step && strstr(p, "/lcd_step"); }
 static const char *text(int fd) { return fd == 4 ? rows : file; }
 static s64 sys_read(int fd, void *b, u64 n) { const char *const t = text(fd); n = strlen(t) < n ? strlen(t) : n; memcpy(b, t, n); return (s64)n; }
 static void sys_close(int fd) { (void)fd; }
@@ -33,6 +33,7 @@ static void sys_close(int fd) { (void)fd; }
 #define PATH_OLD_LATENCY ODJI_DIR "/old_latency_mode"
 #define PATH_EARLY_ROWS ODJI_DIR "/early_rows"
 #define PATH_NO_LCD_STEP ODJI_DIR "/no_lcd_step"
+#define PATH_LCD_STEP ODJI_DIR "/lcd_step"
 static int g_old_latency = -1, g_di_par, g_low_latency, g_cvbs_preset = CVBS_PRESET_HYBRID;
 static int g_strips8, g_race8, g_cv_inited = 1, g_fp16_on, g_std_override, g_invert_fm, g_ntsc_vflip = 1, g_par_ok = 1;
 static int g_sat_pct = 100, g_auto_level = 1, g_renderer_yuv = 1, g_despike = 1, g_mono_comb, g_contrast = 3, g_brightness, g_gamma;
@@ -71,7 +72,7 @@ def _func(sig: str, src: str = DAEMON) -> str:
 
 
 CODE = (_func("static int clamp_int(").split("\n")[0] + "\n" + _func("static int fast_ntsc(int low_latency)")
-        + _func("static int read_old_latency(void)") + _func("static int read_race8(void)") + _func("static void demod_ensure_config("))
+        + _func("static int read_old_latency(void)") + _func("static int read_rows_ahead(void)") + _func("static int read_race8(void)") + _func("static void demod_ensure_config("))
 
 
 def _run(tmp_path: Path, main: str) -> list[str]:
@@ -140,21 +141,26 @@ def test_a_saved_low_latency_changes_nothing_in_the_receiver() -> None:
     assert len(re.findall(r"\bg_old_latency = ", DAEMON)) == 1
 
 
-def test_eight_strips_only_for_the_race_of_level_three(tmp_path: Path) -> None:
-    """The renderer reads the same files. On PAL, with the old mode or with the LCD at 60 Hz nothing changes."""
+def test_eight_strips_for_rows_ahead_and_for_the_race_of_level_three(tmp_path: Path) -> None:
+    """The renderer reads the same files. On PAL, with the old mode or with whole pictures at 60 Hz nothing changes."""
     out = _run(tmp_path, r'''
     static const struct { const char *rows, *old; int no_step; } C[] = {
         { "3\n" }, { " 3" }, { "1\n" }, { "2" }, { "" }, { "33" }, { "03" }, { "3 x" }, { NULL }, { "3", "2" }, { "3", "0" }, { "3", NULL, 1 } };
     for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
         rows = C[i].rows; file = C[i].old; no_step = C[i].no_step;
         g_old_latency = read_old_latency();
-        printf("%d ", g_race8 = read_race8());
+        in_step = 1;
+        g_race8 = read_race8();
+        const int ahead = read_rows_ahead();
+        in_step = 0;
+        printf("%d%d%d ", g_race8, ahead, read_rows_ahead() * 2 + read_race8());
     }
     puts("");
     g_old_latency = -1;
     g_chroma_smooth = 1;
     for (g_race8 = 0; g_race8 < 2; g_race8++)
         for (int ntsc = 0; ntsc < 2; ntsc++) line("level 3", ntsc, 0);''')
-    assert out[0].split() == ["1", "1"] + ["0"] * 10
+    # with lcd_step: level 3, and rows ahead never; without: rows ahead, but for the old mode and no_lcd_step
+    assert out[0].split() == ["102", "102"] + ["002"] * 7 + ["000"] * 3
     assert out[1] == out[3] and "strips=4" in out[1]
     assert "strips=6" in out[2] and out[4] == out[2].replace("strips=6", "strips=8")

@@ -80,7 +80,7 @@ static void test_clock(void)
     CHECK(!c.lost && scan_stock(&c) == 1 && c.late_most > 3000);
     scan_stamp(&c, 1e6 + 405 * p + 80);
     CHECK(!c.lost && !c.odd && c.at < 1e6 + 405 * p + 100);
-    for (int i = 406; i < 410; ++i) scan_stamp(&c, 1e6 + (i + 0.4) * p); /* another grid: known again only after 256 */
+    for (int i = 406; i < 414; ++i) scan_stamp(&c, 1e6 + (i + 0.4) * p); /* another grid: known again only after 256 */
     CHECK(c.lost == 1 && scan_stock(&c) == -1);
 
     /* One stamp in fifty comes 2 ms late, and the LCD's crystal is 100 ppm off: the clock stays near the true VSYNC. */

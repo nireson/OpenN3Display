@@ -138,8 +138,9 @@ static void n3_lcd_stamp(uint64_t *samples, uint32_t *index, uint64_t stamp)
 }
 
 /* The HAL's callback thread starts with the core and priority of the renderer (3, FIFO 20) and waits while that
- * draws: with the menu open every VSYNC was stamped 2.7-5.3 ms late. One step above: 0.1 ms at most. */
-#define N3_LCD_CALLBACK_FIFO 21
+ * draws: with the menu open every VSYNC was stamped 2.7-5.3 ms late. Above it: 0.1 ms at most. 21 is the thread
+ * of n3_scan_out.h, which draws most of the time. */
+#define N3_LCD_CALLBACK_FIFO 22
 static void n3_lcd_callback_priority(void)
 {
     static int raised;

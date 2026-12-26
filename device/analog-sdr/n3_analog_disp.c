@@ -804,9 +804,12 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
 #include "n3_lcd_restore.h"
 
 /* The bench file old_latency_mode, read at start: 0, 1 or 2 = Off, Standard or Ultra of the Low Latency Mode there was
- * before, for comparisons. -1 = not there: the one way of working, whole pictures with the LCD in step with the camera. */
+ * before, for comparisons. -1 = not there: the one way of working, rows drawn just ahead of the scan (n3_scan_out.h) with the LCD
+ * left at 60 Hz. lcd_step (bench): whole pictures with the LCD in step with the camera instead, as before 2026-12-26.
+ * The receiver reads the same files for its strips (read_rows_ahead). */
 #define OLD_LATENCY_PATH "/data/local/tmp/odji/old_latency_mode"
-#define NO_LCD_STEP_PATH "/data/local/tmp/odji/no_lcd_step" /* the LCD stays at 60 Hz, all the rest as always */
+#define LCD_STEP_PATH "/data/local/tmp/odji/lcd_step"
+#define NO_LCD_STEP_PATH "/data/local/tmp/odji/no_lcd_step" /* neither of the two: whole pictures at 60 Hz */
 static int old_latency = -1;
 static int old_latency_read(void)
 {
@@ -1226,6 +1229,8 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
 }
 
 #include "n3_dvr.h"
+#define SCAN_FIFO (DISPLAY_FIFO_PRIO + 1)
+#include "n3_scan_out.h"
 
 /* ---- exp_vsync / exp_race (n3_vsync.h) ----
  * Off unless /data/local/tmp/odji/exp_vsync or exp_race exists (read at start and at every 2 s report). The
@@ -1251,7 +1256,7 @@ static void *vsync_probe_main(void *arg)
     CPU_SET(3, &cores);
     (void)sched_setaffinity(0, sizeof cores, &cores);
     /* One step above the display thread on its core, so the stamp is taken as the wait returns. */
-    struct sched_param sp = { .sched_priority = DISPLAY_FIFO_PRIO + 1 };
+    struct sched_param sp = { .sched_priority = SCAN_FIFO + 1 };
     const int prc = sched_setscheduler(0, SCHED_FIFO, &sp);
     if (g_vs_timing_get) {
         uint32_t td[64];   /* the HAL copies 56 bytes */
@@ -1261,7 +1266,7 @@ static void *vsync_probe_main(void *arg)
                 trc, td[0], td[1], td[2], td[3], td[4], td[5], td[6], td[7], td[8], td[9], td[10], td[11], td[12],
                 td[13]);
     }
-    fprintf(stderr, "n3_analog_disp: exp_vsync probe on (core 3, FIFO %d, rc=%d)\n", DISPLAY_FIFO_PRIO + 1, prc);
+    fprintf(stderr, "n3_analog_disp: exp_vsync probe on (core 3, FIFO %d, rc=%d)\n", SCAN_FIFO + 1, prc);
     n3_vs vs;
     n3_vs_init(&vs);
     uint32_t errs = 0;
@@ -1392,7 +1397,7 @@ static int race_replaced(const sdr_shm3_t *shm, uint32_t last_commit)
     return b != g_rc.slot || __atomic_load_n(&shm->slot[b].gen, __ATOMIC_ACQUIRE) != g_rc.gen;
 }
 
-static int race_held;   /* the LCD in step needs steady pushes: exp_race only with no_lcd_step or old_latency_mode 0 */
+static int race_held;   /* the LCD in step needs steady pushes, and rows ahead of the scan has its own: exp_race only with no_lcd_step or old_latency_mode 0 */
 
 /* Push surf now if the race rule allows it for the next edge that can still show it; decided at the last
  * moment for each edge (its decide point), so the newest rows count. Sets g_rc.wake_us to the next point. */
@@ -2184,6 +2189,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
  * rows that race the scan (early_rows 2 and 3), or at 60 Hz. */
 static const char *lcd_timing_word(const n3_lcd_info *lcd, int beam)
 {
+    if (scan_runs) return "rows";
     if (!lcd->locked) return "stock60";
     if (early.level && !early.whole && early.in_phase) return early.level > 1 ? "race" : "early";
     return beam && n3_lcd_beam_ready(now_us()) ? "early" : "whole";
@@ -2270,10 +2276,12 @@ int main(int argc, char **argv)
     }
 
     old_latency = old_latency_read();
-    const int lcd_step = old_latency != 0 && access(NO_LCD_STEP_PATH, F_OK) != 0;
+    const int plain = access(NO_LCD_STEP_PATH, F_OK) == 0, in_step = access(LCD_STEP_PATH, F_OK) == 0;
+    const int lcd_step = old_latency != 0 && !plain && (old_latency > 0 || in_step);
+    const int rows_ahead = old_latency < 0 && !plain && !in_step;
     if (old_latency >= 0) fprintf(stderr, "n3_analog_disp: " OLD_LATENCY_PATH ": the old Low Latency Mode, %s\n",
                                   old_latency == 2 ? "Ultra" : old_latency ? "Standard" : "Off");
-    if (!lcd_step) fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz (%s)\n", old_latency ? NO_LCD_STEP_PATH : OLD_LATENCY_PATH);
+    if (!lcd_step) fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz%s\n", rows_ahead ? ", rows ahead of its scan" : old_latency ? " (" NO_LCD_STEP_PATH ")" : " (" OLD_LATENCY_PATH ")");
     if (!synth_test) n3_lcd_start(lcd_step);
     vdec.wanted = access(VDEC_PATH, F_OK) == 0;
     if (vdec.wanted) fprintf(stderr, "n3_analog_disp: " VDEC_PATH ": MP4 clips play on the hardware decoder\n");
@@ -2395,6 +2403,10 @@ int main(int argc, char **argv)
         PUT_U32(desc[i], 0x6c, DISP_STRIDE * DISP_H / 2);
         PUT_U32(desc[i], 0xb0, 2);
     }
+
+    scan_inst = disp_inst;
+    scan_plane = plane;
+    for (int i = 0; i < NBUFS; i++) scan_surface[i] = ion_va[i];
 
     fprintf(stderr, "n3_analog_disp: plane=%d 1920x1080 NV12 ready (mode=%s)\n",
             plane, synth_test ? "synth-test" : shm_path);
@@ -2525,7 +2537,7 @@ int main(int argc, char **argv)
     uint64_t last_frame_us = now_us(), last_stale_draw_us = 0, last_inode_check_us = 0;
 
     uint32_t last_commit = 0;
-    uint32_t last_report_frames = 0;
+    uint32_t last_report_frames = 0, over_there = 0; /* fields since then that the other thread shows, or leaves out */
     int pending_slot = -1;
     yuv_stage_t staged;
     memset(&staged, 0, sizeof staged);
@@ -2541,7 +2553,9 @@ int main(int argc, char **argv)
     beam_times by_early = {0};
     uint64_t load_from = thread_us();
     int picture_only = 0; /* the last frame had no menu, message or card: only then Beam may run */
-    race_held = lcd_step;
+    race_held = lcd_step || rows_ahead;
+    if (rows_ahead) scan_thread_start();
+    scan_rest scan_whole = {0}; /* until then whole pictures: too many rows came too late */
     for (int par = 0; par < 2; ++par) yuv_geom[par].hlinear = yuv_geom[par].vlinear = old_latency > 0;
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
@@ -2577,8 +2591,13 @@ int main(int argc, char **argv)
             n3_lcd_want_beam(beam_on, ic.menu.page != MP_CLOSED);
         }
         n3_lcd_menu(ic.menu.page != MP_CLOSED);
+        /* Whole pictures from here on, or a clip. What only a new picture can tell is looked at below. */
+        if (scan_runs && (ic.menu.page != MP_CLOSED || playing || ic.scanning || g_dl.cap || (g_race.on && !race_held) || now_us() < scan_whole.until ||
+                          !__atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE))) scan_stop(&surf_seq);
         if (was_playing && !playing) {
             t_report = now_us();
+            over_there = 0;
+            scan_drop_counts();
             load_from = thread_us();
             last_report_frames = frames;
             blit_us = scale_us = prestage_us = 0;
@@ -2587,6 +2606,7 @@ int main(int argc, char **argv)
         }
         dvr_poll(&ic);
         if (playing) {
+            scan_stop(&surf_seq);
             if (g_rc.surf >= 0) {   /* exp_race: that surface is on VIDEO0 already; the clip takes a fresh one */
                 if (pending_slot == g_rc.surf) pending_slot = -1;
                 g_rc.surf = -1;
@@ -2613,6 +2633,8 @@ int main(int argc, char **argv)
                 end_replay();
                 staged.gen = 0;
                 t_report = now_us();
+                over_there = 0;
+                scan_drop_counts();
                 load_from = thread_us();
                 last_report_frames = frames;
                 blit_us = scale_us = prestage_us = 0;
@@ -2644,7 +2666,7 @@ int main(int argc, char **argv)
             usleep(1000);
             continue;
         }
-        if (pending_slot < 0) pending_slot = next_surface(surf_seq++);
+        if (pending_slot < 0 && !scan_runs) pending_slot = next_surface(surf_seq++);
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
         int sent = 0; /* this field by Beam (beam_send) */
         beam_times by_beam = {0};
@@ -2667,10 +2689,10 @@ int main(int argc, char **argv)
             /* sent early already: only its end is still to come */
             const int out = early.sent && early.sent == __atomic_load_n(&building->gen, __ATOMIC_ACQUIRE);
             const int most_rows = with_rows ? prestage_rows(shm) : ui_rows;
-            if (!out)
+            if (!out && !scan_runs)
                 prestage_us += try_prestage_yuv(shm, ic.aspect_16_9, by_beam_cut ? BEAM_CUT : most_rows, ion_va[pending_slot], &staged,
                                                 g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot, with_rows);
-            const int may = early.level && !early.whole && with_rows && !strip_was && ic.menu.page == MP_CLOSED && !ic.scanning &&
+            const int may = early.level && !scan_runs && !early.whole && with_rows && !strip_was && ic.menu.page == MP_CLOSED && !ic.scanning &&
                             shm->mode == 1u && !g_dl.cap && !g_race.on;
             if (!may) early.in_phase = 0; /* complete frames are wanted: they do not count against early rows */
             if (may && staged.gen && staged.gen != early.decided && staged.done_y >= early_levels[early.level].first &&
@@ -2688,7 +2710,7 @@ int main(int argc, char **argv)
                     continue;
                 }
             }
-            if (!by_beam_cut && !out && !g_race.on && !g_dl.cap)
+            if (!by_beam_cut && !out && !scan_runs && !g_race.on && !g_dl.cap)
                 prestage_us += tail_follow(shm, last_commit, ic.aspect_16_9, most_rows, ion_va[pending_slot], &staged, with_rows);
             if (by_beam_cut && staged.gen && staged.gen != beam.decided && staged.done_y == BEAM_CUT && beam_can_send(staged.h, !!(staged.fmt & SHM3_FMT_FIELD))) {
                 sent = beam_send(shm, last_commit, &staged, disp_inst, plane, pending_slot, ion_va[pending_slot], &by_beam);
@@ -2720,7 +2742,7 @@ int main(int argc, char **argv)
             if (cur_commit == last_commit) {
                 uint64_t now = now_us();
                 if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
-                if (now - last_inode_check_us >= 500000ULL) {
+                if (!scan_runs && now - last_inode_check_us >= 500000ULL) { /* the other thread reads the old one */
                     last_inode_check_us = now;
                     if (shm_attach(shm_path, &link) > 0) {
                         shm = link.shm;
@@ -2735,6 +2757,10 @@ int main(int argc, char **argv)
                 const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;
                 if (now - last_frame_us >= stale_after && now - last_stale_draw_us >= 100000ULL) {
                     last_stale_draw_us = now;
+                    if (scan_runs) {
+                        scan_stop(&surf_seq);
+                        pending_slot = next_surface(surf_seq++);
+                    }
                     if (g_rc.surf >= 0) {   /* exp_race: no commit came for the raced field */
                         if (pending_slot == g_rc.surf) pending_slot = next_surface(surf_seq++);
                         g_rc.surf = -1;
@@ -2772,6 +2798,12 @@ int main(int argc, char **argv)
             staged.gen = 0; staged.done_y = 0;
             continue;
         }
+        const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
+        const int by_rows = (sfmt & SHM3_FMT_YUV) && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && shm->mode == 1u && !strip_visible(strip);
+        if (scan_runs && !by_rows) { /* a card, or the receiver's own strip */
+            scan_stop(&surf_seq);
+            pending_slot = next_surface(surf_seq++);
+        }
 
         /* one NTSC field, or the full frame made of it */
         const int lcd_field = video_locked(shm) && sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);
@@ -2780,9 +2812,16 @@ int main(int argc, char **argv)
         if (beam_on) beam_field(&beam, sgen, (sfmt & SHM3_FMT_FIELD) && sh == 240u, video_locked(shm), sts, last_frame_us);
         const ui_view view = ui_now(&ic, shm, 0, now_us());
         /* The receiver's strip holds its own recording time; the HUD shows that already. */
-        const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
         uint64_t start_blit = now_us(), frame_scale = 0;
         ui_draw(&ui, &view);
+        if (scan_runs) {
+            scan_show(&ui, view.status_line);
+            early_ui.made = 0;
+            miss_follow(0); /* no pushes here to judge */
+            frames++;
+            over_there++;
+            goto report;
+        }
         if (!(sfmt & SHM3_FMT_YUV)) {
             early_ui.made = 0;
             if (view.status_line) ui_cache_find(&status_cache, &ui);
@@ -2867,6 +2906,7 @@ int main(int argc, char **argv)
         if (frame_work > work_max) work_max = frame_work;
         if (g_race.on) race_field_end(!!(sfmt & SHM3_FMT_YUV), same_field, raced, sts, start_blit + frame_blit);
         /* exp_race: a raced surface has been on VIDEO0 since its push; its last rows are in now, no second push */
+        uint64_t sent_at = 0;
         if (!raced) {
             if (g_dl.cap) {
                 /* exp_disp_latest: never stack a frame behind one already queued in VOP (n3_disp_policy.h) */
@@ -2896,7 +2936,7 @@ int main(int argc, char **argv)
                 pending_slot = slot;   /* never pushed: the next field is drawn into the same surface */
                 continue;
             }
-            uint64_t lcd_submit = now_us();
+            uint64_t lcd_submit = sent_at = now_us();
             rc = disp_push(disp_inst, plane, desc[slot]);
             if (!rc && lcd_field) n3_lcd_submitted(lcd_submit, sts);
             if (!rc) field_pushed(lcd_submit, sts);
@@ -2912,6 +2952,11 @@ int main(int argc, char **argv)
         early_ui_make(&ui, early.level && !g_race.on && (sfmt & SHM3_FMT_YUV) && ic.menu.page == MP_CLOSED, view.status_line, &status_cache);
         if (view.status_line && !early_ui.made) ui_cache_build(&status_cache);
         frames++;
+        if (scan_there && by_rows && sent_at && ic.menu.page == MP_CLOSED && !ic.scanning && !g_dl.cap && !(g_race.on && !race_held) && now_us() >= scan_whole.until &&
+            __atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE)) {
+            scan_show(&ui, view.status_line);
+            scan_start(shm, sgen, sent_at, surf_seq, ic.aspect_16_9); /* this one is out: the next comes from over there */
+        }
 
 report:;
         uint64_t now = now_us();
@@ -2973,7 +3018,13 @@ report:;
             char missed_text[12] = "na", drift_text[12] = "na";
             if (miss.fields) snprintf(missed_text, sizeof missed_text, "%u", (unsigned)miss.missed);
             /* only with early_rows: the default line is unchanged but for load= */
-            char early_text[192] = "", left_text[12] = "na";
+            char early_text[320] = "", left_text[12] = "na";
+            scan_counts rows = {0};
+            if (scan_there) scan_say(&rows, now - t_report, early_text, sizeof early_text, wait_text, sizeof wait_text);
+            if (scan_report(&scan_whole, rows.pictures, rows.late, now))
+                fprintf(stderr, "rows: too many came too late: whole pictures for %u s\n", SCAN_WHOLE_US / 1000000u);
+            if (scan_there) cur_fps = (double)((int)nrep - (int)over_there + (int)rows.pictures) * 1e6 / (double)(now - t_report); /* what went out */
+            over_there = 0;
             const uint64_t load_to = thread_us();
             if (early.left_known) snprintf(left_text, sizeof left_text, "%d", early.left_us);
             if (early.level)
