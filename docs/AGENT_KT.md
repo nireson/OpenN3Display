@@ -354,9 +354,9 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [x] (2026-12-26, 120) **Film at 120 or 240 pictures a second while the camera turns quickly:** no line where two pictures meet, also in the first 60 and the last 132 rows, no jump. Every film from its first second.
    - [x] (2026-12-26) **The thread's start and stop:** menu, another channel and back, transmitter off for 7 s and 69 s: the picture always came back, no stop (ANALOG_RESEARCH §50).
    - [ ] The same with a clip and a recording, in a session from the menu **without the USB cable** (it hands the SD card to the PC), and with a picture that breaks up.
-   - [ ] **Rows overtaken by the LCD:** `behind_rows` was 76 once in a steady session, cause unknown (ANALOG_RESEARCH §50). Look for it in every log.
+   - [ ] **Rows overtaken by the LCD:** one refresh in 4 sessions of 2026-12-26 (76 to 534 rows), twice when DJI's UI attached, twice in a steady picture, cause unknown (ANALOG_RESEARCH §50). Next: log how long the thread stood still and in which step.
    - [x] (2026-12-26) **20 MHz, 45 s each:** QUAD and DUAL, nothing lost.
-   - [ ] **Colours at 20 MHz as strong as at 10 MHz** (ANALOG_RESEARCH §50, PC only): screenshots of QUAD, DUAL and AUTO at 20 MHz with `set-sideband 0` and `1` in one start, and at 10 MHz. Pass: 0.9 to 1.1 of 10 MHz with 0, `dec_us` and shown frames as with 1. Also a bright, colourful scene.
+   - [x] (2026-12-26, passed: 0.93 / 0.97 / 1.03) **Colours at 20 MHz as strong as at 10 MHz** (ANALOG_RESEARCH §50): screenshots of QUAD, DUAL and AUTO at 20 MHz with `set-sideband 0` and `1` in one start, and at 10 MHz. Pass: 0.9 to 1.1 of 10 MHz with 0, `dec_us` and shown frames as with 1. Also a bright, colourful scene.
    - [ ] **Heaviest load:** Quad at 20 MHz with Chroma smooth, Streak filter and ADAPTIVE: `rt_drops` must not rise.
    - [ ] **Recording** near and at -55 dB, 3 minutes, menu closed and open, MP4 to the SD card: `lost=0`, shown frames at least 59, share of `halved`. Then AVI. Whole pictures lost 16 % of a clip before the repair (§46.4).
    - [ ] **DJI's side turns the display off** (loss of the guard, suspend, a crash of its UI): the picture comes back, or the session ends.
