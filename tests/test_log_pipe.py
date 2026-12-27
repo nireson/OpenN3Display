@@ -50,7 +50,7 @@ def test_the_library_starts_after_the_pipe() -> None:
     after = main[main.index("hal_init(devs)"):]
     after = after[:after.index("\n}\n")]
     assert not re.search(r"^\s*return|[^_]exit\(", after, re.M)
-    for name in ("n3_buzzer.h", "n3_dvr.h", "n3_vdec.h"):
+    for name in ("n3_buzzer.h", "n3_dvr.h"):
         assert re.findall(r"posix_spawn\([^,]+,[^,]+, ([A-Z_]+), NULL", _text(name)) == ["SPAWN_ACTIONS"], name
     assert "posix_spawn(" not in DISP
     assert "pipe2(ends, O_CLOEXEC | O_NONBLOCK)" in PIPE and "atexit(log_pipe_end)" in PIPE

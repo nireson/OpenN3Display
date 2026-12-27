@@ -462,14 +462,6 @@ static void scan_stop(uint32_t *seq)
     scan_runs = 0;
 }
 
-/* After a clip: what was sent before it does not belong to the next report. */
-static void scan_drop_counts(void)
-{
-    pthread_mutex_lock(&scan_ctl.lock);
-    scan_ctl.count = (scan_counts){0};
-    pthread_mutex_unlock(&scan_ctl.lock);
-}
-
 static void scan_show(const ui_list *l, int status_line)
 {
     pthread_mutex_lock(&scan_ui.lock);

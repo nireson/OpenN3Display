@@ -83,7 +83,7 @@ Even if a test fails mid-run, always stop cleanly and verify stock Digital O4 st
 ```powershell
 @'
 /system/bin/sh /data/dji/analog/n3_analog_launcher.sh stop
-rm -f /data/local/tmp/odji/dvr/*.avi /data/local/tmp/odji/dvr/*.mp4
+rm -f /data/local/tmp/odji/dvr/*.mp4
 grep ' /vendor ' /proc/mounts
 echo "glasses=$(getprop init.svc.dji_glasses) prop=$(getprop dji.glasses_service) sock=$(grep -c 0x1c00 /proc/net/unix)"
 echo "gfsk=$(getprop init.svc.dji_gfsk_agent) perf=$(getprop init.svc.sys_perf_log) media=$(getprop init.svc.dji_media_server)"

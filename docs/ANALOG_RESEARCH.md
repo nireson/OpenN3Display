@@ -3625,9 +3625,9 @@ L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one t
 
 **Open:** 10 MHz with visible dashes, a flight, and range: without the quick correction the slow one alone must hold the offset, also right after a gain step and when warm.
 
-## 54. DJI's own recorder during Analog (2026-12-27, one test)
+## 54. DJI's own recorder during Analog (2026-12-27)
 
-**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording. Built in since as the choice "DJI" under Recording, tested on the PC only (AGENT_KT §7.2 item 17).
+**Not proven:** a weak signal, a recording longer than 70 s, and the build in which it is the default (AGENT_KT §7.2 item 17). From the goggles' menu: §54.2.
 
 Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
 
@@ -3642,3 +3642,19 @@ Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz
 - **What happened `[LIVE]`, DJI's log:** the album opened DJI_0062 and queued "play", but the player thread of `dji_glasses` never handled it. After a restart the same clip played. Card and clip were fine both times.
 - **Cause:** `dji_media_player`, a service of its own, had frozen at 00:18:06, eight minutes earlier, while it cleaned up after a `dji_glasses` that our stop had ended. Its last log line is `removeClient:96`; the next step is taking the service's lock. `binderDied` in `libDjiMediaPlayerServer.so` holds the same lock (+0x28) while it can drop the last reference to that client, and dropping it calls `removeClient` `[OFFLINE]`. Every `dji_glasses` started later waited for it in vain. 1 of the 15 stops of that power-on froze it.
 - **Fix `[OFFLINE]`; one session on goggles 2026-12-27 `[LIVE]`:** after Analog, DJI's album played a clip at normal speed without a restart (the owner). The fault came in 1 of 15 stops, so one good session does not prove the fix. `media_player_refresh` in the launcher and in the menu supervisor restarts the service (`dji.media_player` 0, then 1) while the UI is down, before each UI start of ours. It leaves the service alone while the Analog picture runs. UI starts by init itself, such as after a crash, are not covered.
+
+### 54.2 DJI's recorder against ours, from the goggles' menu; Clips and AVI removed (2026-12-27)
+
+`[LIVE]` Three clips of the owner, QUAD at 20 MHz, a session from the menu without the cable, `/vendor` build 6aa1724. The clips were read picture by picture on the PC:
+
+| Clip | Recorder | Pictures | Lost |
+| --- | --- | ---: | ---: |
+| 0063 | ours (DJI was picked during Analog, so ours took over), menu open all the time | 1,590 | 415, 21 % |
+| 0064 | DJI's, 70.4 s, 21.4 Mbit/s | 4,132 | about 2 % (58.7 a second; two lost in a row cannot be told) |
+| 0065 | ours | 2,869 | 174, 6 % |
+
+The live picture did not stutter while DJI's recorder ran, and DJI's album played all three well. Our own player on the goggles stuttered with two clips (speed 0.974 and 0.875). It lists MP4 only, so DJI's MOV was not there.
+
+**The owner's decisions:** DJI's recorder is the default for everyone, also after an upgrade. Our MP4 recorder stays as a choice and as the automatic backup. Our clip player and the AVI recorder are gone, with their code. DJI's album plays the clips.
+
+`[OFFLINE]` That build passed the tests on the PC. **It was not on goggles yet.** The new setting is `rec_mode` in `analog.conf`. The older `dvr_mode=` is not read, which is what moves everyone to DJI's recorder.

@@ -1,38 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Offline ABI/queue and mux/replay tests. No device libraries are loaded. */
+/* Offline ABI/queue and mux tests. No device libraries are loaded. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define N3_AVC_TEST
-#define N3_REPLAY_TEST
-#define N3_REPLAY_FAKE_DECODER
-/* The replay tests run on this clock: decoding, drawing and a slow card move it. */
-static uint64_t sim_us, card_stall;
-static uint64_t now_us(void) { return sim_us; }
-static size_t card_read(void *p, size_t size, size_t n, FILE *f) {
-    sim_us += card_stall;
-    card_stall = 0;
-    return fread(p, size, n, f);
-}
+static uint64_t now_us(void) { return 0; }
 #include "n3_avc.h"
-#include "n3_mjdec.h"
-/* An AVI's pictures in the speed test hold only their place in the clip; decoding them takes time. */
-static unsigned sim_avi_us, sim_avi_at;
-static int sim_mjd_decode(const uint8_t *p, int n, uint32_t *out, int w, int h) {
-    if (!sim_avi_us)
-        return mjd_decode(p, n, out, w, h);
-    sim_us += sim_avi_us;
-    sim_avi_at = p[2] << 8 | p[3];
-    return 0;
-}
-#define fread(p, size, n, f) card_read(p, size, n, f)
-#define mjd_decode sim_mjd_decode
-#include "n3_play.h"
-#undef mjd_decode
-#undef fread
-#include "sdr/dvr_mjpeg.h"
+#include "test_clip_reader.h"
 #define N3_GUARD_TEST
 #define N3_GUARD_ACK "analog-ack"
 #include "n3_guard.h"
@@ -307,7 +283,7 @@ static void avc_test(void) {
     assert(dst[4] == 0x67 && dst[13] == 0x68 && dst[19] == 0x67 && dst[28] == 0x68 && dst[34] == 0x65);
     assert(replay_next(&r, dst, sizeof dst, &delay) == 8 && dst[4] == 0x61);
     assert(!replay_next(&r, dst, sizeof dst, &delay));
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     fclose(f);
 }
 
@@ -361,7 +337,7 @@ static FILE *t_cut(FILE *src, long n, const char *name) {
 static unsigned t_play(FILE *f, unsigned expect) {
     replay r;
     if (!replay_open(&r, f)) {
-        free(r.meta), free(r.kind);
+        replay_free(&r);
         return 0;
     }
     assert(r.frames == expect);
@@ -375,7 +351,7 @@ static unsigned t_play(FILE *f, unsigned expect) {
         played++;
     }
     assert(n == 0);
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     return played;
 }
 static void mp4_crash_test(void) {
@@ -472,7 +448,7 @@ static void mp4_crash_test(void) {
     rewind(g);
     replay r;
     assert(replay_open(&r, g) && r.frames == 1);
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     fclose(g);
     /* Timestamps must increase; a repeat is an error, never a broken file. */
     assert(mp4_nals(&mov, au, t_au(au, 0, 0, 1), 3000, 0) == -1);
@@ -501,7 +477,7 @@ static void mp4_worst_case_test(void) {
     rewind(f);
     replay r;
     assert(replay_open(&r, f) && r.frames == MP4_MAX);
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     fclose(f);
     printf("worst-case moov %u bytes of %u per slot\n", size, MP4_SLOT_B - MP4_SLOT_A);
 }
@@ -530,7 +506,7 @@ static void mp4_old_layout_test(void) {
     static uint8_t dst[256];
     assert(replay_open(&r, f) && r.frames == 2 && r.timescale == 1000);
     assert(replay_next(&r, dst, sizeof dst, &delay) > 0 && delay == 1500000); /* 1500 ticks of 1 ms */
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     fclose(f);
 }
 static void avc_policy_test(void) {
@@ -566,439 +542,6 @@ static void avc_policy_test(void) {
     assert(!avc_orphan(dji, 36, 1 << 20, 0));
 }
 
-static void avi_test(void) {
-    static uint32_t pixels[640 * 360];
-    static uint8_t jpg[DVR_JPEG_CAP];
-    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
-    assert(n > 0);
-    uint8_t hdr[240], chunk[8] = {'0', '0', 'd', 'c'};
-    dvr_build_avi_header(hdr, 640, 360, 40, 1, n + 8, 0);
-    dvr_le32(chunk + 4, n);
-    FILE *f = fopen("roundtrip.avi", "wb+");
-    assert(f);
-    fwrite(hdr, 1, 240, f);
-    fwrite(chunk, 1, 8, f);
-    fwrite(jpg, 1, n, f);
-    rewind(f);
-    replay r;
-    assert(replay_open(&r, f));
-    unsigned delay;
-    assert(replay_next(&r, jpg, sizeof jpg, &delay) == (int)n && delay == 25000);
-    assert(!mjd_decode(jpg, n, pixels, 640, 360));
-    assert((pixels[100] & 255) < 5);
-    assert(mjd_decode(jpg, 12, pixels, 640, 360) < 0);
-    uint8_t bad[] = {255, 216, 255, 196, 0, 3, 0};
-    assert(mjd_decode(bad, sizeof bad, pixels, 640, 360) < 0);
-    fclose(f);
-}
-/* DRI (Issue #29 #9): restart markers are not supported, so a non-zero interval
- * is refused in mjd_parse instead of being decoded into garbage. */
-static void mjd_dri_test(void) {
-    static uint32_t pixels[640 * 360];
-    static uint8_t jpg[DVR_JPEG_CAP], dri[DVR_JPEG_CAP + 6];
-    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
-    assert(n > 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
-    const uint8_t seg[6] = {0xff, 0xdd, 0, 4, 0, 1}; /* DRI, interval 1 MCU */
-    memcpy(dri, jpg, 2);
-    memcpy(dri + 2, seg, 6);
-    memcpy(dri + 8, jpg + 2, n - 2);
-    mjd_ctx_t c = {0};
-    assert(mjd_parse(&c, dri, n + 6) == -8);
-    assert(mjd_decode(dri, n + 6, pixels, 640, 360) == -8);
-    dri[7] = 0; /* DRI with interval 0 means "no restarts": still decodes */
-    assert(mjd_decode(dri, n + 6, pixels, 640, 360) == 0);
-}
-/* Truncated and bit-flipped JPEG and AVI input (Issue #29 #3): every call must
- * return cleanly. Run under ASan/UBSan in CI via N3_TEST_CFLAGS. */
-static uint32_t t_rng = 0x2545f491u;
-static uint32_t t_next(void) {
-    t_rng = t_rng * 1664525u + 1013904223u;
-    return t_rng >> 8;
-}
-static void t_replay_bytes(const uint8_t *data, unsigned len, uint32_t *pixels) {
-    static uint8_t dst[DVR_JPEG_CAP];
-    FILE *f = fopen("fuzz.avi", "wb+");
-    assert(f && fwrite(data, 1, len, f) == len);
-    rewind(f);
-    replay r;
-    unsigned delay;
-    int k;
-    if (replay_open(&r, f))
-        while ((k = replay_next(&r, dst, sizeof dst, &delay)) != 0 && k != -1)
-            if (k > 0)
-                (void)mjd_decode(dst, (mjd_u32)k, pixels, 640, 360);
-    free(r.meta), free(r.kind);
-    fclose(f);
-}
-static void media_fuzz_test(void) {
-    static uint32_t pixels[640 * 360];
-    static uint8_t jpg[DVR_JPEG_CAP], avi[DVR_JPEG_CAP + 256], buf[DVR_JPEG_CAP + 256];
-    for (unsigned i = 0; i < 640 * 360; i++) /* gradient: exercises many Huffman codes */
-        pixels[i] = 0xff000000u | ((i % 640 * 2) & 255) << 16 | ((i / 640 * 3) & 255) << 8 | (i % 251);
-    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
-    assert(n > 700 && !mjd_decode(jpg, n, pixels, 640, 360));
-    for (unsigned len = 0; len < n; len += len < 700 ? 1 : (n >> 6) | 1) /* every header cut */
-        (void)mjd_decode(jpg, len, pixels, 640, 360);
-    for (int i = 0; i < 300; i++) {
-        memcpy(buf, jpg, n);
-        for (int flips = 1 + i % 4; flips; flips--)
-            buf[t_next() % (i & 1 ? 700 : n)] ^= (uint8_t)(1u << (t_next() & 7)); /* odd: headers */
-        (void)mjd_decode(buf, n, pixels, 640, 360);
-    }
-    /* One-frame AVI as the recorder writes it. */
-    unsigned total = 240 + 8 + n + (n & 1);
-    dvr_build_avi_header(avi, 640, 360, 50, 1, n + 8, 0);
-    memcpy(avi + 240, "00dc", 4);
-    dvr_le32(avi + 244, n);
-    memcpy(avi + 248, jpg, n);
-    avi[248 + n] = 0;
-    t_replay_bytes(avi, total, pixels);
-    for (unsigned len = 0; len < total; len += len < 300 ? 1 : (total >> 6) | 1)
-        t_replay_bytes(avi, len, pixels);
-    for (int i = 0; i < 200; i++) {
-        memcpy(buf, avi, total);
-        for (int flips = 1 + i % 3; flips; flips--)
-            buf[t_next() % (i & 1 ? 248 : total)] ^= (uint8_t)(1u << (t_next() & 7)); /* odd: header */
-        t_replay_bytes(buf, total, pixels);
-    }
-}
-/* ---- AVI timeline and write errors (audit P1-8) ---- */
-static int fail_after = -1;
-static int t_write(void *ctx, const void *buf, dvr_u32 len) {
-    if (fail_after >= 0 && (dvr_u32)fail_after < len)
-        return -1;
-    if (fail_after >= 0)
-        fail_after -= (int)len;
-    return fwrite(buf, 1, len, (FILE *)ctx) == len ? 0 : -1;
-}
-static void avi_grid_test(void) {
-    assert(DVR_MAX_FRAMES == 54000u);
-    assert(dvr_grid_fps(576, 0) == 50 && dvr_grid_fps(288, 1) == 50 && dvr_grid_fps(480, 0) == 60 &&
-           dvr_grid_fps(240, 1) == 60);
-    dvr_grid_t g = {0};
-    assert(dvr_grid_place(&g, 50, 1000000) == 0 && g.base_us == 1000000);
-    g.nframes = 1;
-    assert(dvr_grid_place(&g, 50, 1020000) == 0); /* on time */
-    g.nframes = 2;
-    assert(dvr_grid_place(&g, 50, 1100000) == 3); /* slots 2, 3, 4 empty */
-    g.nframes = 6;
-    assert(dvr_grid_place(&g, 50, 1105000) == -1 && g.dropped == 1); /* slot 5 already filled */
-    assert(dvr_grid_place(&g, 50, 900000) == -1 && g.dropped == 2);
-    /* 100 s outage: padded 10 s, then the grid restarts at the next frame. */
-    assert(dvr_grid_place(&g, 50, 101000000) == 500);
-    g.nframes = 507;
-    assert(dvr_grid_place(&g, 50, 101020000) == 0);
-
-    /* A clip with dropped frames still plays in real time: zero-size chunks hold. */
-    static uint32_t pixels[640 * 360];
-    static uint8_t jpg[DVR_JPEG_CAP], dst[DVR_JPEG_CAP];
-    static dvr_idx_entry_t idx[8];
-    unsigned n = dvr_encode_jpeg_argb(pixels, 640, 360, jpg, sizeof jpg);
-    FILE *f = fopen("grid.avi", "wb+");
-    uint8_t hdr[240];
-    assert(f && fwrite(hdr, 1, 240, f) == 240);
-    dvr_grid_t w = {.fps = 50};
-    assert(!dvr_avi_put(&w, idx, 8, jpg, n, t_write, f));
-    assert(!dvr_avi_put(&w, idx, 8, NULL, 0, t_write, f) && !dvr_avi_put(&w, idx, 8, NULL, 0, t_write, f));
-    assert(!dvr_avi_put(&w, idx, 8, jpg, n, t_write, f));
-    assert(w.nframes == 4 && w.placeholders == 2 && idx[1].size == 0 && idx[1].offset == 4 + 8 + ((n + 1) & ~1u));
-    assert(dvr_idx_flags(&idx[0]) == 0x10 && dvr_idx_flags(&idx[1]) == 0);
-    dvr_build_avi_header(hdr, 640, 360, w.fps, w.nframes, w.movi_bytes, 0);
-    assert(!fseek(f, 0, SEEK_SET) && fwrite(hdr, 1, 240, f) == 240);
-    rewind(f);
-    replay r;
-    unsigned delay;
-    assert(replay_open(&r, f) && r.frames == 4 && r.fps == 50);
-    assert(replay_next(&r, dst, sizeof dst, &delay) == (int)n && delay == 20000);
-    assert(replay_next(&r, dst, sizeof dst, &delay) == REPLAY_HOLD && delay == 20000);
-    assert(replay_next(&r, dst, sizeof dst, &delay) == REPLAY_HOLD);
-    assert(replay_next(&r, dst, sizeof dst, &delay) == (int)n);
-    assert(!replay_next(&r, dst, sizeof dst, &delay));
-    /* A failed write is reported and does not count the frame. */
-    fail_after = 4;
-    assert(dvr_avi_put(&w, idx, 8, jpg, n, t_write, f) == -1 && w.nframes == 4);
-    fail_after = 8;
-    assert(dvr_avi_put(&w, idx, 8, jpg, n, t_write, f) == -1 && w.nframes == 4);
-    fail_after = -1;
-    fclose(f);
-}
-/* Issue #46: MP4 replay writes the decoded 4:2:0 planes straight into the NV12 surface. */
-static int ov_on_row(const void *ctx, int y, int chroma) {
-    (void)ctx;
-    return y + chroma >= 2 && y < 4; /* an item on display rows 2-3, as ui_on_row reports it */
-}
-static int ov_calls;
-static void ov_compose(uint8_t *row, int y, int chroma, const void *ctx) {
-    assert(ctx == &ov_calls && y >= 1 && y <= 3);
-    ov_calls++;
-    memset(row, chroma ? 0xc0 : 0xe0, 4);
-}
-static void play_nv12_test(void) {
-    enum { W = 64, H = 8, SY = 72, SC = 40, DS = 96 };
-    static uint8_t y[SY * H], u[SC * H / 2], v[SC * H / 2], dst[DS * H * 3 / 2];
-    for (unsigned i = 0; i < sizeof y; i++)
-        y[i] = (uint8_t)(i * 7 + 1);
-    for (unsigned i = 0; i < sizeof u; i++) {
-        u[i] = (uint8_t)(i * 3 + 100);
-        v[i] = (uint8_t)(i * 5 + 200);
-    }
-    uint8_t *plane[3] = {y, u, v};
-    const int stride[3] = {SY, SC, SC};
-    for (int pass = 0; pass < 2; pass++) {
-        play_overlay ov = {ov_on_row, ov_compose, &ov_calls};
-        memset(dst, 0x5a, sizeof dst);
-        ov_calls = 0;
-        assert(play_to_nv12(plane, stride, W, H, dst, DS, pass ? &ov : NULL));
-        for (unsigned r = 0; r < H; r++)
-            for (unsigned x = 0; x < DS; x++) {
-                uint8_t want = x >= W ? 0x5a : pass && (r == 2 || r == 3) && x < 4 ? 0xe0 : y[r * SY + x];
-                assert(dst[r * DS + x] == want);
-            }
-        for (unsigned c = 0; c < H / 2; c++)
-            for (unsigned x = 0; x < DS; x++) {
-                uint8_t want = x >= W                       ? 0x5a
-                               : pass && c == 1 && x < 4    ? 0xc0 /* chroma row of display rows 2-3 */
-                               : x & 1                      ? v[c * SC + x / 2]
-                                                            : u[c * SC + x / 2];
-                assert(dst[DS * H + c * DS + x] == want);
-            }
-        assert(ov_calls == (pass ? 3 : 0)); /* luma 2 and 3, chroma 1: no other row was composed */
-    }
-    /* Widths the surface cannot take are refused before anything is written. */
-    memset(dst, 0x5a, sizeof dst);
-    assert(!play_to_nv12(plane, stride, W + 1, H, dst, DS, NULL));
-    assert(!play_to_nv12(plane, stride, W, H, dst, W - 2, NULL));
-    assert(!play_to_nv12(plane, stride, PLAY_NV12_MAX_W + 2, H, dst, 4096, NULL));
-    assert(dst[0] == 0x5a);
-    printf("n3_media: play_to_nv12 ok\n");
-}
-/* ---- Replay speed, with the real replay code on a decoder that only takes time ----
- * Like the N3's with 3 frame threads it hands a picture back two packets later. Each picture carries
- * its number, so a picture decoded without the one it refers to is seen. */
-#define SIM_N 1800u
-#define SIM_LAG 2u
-static unsigned sim_decode_us, sim_draw_us, sim_in[8], sim_n, sim_last, sim_out, sim_draws;
-static uint32_t sim_time[SIM_N + 1]; /* 90 kHz */
-static int sim_decode(void *ctx, frame_prefix *v, int *got, void *packet) {
-    (void)ctx;
-    uint8_t *p;
-    int size;
-    memcpy(&p, (uint8_t *)packet + 0x18, sizeof p);
-    memcpy(&size, (uint8_t *)packet + 0x2c, sizeof size);
-    for (int i = 0; i + 8 <= size; i++) {
-        const int type = p[i + 4] & 31;
-        if (memcmp(p + i, "\0\0\0\1", 4) || (type != 1 && type != 5))
-            continue;
-        const unsigned n = (p[i + 5] & 127u) << 14 | (p[i + 6] & 127u) << 7 | (p[i + 7] & 127u);
-        assert(type == 5 || n == sim_last + 1); /* the picture it refers to was decoded */
-        sim_last = sim_in[sim_n++] = n;
-        sim_us += sim_decode_us;
-        break;
-    }
-    *got = sim_n > (size ? SIM_LAG : 0);
-    if (*got) {
-        sim_out = sim_in[0];
-        memmove(sim_in, sim_in + 1, --sim_n * sizeof *sim_in);
-        v->w = 1920, v->h = 1080, v->format = 0;
-    }
-    return size;
-}
-static void sim_packet(void *packet) { (void)packet; }
-static int h264_open(void) {
-    static uint8_t picture[1920 * 1080];
-    static frame_prefix frame = {.data = {picture, picture, picture}, .stride = {1920, 960, 960}};
-    av.ctx = av.frame = &frame;
-    av.decode = sim_decode;
-    av.packet_init = sim_packet;
-    sim_n = 0;
-    return 1;
-}
-static int sim_row(const void *ctx, int y, int chroma) {
-    (void)ctx;
-    if (!y && !chroma)
-        sim_us += sim_draw_us, sim_draws++;
-    return 0;
-}
-/* A key picture every 30, a lost picture now and then, and one second without a signal. */
-static void sim_clip(const char *name) {
-    const uint8_t sps[] = {0, 0, 0, 1, 0x67, 1, 2, 3}, pps[] = {0, 0, 0, 1, 0x68, 1};
-    static n3_mp4 m;
-    FILE *f = fopen(name, "wb+");
-    assert(f && !mp4_begin(&m, f) && !mp4_nals(&m, sps, sizeof sps, 0, 1) && !mp4_nals(&m, pps, sizeof pps, 0, 1));
-    m.frame_ticks = 1502;
-    uint32_t t = 0;
-    for (unsigned i = 0; i < SIM_N; i++) {
-        uint8_t pic[40] = {0, 0, 0, 1, i % 30 ? 0x41 : 0x65, 128 | i >> 14, 128 | (i >> 7 & 127), 128 | (i & 127)};
-        memset(pic + 8, 0x55, sizeof pic - 8);
-        assert(!mp4_nals(&m, pic, sizeof pic, t, 0));
-        sim_time[i] = t;
-        t += i == 400 ? 90000 : i % 23 == 7 ? 3003 : 1502;
-    }
-    sim_time[SIM_N] = t;
-    assert(!mp4_finish(&m) && !fclose(f));
-}
-static uint64_t clip_us(unsigned i) { return (uint64_t)sim_time[i] * 100u / 9u; }
-/* The loop of n3_analog_disp.c. stall_at: the card keeps the read of that picture waiting for 3 s. */
-static replay_stats sim_play(const char *name, unsigned decode_us, unsigned stall_at) {
-    static uint8_t surface[1920 * 1080 * 3 / 2];
-    const play_overlay ov = {sim_row, NULL, NULL};
-    replay r;
-    FILE *f = fopen(name, "rb");
-    assert(f && replay_open(&r, f) && r.frames == SIM_N);
-    sim_us += 123456;
-    r.due = sim_us - 90000; /* the LCD changed its rate first */
-    av.ctx = NULL;
-    sim_decode_us = decode_us;
-    sim_draw_us = 3000;
-    sim_draws = 0;
-    uint64_t origin = 0;
-    for (;;) {
-        if (now_us() < r.due) {
-            sim_us = r.due;
-            continue;
-        }
-        const uint64_t due = r.due;
-        const int show = replay_pace(&r, now_us());
-        if (r.index >= stall_at)
-            card_stall = 3000000, stall_at = SIM_N + 1;
-        const int got = replay_frame(&r, show, NULL, surface, 1920, &ov);
-        if (!got)
-            break;
-        assert(got == 2);
-        if (r.all.decoded == 1)
-            origin = r.all.wall_from;
-        else if (!r.all.restarts) /* every picture at its own time (us are cut off), also around a jump */
-            assert(due - origin + 2000 > clip_us(sim_out) && due - origin < clip_us(sim_out) + 2000);
-    }
-    const uint64_t wall = now_us() - r.all.wall_from;
-    assert(sim_out == SIM_N - 1 && sim_draws == r.all.drawn); /* the last picture came out */
-    assert(r.all.decoded + r.all.skipped == SIM_N);
-    const uint64_t clip = r.all.clip_us;
-    assert(clip + 2000 > clip_us(SIM_N) && clip < clip_us(SIM_N) + 2000); /* no time is lost */
-    const replay_stats s = r.all;
-    replay_log(&r, now_us(), 1);
-    assert((double)clip / (double)(wall - s.stall_us) >= 0.98);
-    free(r.meta), free(r.kind);
-    fclose(f);
-    return s;
-}
-static void replay_speed_test(void) {
-    sim_clip("speed.mp4");
-    replay_stats s = sim_play("speed.mp4", 12000, SIM_N + 1); /* fast enough: every picture is shown */
-    assert(s.drawn == SIM_N && !s.jumps && !s.restarts);
-    s = sim_play("speed.mp4", 15000, SIM_N + 1); /* with drawing too slow, without fast enough */
-    assert(s.decoded == SIM_N && s.drawn < SIM_N && s.drawn > SIM_N / 2 && !s.restarts);
-    /* 19.9 ms were measured on the goggles; next to the live picture it can only be more. */
-    const unsigned slow[] = {20000, 26000, 31000};
-    for (int i = 0; i < 3; i++) {
-        s = sim_play("speed.mp4", slow[i], SIM_N + 1);
-        assert(!s.restarts && s.jumps && s.drawn * 10 > s.decoded * 9); /* what is decoded is shown */
-        assert(s.lag_max < 700000);
-        const unsigned p50 = replay_decode_us(&s, 50);
-        assert(p50 >= slow[i] && p50 < slow[i] + 250);
-    }
-    /* The card stops for 3 s: the clip waits and nothing is left out. */
-    s = sim_play("speed.mp4", 12000, 300);
-    assert(s.restarts == 1 && s.stall_us == 3000000 && !s.skipped);
-    /* The same clip without its table of key pictures: they are found in the file. */
-    const replay_stats with = sim_play("speed.mp4", 26000, SIM_N + 1);
-    static uint8_t front[MP4_FRONT];
-    FILE *f = fopen("speed.mp4", "rb+");
-    assert(f && fread(front, 1, sizeof front, f) == sizeof front);
-    unsigned cut = 0;
-    for (size_t i = 0; i + 4 <= sizeof front; i++)
-        if (!memcmp(front + i, "stss", 4))
-            memcpy(front + i, "free", 4), cut++;
-    assert(cut && !fseek(f, 0, SEEK_SET) && fwrite(front, 1, sizeof front, f) == sizeof front && !fclose(f));
-    s = sim_play("speed.mp4", 26000, SIM_N + 1);
-    assert(s.jumps == with.jumps && s.skipped == with.skipped && s.jumps);
-    printf("n3_media: replay speed ok (%u of %u drawn at 26 ms each)\n", s.drawn, SIM_N);
-}
-/* An AVI on its 60 Hz grid with `real` pictures a second, the rest are placeholders. Drawing (render_nv12 in
- * n3_analog_disp.c) takes 8 ms. Late pictures are left out without decoding them: each stands alone. */
-static void avi_speed(unsigned real, unsigned decode_us) {
-    uint8_t hdr[240], pic[21] = {255, 216}; /* odd: the chunks are padded */
-    static uint8_t is_real[SIM_N];
-    pic[19] = 255, pic[20] = 217;
-    dvr_build_avi_header(hdr, 640, 360, 60, SIM_N, 0, 0);
-    FILE *f = fopen("speed.avi", "wb+");
-    assert(f && fwrite(hdr, 1, 240, f) == 240);
-    unsigned reals = 0;
-    for (unsigned i = 0; i < SIM_N; i++) {
-        uint8_t chunk[8] = {'0', '0', 'd', 'c'};
-        is_real[i] = (i + 1) * real / 60 != i * real / 60 && (i < 700 || i >= 820); /* 2 s without a signal */
-        reals += is_real[i];
-        pic[2] = i >> 8, pic[3] = i & 255;
-        dvr_le32(chunk + 4, is_real[i] ? sizeof pic : 0);
-        fwrite(chunk, 1, 8, f);
-        if (is_real[i])
-            fwrite(pic, 1, sizeof pic, f), fputc(0, f);
-    }
-    rewind(f);
-    replay r;
-    assert(replay_open(&r, f) && r.fps == 60 && r.frames == SIM_N);
-    sim_avi_us = decode_us;
-    sim_avi_at = SIM_N;
-    sim_us += 1000;
-    r.due = sim_us;
-    unsigned shown = 0, last = SIM_N;
-    for (;;) {
-        if (now_us() < r.due) {
-            sim_us = r.due;
-            continue;
-        }
-        const int show = replay_pace(&r, now_us());
-        const int got = replay_frame(&r, show, NULL, NULL, 0, NULL);
-        if (!got)
-            break;
-        /* what is on the display belongs to this moment of the clip: no newer picture was left out */
-        unsigned at = r.index;
-        while (at && !is_real[at - 1])
-            at--;
-        assert(!at || sim_avi_at == at - 1);
-        if (!show)
-            continue;
-        shown += sim_avi_at != last;
-        last = sim_avi_at;
-        sim_us += 8000;
-    }
-    const uint64_t wall = now_us() - r.all.wall_from;
-    printf("n3_media: AVI, %u pictures/s at %u us: speed %.3f, %u of %u shown, %u restarts\n", real, decode_us,
-           (double)r.all.clip_us / (double)wall, shown, reals, r.all.restarts);
-    assert(r.all.decoded + r.all.skipped == SIM_N && r.index == SIM_N);
-    assert((double)r.all.clip_us / (double)wall >= 0.98 && !r.all.restarts && r.all.lag_max < 200000);
-    /* as many as there is time for, less one in five for the grid */
-    const uint64_t fit = wall / (decode_us + 8000);
-    assert(shown * 10 >= (fit < reals ? fit : reals) * 8);
-    sim_avi_us = 0;
-    fclose(f);
-}
-static void avi_speed_test(void) {
-    avi_speed(24, 26000);
-    avi_speed(44, 10000);
-    avi_speed(44, 18000);
-    avi_speed(44, 22000);
-    avi_speed(60, 14000);
-    avi_speed(60, 40000);
-}
-/* A clip with nothing to jump to (an MP4 with one key picture): its clock restarts, as before. */
-static void replay_pace_test(void) {
-    replay r = {.due = 5000000, .period = 16667, .cost = 5000, .mean = 16667};
-    r.all.decoded = 1;
-    assert(replay_pace(&r, r.due) && replay_pace(&r, r.due + 16667)); /* on time, within a picture */
-    assert(!replay_pace(&r, r.due + 16668) && r.dropped);
-    assert(replay_pace(&r, r.due + 16668) && !r.dropped); /* every second one is drawn */
-    r.cost = 17000;                                       /* dropping cannot catch up: draw them all */
-    assert(replay_pace(&r, r.due + 16668) && replay_pace(&r, r.due + 16668));
-    assert(replay_pace(&r, 5000000 + REPLAY_RESYNC_US + 1) && r.due == 5000000 + REPLAY_RESYNC_US + 1);
-    assert(r.all.restarts == 1 && !r.all.jumps);
-    /* A decoder that swallows pictures never loses their time. */
-    replay h = {0};
-    for (unsigned i = 0; i < 20; i++)
-        replay_hold(&h, 100 + i);
-    assert(h.nheld == REPLAY_HELD && replay_read_at(&h) == 20 * 100 + 190);
-}
-
 int main(void) {
     guard_test();
     guard_lease_test();
@@ -1007,14 +550,6 @@ int main(void) {
     mp4_worst_case_test();
     mp4_old_layout_test();
     avc_policy_test();
-    avi_test();
-    mjd_dri_test();
-    media_fuzz_test();
-    avi_grid_test();
-    play_nv12_test();
-    replay_pace_test();
-    replay_speed_test();
-    avi_speed_test();
     printf("n3_media: all tests passed\n");
     return 0;
 }

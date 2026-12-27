@@ -1219,11 +1219,11 @@ class AnalogController:
         return False, [], (r.stdout + "\n" + r.stderr).strip() or "No scan rows returned"
 
     def set_dvr(self, action: str = "toggle", preset: str = "auto") -> tuple[bool, str]:
-        """Start, stop, or toggle on-goggles AVC or MJPEG DVR recording during Analog."""
+        """Start, stop, or toggle on-goggles recording during Analog."""
         act = action.strip().lower()
         if act not in ("start", "stop", "toggle"):
             return False, f"Invalid DVR action {action!r} (expected start, stop, or toggle)"
-        if preset not in ("auto", "avi", "mp4", "mp4-osd", "dji"):
+        if preset not in ("auto", "dji", "mp4", "mp4-osd"):
             return False, f"Invalid DVR preset {preset!r}"
         if not self._has_adb():
             return False, "ADB not connected"
@@ -1232,20 +1232,18 @@ class AnalogController:
             f"pgrep -x s2_sdr_daemon >/dev/null 2>&1 || {ANALOG_LIVE_CHECK} || {{ echo NO_DAEMON; exit 0; }}; "
             + (
                 "" if act == "stop"
-                else "grep -q '^recording=1' avc.status analog.status 2>/dev/null || "
+                else "grep -q '^recording=1' avc.status 2>/dev/null || "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
-            + f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
-            f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
+            + f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
-            f"else echo 'record-{act}' >> analog.cmd || exit 1; fi; "
             "sleep 0.6; i=0; "
             + (
                 # The MP4 worker reports only once the encoder is up, about a second in. DJI's recorder
                 # may need 6 s to answer, and our own takes over when it does not: up to 12 s in all, but
                 # after 5 s only while a recorder still starts.
-                "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null && [ $i -lt 114 ] "
+                "while ! grep -q '^recording=1' avc.status 2>/dev/null && [ $i -lt 114 ] "
                 "&& { [ $i -lt 50 ] || [ -f avc.request ] || [ -f djirec.active ]; }; "
                 "do sleep 0.1; i=$((i+1)); done; "
                 if act == "start"
@@ -1255,7 +1253,7 @@ class AnalogController:
                 "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
             +
-            "if [ -f avc.status ]; then cat avc.status; else cat analog.status; fi",
+            "if [ -f avc.status ]; then cat avc.status; else echo recording=0; fi",
             timeout=20.0 if act == "start" else 13.0,
         )
         if r.returncode:
@@ -1286,7 +1284,7 @@ class AnalogController:
             return False, [], "ADB not connected"
         result = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
-            "active=$(if [ -f avc.status ]; then cat avc.status; else cat analog.status 2>/dev/null; fi); "
+            "active=$(cat avc.status 2>/dev/null); "
             "busy=$(echo \"$active\" | grep -q '^recording=1' && echo \"$active\" | sed -n 's/^dvr_file=//p'); "
             f"for d in {' '.join(DVR_ROOTS)}; do "
             '[ -d "$d" ] || continue; for f in "$d"/*.[aA][vV][iI] "$d"/*.[mM][pP]4 "$d"/*.[mM][oO][vV]; do '
@@ -1313,7 +1311,7 @@ class AnalogController:
     def pull_dvr_clip(
         self, remote_path: str | None = None, local_dir: Path | None = None
     ) -> tuple[bool, Path | None, str]:
-        """Pull an AVI, MOV or MP4 DVR clip from the goggles to the local PC."""
+        """Pull a DVR clip (MOV or MP4, or an AVI of an older version) from the goggles to the local PC."""
         if not self._has_adb():
             return False, None, "ADB not connected"
         target = remote_path

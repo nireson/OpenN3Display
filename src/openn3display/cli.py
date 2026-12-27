@@ -131,13 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     p_asy = sub.add_parser("analog-synth", help="Run 1080p60 synthetic color-bars test on goggles")
     p_asy.add_argument("--duration", type=_whole(1, SYNTH_MAX_SEC), default=6,
                        help=f"Seconds, 1 to {SYNTH_MAX_SEC} (default 6)")
-    p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles AVI, MP4 or MOV DVR recordings")
+    p_advr = sub.add_parser("analog-dvr", help="Control or pull on-goggles DVR recordings (MOV or MP4)")
     p_advr.add_argument("action", choices=["start", "stop", "toggle", "list", "pull"])
     p_advr.add_argument("--out-dir", default=None)
     p_advr.add_argument("--clip", help="Remote path reported by analog-dvr list")
-    p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd", "dji"], default="auto",
-                        help="auto records MP4, then AVI if MP4 fails, or with DJI's recorder if that is picked "
-                             "on the goggles. Every format needs an SD card in the goggles")
+    p_advr.add_argument("--format", choices=["auto", "dji", "mp4", "mp4-osd"], default="auto",
+                        help="auto uses the recorder picked on the goggles: DJI's, unless MP4 is picked. Our own MP4 "
+                             "takes over if DJI's recorder fails. Every format needs an SD card in the goggles")
 
     args = ap.parse_args(argv)
     cfg = load_settings()

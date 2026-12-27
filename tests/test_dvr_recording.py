@@ -81,28 +81,17 @@ def test_nothing_records_without_an_sd_card() -> None:
     control = _function(dvr, "record_control")
     refuse = control.index("if (!sd_card_present()) {")
     assert '"NO SD CARD - NOT RECORDING", 1, "No SD card, not recording"' in control[refuse:] and refuse < control.index("AVC_REQUEST, O_CREAT")
-    assert refuse < control.index('"record-start')
-    # A card pulled out while recording must not continue as AVI somewhere else.
-    poll = _function(dvr, "dvr_poll")
-    assert re.search(r"int again = [^;]*sd_card_present\(\)", poll)
     # Only the colour-bar bench (--avc-synth) may write to /data.
     assert "int internal = synth;" in _function(avc, "avc_run")
 
 
-def test_avi_recorder_has_no_internal_folder() -> None:
-    daemon = _source("s2_sdr_daemon_n3.c")
-    clip = _function(daemon, "dvr_open_clip")
-    assert "dvr_sd_mounted()" in clip
-    for path in ("/sdcard/", "emulated", "ODJI_DIR"):
-        assert path not in clip, path
-    # A new card has no DCIM folder yet.
-    assert clip.index('sys_mkdir("/mnt/media_rw/sdcard0/DCIM", ') < clip.index("sys_mkdir(root, ")
-
-
-def test_format_label_names_one_format() -> None:
-    control = _function(_source("n3_dvr.h"), "record_control")
-    assert "if (mode != 1) {" in control
-    assert '"MP4 CLEAN / AVI"' not in _source("n3_analog_disp.c")
+def test_there_is_no_avi_recorder_and_no_player() -> None:
+    """The owner's decision (2026-12-27): DJI's recorder, our MP4 behind it, and DJI's album to watch the clips."""
+    for name in ("s2_sdr_daemon_n3.c", "n3_analog_disp.c", "n3_dvr.h", "n3_avc.h", "n3_menu.h", "n3_ui_draw.h",
+                 "mod_n3_menu.c", "n3_analog_launcher.sh"):
+        text = _source(name)
+        for gone in ("AVI", "mjpeg", "MJPEG", "record-start", "record-stop", "MP_CLIPS", "TILE_CLIPS", "replay_"):
+            assert gone not in text, (name, gone)
 
 
 HALF = r"""
@@ -153,74 +142,3 @@ def test_recorder_threads_share_the_rows_and_report() -> None:
     # Before DJI's programs (nice 8 lost a fifth of the pictures), behind the live picture's helpers, never real time, never core 0.
     assert "SCHED_FIFO" not in avc and "if (setpriority(PRIO_PROCESS, 0, -4))\n        fprintf(" in run
     assert int(re.search(r"#define RENDER_HELPER_NICE \(?(-\d+)", _source("n3_analog_disp.c"))[1]) < -4 and "for (int i = 1; i <= 3; ++i)" in run
-
-
-def test_mp4_replay_keeps_real_time_speed() -> None:
-    """Issue #46: 1080p60 MP4 clips replayed at ~20 fps (1/3 speed) on one A55 core."""
-    play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")
-    # Frame threads by name through an AVDictionary (no AVCodecContext offsets); without
-    # av_dict_set the decoder still opens, single-threaded.
-    opened = _function(play, "h264_start")
-    assert '"av_dict_set"' in opened and '"av_dict_free"' in opened
-    assert '"threads", REPLAY_DECODE_THREADS' in opened and '"thread_type", "frame"' in opened
-    assert "threaded ? &opts : NULL" in opened
-    assert opened.index("dict_free(&opts); /* avcodec_open2") > opened.index("int rc = start(")
-    # Its threads would inherit the display thread's single core.
-    assert opened.index("sched_setaffinity(0, sizeof wide") < opened.index("int rc = start(")
-    assert opened.index("sched_setaffinity(0, sizeof pinned") > opened.index("int rc = start(")
-    assert "CPU_SET(0," not in opened
-    sym = _function(play, "av_util_sym")
-    assert "RTLD_DEFAULT" in sym and '"libavutil.so"' in sym
-    # Frame threads answer got == 0 at first; the end of the clip drains them.
-    frame = _function(play, "replay_frame")
-    assert "for (int got = 0; !got;)" in frame and "(!len && !got)" in frame
-    # 1920x1080 4:2:0 straight into the NV12 surface: no 640x360 ARGB round trip for MP4.
-    assert "play_to_nv12(v->data, v->stride, 1920, 1080, nv12" in frame
-    assert "mjd_clamp8" not in frame and "canvas[" not in frame
-    assert "vst2q_u8" in _function(play, "play_uv_row")
-    # The loop draws only pictures that are on time and leaves AVI on its 640x360 path.
-    loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
-    pace = loop.index("replay_pace(&player, now)")
-    assert pace < loop.index("replay_frame(&player, show,") < loop.index("if (!show) continue;")
-    assert "if (got == 1) render_nv12(work_canvas" in loop
-    assert loop.index('ui_banner(&ui, "Playing a clip') < loop.index("replay_frame(")
-    assert "usleep(5000); continue;" not in loop
-    assert "player.due = now_us();" in _function(_source("n3_dvr.h"), "dvr_collect")
-    # Measured on every replay: a line every 2 s and one for the whole clip.
-    assert loop.index("replay_log(&player, now, 0);") < loop.index("if (now < player.due)")
-    end = _function(_source("n3_dvr.h"), "end_replay")
-    assert end.index("replay_log(&player, now_us(), 1);") < end.index("replay_close(&player);")
-
-
-def test_replay_decodes_without_deblocking_only_if_the_library_takes_it() -> None:
-    play = _source("n3_play.h")
-    start, opened = _function(play, "h264_start"), _function(play, "h264_open")
-    assert 'cheap = cheap && threaded && dict_set(&opts, "skip_loop_filter", "all", 0) >= 0;' in start
-    # Refused: a new decoder without the option.
-    assert opened.index("h264_start(1)") < opened.index("av.free_ctx(&av.ctx);") < opened.index("return h264_start(0);")
-
-
-def test_hardware_replay_is_normal_and_in_a_process_of_its_own() -> None:
-    vdec, play, dvr, disp = (_source(n) for n in ("n3_vdec.h", "n3_play.h", "n3_dvr.h", "n3_analog_disp.c"))
-    assert '#define NO_HW_REPLAY_PATH "/data/local/tmp/odji/no_hw_replay"' in vdec
-    # A menu session has about 100 MB available. This decoder takes 6 of them, the software one 28 (goggles, 2026-12-26).
-    # A limit of 128 MB once kept it from ever starting there.
-    assert "vdec_die(\"memory\"" not in vdec
-    main = disp[disp.index("int main(int argc"):]
-    assert main.count("vdec.wanted = access(NO_HW_REPLAY_PATH, F_OK) != 0;") == 1 and "HW_REPLAY_PATH" not in play + dvr
-    # Nothing starts with that file, and the clip's file is opened before.
-    opened = play[play.index("/* After replay_open, on the clip service"):]
-    assert opened.index("!vdec.wanted || r->fps") < opened.index("vdec_start()")
-    service = _function(dvr, "svc_open")
-    assert service.index("replay_open(&player, f)") < service.index("replay_hw_open(&player);")
-    # The process branches off before the renderer opens anything of DJI's.
-    assert main.index("vdec_main(atoi(argv[2]))") < main.index('dlopen("libduml_hal.so"') and main.index("vdec_check(argv[2])") < main.index("hal_init(devs)")
-    # The renderer's own devices are the same, and it exports nothing: its recorder uses the same decoder library.
-    assert 'devs[0] = (duss_hal_dev_desc_t){ "/dev/ion0"' in disp and 'devs[1] = (duss_hal_dev_desc_t){ "/dev/dji_display"' in disp
-    assert "static duss_hal_dev_desc_t devs[3];" in disp and "vcodec" not in disp
-    assert "export-dynamic" not in _source("build_userspace.ps1")
-    # A picture that is not ready yet: the surface is kept, nothing is pushed, the keys are looked at again.
-    loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
-    assert loop.index("if (!got)") < loop.index("if (got == REPLAY_NOT_YET) { usleep(1000); continue; }") < loop.index("disp_push(")
-    # The log says which decoder it was.
-    assert "decoder=%s" in _function(play, "replay_log") and "hw_error=" in _function(play, "replay_log")

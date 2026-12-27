@@ -47,8 +47,8 @@ static void suite_conf(void)
     conf_put("conf_v=2\nosd=1\nfuture=9\n");
     CHECK(conf_set_int(CONF, "osd", 0));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\n"));
-    CHECK(conf_set_int(CONF, "dvr_mode", 2)); /* key absent: added at the end */
-    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\ndvr_mode=2\n"));
+    CHECK(conf_set_int(CONF, "rec_mode", 2)); /* key absent: added at the end */
+    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\nrec_mode=2\n"));
     conf_put("conf_v=2\nosd=1"); /* last line without a line end */
     CHECK(conf_set_int(CONF, "aspect169", 1));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=1\naspect169=1\n"));
@@ -80,10 +80,10 @@ static void suite_conf(void)
 #define S 1000000ULL
 #define MS 1000ULL
 static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER,
-                                          MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
+                                          MP_ASK_SCAN, MP_ASK_LEAVE };
 enum { N_OPEN = sizeof OPEN_PAGES / sizeof OPEN_PAGES[0] };
 /* The keys after the first OK that reach each of them: D down, R right, O OK. */
-static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDO", "DDDOO", "DDDORO", "DDDODO", "DDRO", "DRO", "DDDRO" };
+static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDO", "DDDOO", "DDDORO", "DDDODO", "DRO", "DDDRO" };
 
 /* Joystick ready, menu closed, tuned to A1 (band 4), time 10 s. */
 static n3_menu ready(void)
@@ -203,7 +203,7 @@ static void menu_no_stick(void)
 static void menu_tiles(void)
 {
     static const int main_tiles[4][2] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
-                                          { SET_ASPECT, TILE_CLIPS },
+                                          { SET_ASPECT, TILE_NONE },
                                           { TILE_MORE, TILE_LEAVE } };
     CHECK(menu_rows(MP_MAIN) == 4);
     for (int r = 0; r < 4; r++)
@@ -226,7 +226,7 @@ static void menu_tiles(void)
     CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 1) == 1);
     CHECK(menu_tile(MP_RECEIVER, 2, 0) == TILE_BACK && menu_tile(MP_RECEIVER, 2, 1) == SET_VSIGN);
     CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
-    CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_CLIPS) == 0 && menu_rows(MP_LOADING) == 0);
+    CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_LOADING) == 0);
 
     /* Defaults the menu shows are the receiver's (n3_menu.h, read when built) */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
@@ -240,9 +240,9 @@ static void menu_tiles(void)
     menu_key(&m, MK_RIGHT, 11 * S);
     CHECK(tile(&m) == TILE_FIND);
     menu_key(&m, MK_DOWN, 11 * S);
-    CHECK(tile(&m) == TILE_CLIPS);
+    CHECK(tile(&m) == SET_ASPECT && m.col == 0); /* a one-tile row */
     for (int i = 0; i < 2; i++) menu_key(&m, MK_UP, 11 * S);
-    CHECK(tile(&m) == TILE_CHANNEL && m.col == 0); /* a one-tile row */
+    CHECK(tile(&m) == TILE_CHANNEL && m.col == 0);
     menu_key(&m, MK_UP, 11 * S);
     CHECK(tile(&m) == TILE_MORE); /* wraps */
     menu_key(&m, MK_RIGHT, 11 * S);
@@ -283,7 +283,7 @@ static void menu_tiles(void)
 static void menu_groups(void)
 {
     static const struct { menu_page_t page, parent; int tile; } up[] = {
-        { MP_CHANNEL, MP_MAIN, TILE_CHANNEL }, { MP_MORE, MP_MAIN, TILE_MORE }, { MP_CLIPS, MP_MAIN, TILE_CLIPS },
+        { MP_CHANNEL, MP_MAIN, TILE_CHANNEL }, { MP_MORE, MP_MAIN, TILE_MORE },
         { MP_ASK_SCAN, MP_MAIN, TILE_FIND }, { MP_ASK_LEAVE, MP_MAIN, TILE_LEAVE },
         { MP_PICTURE, MP_MORE, TILE_PICTURE }, { MP_FILTERS, MP_MORE, TILE_FILTERS }, { MP_RECEIVER, MP_MORE, TILE_RECEIVER },
     };
@@ -340,21 +340,9 @@ static void menu_questions(void)
     CHECK(tile(&m) == TILE_YES && act(&m, MK_OK, 11 * S) == ACT_LEAVE && m.page == MP_CLOSED);
 }
 
-/* Clips: opening lists them; up and down step, OK plays. */
-static void menu_clips(void)
+static void menu_record(void)
 {
     n3_menu m = at_page(MP_MAIN);
-    for (int i = 0; i < 2; i++) menu_key(&m, MK_DOWN, 11 * S);
-    menu_key(&m, MK_RIGHT, 11 * S);
-    CHECK(tile(&m) == TILE_CLIPS && act(&m, MK_OK, 11 * S) == ACT_CLIPS_LIST && m.page == MP_CLIPS);
-    menu_action a = menu_key(&m, MK_DOWN, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == 1);
-    a = menu_key(&m, MK_UP, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == -1);
-    CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_CLIP_PLAY && m.page == MP_CLIPS);
-    /* Record and the other actions of the first page */
-    m = at_page(MP_MAIN);
     menu_key(&m, MK_DOWN, 11 * S);
     CHECK(act(&m, MK_OK, 11 * S) == ACT_RECORD && m.page == MP_MAIN && tile(&m) == TILE_RECORD);
 }
@@ -434,7 +422,7 @@ static void suite_menu(void)
     menu_tiles();
     menu_groups();
     menu_questions();
-    menu_clips();
+    menu_record();
     menu_channel();
 }
 
@@ -1134,7 +1122,7 @@ static int touched(const shown *s, int x0, int y0, int x1, int y1)
     return 0;
 }
 
-#define NOTICE40 "MP4 could not start, recording AVI now.."
+#define NOTICE40 "Recording failed: storage full or slow.."
 static n3_menu g_m;
 static hud_view g_hud;
 static ui_view view(menu_page_t page)
@@ -1148,7 +1136,7 @@ static ui_view view(menu_page_t page)
     }
     g_hud = (hud_view){ .bars = 3, .warn = WARN_NONE, .card = 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
-                      .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
+                      .status_line = 1, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ants = 7, .left_shown = 1,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
@@ -1217,7 +1205,7 @@ static void draw_pages(void)
 {
     overlay_rect r[3] = { { 0 } };
     static const int pages[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
-                                 MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
+                                 MP_RECEIVER, MP_ASK_SCAN, MP_ASK_LEAVE };
     /* every tile selected in turn: inside the panel, nothing shortened */
     for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++) {
         ui_view v = view((menu_page_t)pages[p]);
@@ -1239,7 +1227,7 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(drew("Channel") && drew("A1") && drew("5865 MHz") && drew("Record") && drew("Off"));
     CHECK(drew("Find channel") && drew("Search") && drew("Shape") && drew("16:9"));
-    CHECK(!drew("Status") && !drew("Colour") && drew("Clips") && drew("Play") && drew("Settings") && drew("More") && drew("Analog") &&
+    CHECK(!drew("Status") && !drew("Colour") && !drew("Clips") && drew("Settings") && drew("More") && drew("Analog") &&
           drew("Leave"));
     CHECK(!drew("Pick another channel") && !drew("Back to the first page")); /* the first page has no helper line */
     v.rec_s = 134;
@@ -1332,21 +1320,6 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(memcmp(&second, &screen, sizeof screen));
 
-    v = view(MP_CLIPS);
-    v.clip_name[0] = NULL;
-    v.clip_note = "Stop recording first";
-    draw_checked(&v, r);
-    CHECK(drew("Stop recording first") && !drew_part("..."));
-    v.clip_note = NULL;
-    draw_checked(&v, r);
-    CHECK(drew("No recordings yet"));
-    v.clip_name[0] = "DJI_0007.MP4";
-    v.clip_name[1] = "DJI_0006.MP4";
-    v.clip_name[2] = "N3_0005.AVI";
-    v.clip_pick = 1;
-    draw_checked(&v, r);
-    CHECK(drew("DJI_0007.MP4") && drew("DJI_0006.MP4") && drew("N3_0005.AVI") && !drew("No recordings yet"));
-
     v = view(MP_ASK_SCAN);
     draw_checked(&v, r);
     CHECK(drew("Find your channel?") && drew("Stay") && drew("Search"));
@@ -1362,7 +1335,7 @@ static void draw_help(void)
     static const char *const onoff[] = { "On", "Off", NULL };
     static const char *const values[SET_COUNT][10] = {
         [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
-        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" },
+        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "DJI", "MP4 clean", "MP4 + HUD" },
         [SET_VSIGN] = { "+1", "-1" },
         [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
                         "10 MHz only" },
@@ -1392,12 +1365,12 @@ static void draw_help(void)
     g_m.row = 1;
     g_m.col = 1;
     CHECK(menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
-    v.value[SET_FORMAT] = "AVI";
+    v.value[SET_FORMAT] = "DJI";
     v.rec_s = 30;
     draw_checked(&v, r);
-    CHECK(drew("Stop recording first") && drew("AVI"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));
+    CHECK(drew("Stop recording first") && drew("DJI"));
+    CHECK(!strcmp(ui_help(SET_FORMAT, "DJI", 1), "Stop recording first"));
+    CHECK(!strcmp(ui_help(SET_FORMAT, "MP4 clean", 0), "MP4 of the picture alone"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual", 0), "Joins antennas 2 and 3"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
@@ -1924,20 +1897,20 @@ static void cache_blends(void)
 static void suite_cache(void)
 {
     static struct ui_cache cache;
-    static const int pages[] = { MP_CLOSED, MP_CLOSED, MP_CLOSED, MP_MAIN, MP_MORE, MP_CHANNEL, MP_CLIPS, MP_LOADING, MP_ASK_LEAVE };
+    static const int pages[] = { MP_CLOSED, MP_CLOSED, MP_CLOSED, MP_MAIN, MP_MORE, MP_CHANNEL, MP_LOADING, MP_ASK_LEAVE };
     static const char *const ants[] = { "2", "3", "Dual", "Quad", "Auto", "Auto 2", "Auto 3" };
     static const char *const notices[] = { "Saved DJI_0005.MP4", "SD card full", NOTICE40 };
     cache_blends();
     long parts = 0, ready = 0;
     unsigned blocks_most = 0;
     for (int seq = 0; seq < 60; seq++) {
-        ui_view v = view((menu_page_t)pages[dice(9)]);
+        ui_view v = view((menu_page_t)pages[dice(8)]);
         ui_draw(&list, &v);
         CHECK(!list.cache);
         for (int step = 0; step < 40; step++) {
             /* mostly the same picture again, or one thing that changed */
             switch (dice(24)) {
-            case 0: v = view((menu_page_t)pages[dice(9)]); break;
+            case 0: v = view((menu_page_t)pages[dice(8)]); break;
             case 1: case 2: case 3: v.db = -20 - dice(95); break;
             case 4: v.batt_pct = dice(102) - 1; break;
             case 5: v.rec_s = v.rec_s < 0 ? dice(6000) : -1; break;
@@ -1969,12 +1942,12 @@ static void suite_cache(void)
             ui_cache_build(&cache);
             CHECK(cache_missing(&cache) == (before > UI_PART_BUILDS ? before - UI_PART_BUILDS : 0));
         }
-        /* a banner (playback, start-up) after a cached picture shows nothing of it */
-        ui_banner(&list, "Playing a clip | Any key: live picture");
+        /* a banner (start-up) after a cached picture shows nothing of it */
+        ui_banner(&list, "Starting the picture | Please wait");
         CHECK(!list.cache);
         show(&screen, &list);
         static ui_list fresh;
-        ui_banner(&fresh, "Playing a clip | Any key: live picture");
+        ui_banner(&fresh, "Starting the picture | Please wait");
         show(&second, &fresh);
         CHECK(!memcmp(&screen, &second, sizeof screen));
     }

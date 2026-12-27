@@ -117,23 +117,22 @@ def test_receiver_and_renderer_read_the_same_file() -> None:
 
 def test_only_one_of_the_two_uses_video0() -> None:
     """While the thread sends pictures the main loop takes no surface, draws none and pushes none; the receiver's memory stays mapped."""
-    loop = DISP[DISP.index("    while (!g_stop) {\n        avi_active"):]
+    loop = DISP[DISP.index("    while (!g_stop) {\n        ic.scanning"):]
     loop = loop[:loop.index("n3_analog_disp: exiting cleanly")]
     assert "if (pending_slot < 0 && !scan_runs) pending_slot = next_surface(surf_seq++);" in loop
     assert "            if (!scan_runs) {\n                prestage_us += try_prestage_yuv(" in loop
     assert "if (!scan_runs && now - last_inode_check_us >= 500000ULL)" in loop
     # every push of the main loop comes after a stop, or after the way out for a running thread
     stops = [m.start() for m in re.finditer(r"scan_stop\(&surf_seq\)", loop)]
-    assert len(stops) == 4
+    assert len(stops) == 3
     assert "race_held = rows_ahead;" in DISP and loop.count("(g_race.on && !race_held)") == 2
     assert "const uint64_t pushed = sent_at = now_us();\n            rc = disp_push(" in loop and "scan_start(shm, sgen, sent_at, surf_seq" in loop
-    clip, stale, live = (m.start() for m in re.finditer(r"disp_push\(disp_inst", loop))
-    assert loop.index("        if (playing) {\n            scan_stop(&surf_seq);") < clip
+    stale, live = (m.start() for m in re.finditer(r"disp_push\(disp_inst", loop))
     assert loop.index("                    if (scan_runs) {\n                        scan_stop(&surf_seq);") < stale
     assert stale < loop.index("        if (scan_runs) {\n            scan_show(") < loop.index("goto report;") < live
     assert live < loop.index("scan_start(shm, sgen,") < loop.index("report:;")
-    top = loop[loop.index("        if (scan_runs && ("):loop.index("        if (was_playing && !playing)")]
-    for need in ("ic.menu.page != MP_CLOSED", "playing", "ic.scanning", "g_dl.cap", "g_race.on", "scan_whole.until", "&scan_ready"):
+    top = loop[loop.index("        if (scan_runs && ("):loop.index("        dvr_poll(&ic);")]
+    for need in ("ic.menu.page != MP_CLOSED", "ic.scanning", "g_dl.cap", "g_race.on", "scan_whole.until", "&scan_ready"):
         assert need in top, need
 
 

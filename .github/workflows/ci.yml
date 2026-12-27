@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Every host C suite (cvbs, gain, scale_yuv, dvr_mjpeg, n3_media, ring_snap,
+      # Every host C suite (cvbs, gain, scale_yuv, n3_media, ring_snap,
       # overlay_yuv, video0-rx ...) through the same pytest entry point used
       # locally, here with gcc + ASan/UBSan (N3_TEST_CFLAGS).
       - name: Run native C suites (ASan + UBSan)

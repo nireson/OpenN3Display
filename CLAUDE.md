@@ -3,7 +3,7 @@
 > **⚠️ MANDATORY FIRST READ: [docs/ENGINEERING_PLAYBOOK.md](docs/ENGINEERING_PLAYBOOK.md)**, before any research, bugfix, architecture decision or release: our real mistakes, the research protocol, what "live-verified" means, and the pre-release gate.
 
 > **Target hardware:** DJI Goggles N3 (`ro.product.device = e3t_zv300`, external fw `01.00.0900` / `01.00.09.00`, Sparrow2 `za530_lite`) on **Windows x64 (PowerShell 5.1)**.
-> **Repo state:** Hobbyist open-source (GPL-3.0-or-later) 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (**v0.6.2**: 60 FPS, coherent 4-antenna `QUAD4R` at 10 MHz by default, 20 MHz `AUTO` option, optional hardware `vc8000e` MP4 / MJPEG-AVI DVR, optional native `Settings > Analog` menu & guarded 5D joystick UI with Barlow tile menu).
+> **Repo state:** Hobbyist open-source (GPL-3.0-or-later) 25–30 ms Windows-to-goggles `VIDEO0` PC streamer + **receive-only** 5.8 GHz analog FM/CVBS receiver (**v0.6.2**: 60 FPS, coherent 4-antenna `QUAD4R` at 10 MHz by default, 20 MHz `AUTO` option, DVR with DJI's recorder, own hardware `vc8000e` MP4 as the backup, optional native `Settings > Analog` menu & guarded 5D joystick UI with Barlow tile menu).
 
 ---
 
@@ -22,7 +22,7 @@
      - `lease & process synchronization` (not *"lock override"*)
 3. **License rules ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [CONTRIBUTING.md](CONTRIBUTING.md)):**
    - **GPL-3.0-or-later** (`LICENSE`): all of our own code, and the receiver and radio hooks that descend from AnalG3N (`device/analog-sdr/s2_sdr_daemon_n3.c`, `s2_ap_hook.c`, `s2_cp_hook_n3.c`, `device/analog-sdr/sdr/*`).
-   - **MIT** (`LICENSE-MIT`): only code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`, `n3_mjdec.h`). Keep their notices.
+   - **MIT** (`LICENSE-MIT`): only code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`). Keep their notices.
    - Never include a file that descends from AnalG3N in `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_video0_rx.c` or `n3_dxgi_nvenc.cpp`: they use closed DJI or NVIDIA libraries under a linking permission that covers only our own code. The full list by path and the permission are in `THIRD_PARTY_NOTICES.md` §1.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
 
@@ -56,10 +56,10 @@
 | PC `VIDEO0` receiver | `device/video0-rx/` | C / NDK `aarch64-linux-android28-clang` | `n3_video0_rx.c` driving `/dev/ion0`, `/dev/vdec0`, `/dev/dji_display` (`VIDEO0` plane 4 + `gfx0` plane 5 HUD) |
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
 | Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py`, `sdr/s2_rate.h`, `sdr/s2_cp_offload.h` (CP ops 8 `CP_OP_MRC4_IQ_15M`, 9 `CP_OP_IQ_30M_PAIR`, 10 `CP_OP_MRC4_IQ_30M`), `s2_quad_pi.h` + `sdr/n3_mrc4_pi.h` (AP coherent weights), `sdr/n3_mrc4_iq.h` (older weights, `-OldQuad` only) |
-| Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c` (`iq_demod_main`, `g_iq_ring`), `sdr/n3_iq_dc.h` (FM detector with DC tracking: every antenna mode at 10 and 20 MHz), `sdr/n3_iq_demod.h` (A55 6 MHz IF LPF + FM discriminator + click blanker: no FP16, `no_iq_dc`, one antenna at 20 MHz with `no_bw5_multi`), `sdr/cvbs/*`, `sdr/dvr_mjpeg.h`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h` |
-| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_scan.h` and `n3_scan_out.h` (rows ahead of the scan), `n3_log_pipe.h` (log off the display threads), `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Barlow, OFL-1.1; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
+| Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c` (`iq_demod_main`, `g_iq_ring`), `sdr/n3_iq_dc.h` (FM detector with DC tracking: every antenna mode at 10 and 20 MHz), `sdr/n3_iq_demod.h` (A55 6 MHz IF LPF + FM discriminator + click blanker: no FP16, `no_iq_dc`, one antenna at 20 MHz with `no_bw5_multi`), `sdr/cvbs/*`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h` |
+| Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_scan.h` and `n3_scan_out.h` (rows ahead of the scan), `n3_log_pipe.h` (log off the display threads), `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Barlow, OFL-1.1; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_djirec.h` (DJI's recorder, the default), `n3_mov_fix.h`, `n3_avc.h`, `n3_mp4.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
 | Prebuilt manifests | `device/prebuilt/` | Binary + `SHA256SUMS.txt` | `device/prebuilt/SHA256SUMS.txt` & `device/prebuilt/analog/SHA256SUMS.txt` |
-| Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_dvr_mjpeg.c`, `test_n3_media.c`, `test_n3_ui.c`) |
+| Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_n3_media.c`, `test_n3_ui.c`) |
 
 ---
 
@@ -76,7 +76,7 @@
   - Shipped defaults (since v0.6.2): `ANT_DEFAULT = ANT_QUAD` (falls back to `DUAL` without `ODJI_CAP_QUAD`), `sat=100`, `weak_adapt=1`, `chroma_smooth=0`; since 2026-12-26 also 20 MHz. On this branch 10 MHz QUAD runs the `s2_quad_pi.h` weights and `sdr/n3_iq_dc.h` by default (file `no_iq_dc` = older detector, `build_hooks.ps1 -OldQuad` = older weights, bench only; §45). Dual, Auto, 2 and 3 use the same path (file `no_ant_iq` = as before; Dual and Auto ran on goggles on 2026-12-26, 2 and 3 not yet). Hooks: `s2_ap_hook.bin` 23,705 / 24,576 B, `s2_cp_hook_n3.bin` 6,828 / 6,912 B ITCM; check the free bytes before adding hook code.
   - QUAD rings carry i8x4 (8 B a sample); never read them as int16 ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §37.6). FM demodulation of I/Q streams stays on `iq_demod_main` (Core 0, `SCHED_FIFO 38`); the USB3 reader thread only copies into `g_iq_ring` (§39.2).
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).
-  - Keep DVR worker (`dvr_worker_main`) background CFS (`nice +10`, Cores 1–3) with integer LUT scaling; never `SCHED_FIFO` or synchronous `double` scaling in `demod_worker`.
+  - Recording runs in a worker process (`n3_analog_disp --djirec` or `--avc`), never on the display thread or `demod_worker`. `rec_mode` in `analog.conf`: 0 DJI (default), 1 MP4, 2 MP4 + HUD. There is no AVI recorder and no clip player any more; DJI's album plays the clips.
   - Keep `VOP` (`VIDEO0`/`gfx0`) row strides `256`-byte aligned (`1920x1080` NV12, `OSD_W=384` → `stride=1536`).
 
 ---

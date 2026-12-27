@@ -66,7 +66,7 @@ def test_settings_rows_in_order() -> None:
 
 def test_settings_write_one_conf_key_each() -> None:
     src = _source("mod_n3_menu.c")
-    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "dvr_mode", "osd"]
+    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "osd", "rec_mode"]
     assert '#define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"' in src
     for forbidden in ("fopen(", "fscanf(", "fprintf("):
         assert forbidden not in _source("n3_conf.h")
@@ -159,14 +159,14 @@ def test_settings_send_what_the_old_menu_sent() -> None:
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
         "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
-    assert "if (!worker && !avi_active) dvr_mode = (dvr_mode + 4 + delta) % 4;" in setting
+    assert "if (!worker) rec_mode = (rec_mode + REC_MODES + delta) % REC_MODES;" in setting
     for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
                  "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",
                  "SET_WEAK_ADAPT"):
         assert f"case {kind}:" in setting, kind
     action = _function(disp, "run_action")
-    assert r'"search common\n"' in action and "record_control(ic, !worker && !avi_active, dvr_mode)" in action
+    assert r'"search common\n"' in action and "record_control(ic, !worker, rec_mode)" in action
     assert r'"set-mode analog band %c ch %c freq %u\n"' in _function(disp, "send_tune")
 
 
@@ -177,7 +177,6 @@ def test_no_key_tunes_or_leaves_by_accident() -> None:
     assert "(now - ic->back_down_us) >= 1200000ULL" in poll
     assert "menu_stick(&ic->menu, guard_on && ic->fds[3] >= 0, now);" in poll
     # A key during a clip ends it and does nothing else.
-    assert poll.index("if (playing && ev.value == 1)") < poll.index("menu_key(")
     # Nothing is drawn before the live picture, so nothing may act there either.
     assert poll.index("if (!ic->live)") < poll.index("run_action(")
 
@@ -207,15 +206,6 @@ def test_nothing_is_changed_during_a_scan() -> None:
     assert "ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;" in disp
 
 
-def test_receiver_strip_is_hidden_while_it_records() -> None:
-    """The strip holds the receiver's own red time; the HUD shows it already."""
-    disp = _source("n3_analog_disp.c")
-    assert "const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;" in disp
-    live = disp[disp.index("const uint32_t *strip"):]
-    live = live[:live.index("rc = disp_push(")]
-    assert live.count("shm->ovl") == 1
-
-
 def test_menu_tune_says_now_on_unless_a_red_notice_shows() -> None:
     run = _function(_source("n3_analog_disp.c"), "run_action")
     tune = run[run.index("case ACT_TUNE:"):run.index("case ACT_SCAN:")]
@@ -238,8 +228,8 @@ def test_battery_is_unknown_until_the_first_read() -> None:
 def test_screen_takes_the_new_readings() -> None:
     now = _function(_source("n3_analog_disp.c"), "ui_now")
     for part in ("read.goggles_pct", "read.ant_active", "read.wide_radio", "hud_trend_step(", "hud_left_shown(",
-                 "menu_ant_label(", "clip_window(", "scan_hit_bits(", ".tall", ".picture_adjusted",
-                 ".filters_on", ".trying", ".clip_name", ".left_shown"):
+                 "menu_ant_label(", "scan_hit_bits(", ".tall", ".picture_adjusted",
+                 ".filters_on", ".trying", ".left_shown"):
         assert part in now, part
     # the trend compares readings of one picture: none, and no history, while there is none
     assert "ic->trend.n = 0" in now and "picture ? hud_trend_step(" in now
@@ -250,9 +240,9 @@ def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
     disp = _source("n3_analog_disp.c")
     live = disp[disp.index("static ui_list ui;"):]
     assert "draw_osd_banner(" not in disp and "draw_text(" not in disp
-    assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 5  # test picture, start-up, clip, no picture, live
+    assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 4  # test picture, start-up, no picture, live
     calls = re.findall(r"render_nv12\(([^;]*)\);", live)
-    assert len(calls) == 7 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui" in live
+    assert len(calls) == 6 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui" in live
     assert "ui_compose(out, y, chroma, overlay->ui);" in _function(disp, "compose_live_row")
 
 
@@ -294,7 +284,7 @@ def test_timing_line_reports_the_slowest_frame() -> None:
     src = _source("n3_analog_disp.c")
     assert "blit_max_us=%u work_max_us=%u" in src
     # Each window starts again from zero, like the means.
-    assert src.count("blit_max = work_max = 0") == 3
+    assert src.count("blit_max = work_max = 0") == 1
 
 
 def test_picture_tile_counts_the_video_system() -> None:

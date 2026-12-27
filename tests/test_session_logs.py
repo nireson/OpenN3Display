@@ -132,7 +132,8 @@ def test_a_change_in_the_menu_is_logged_by_name_and_value(tmp_path: Path) -> Non
 #include <stdlib.h>
 #include <string.h>
 #include "n3_ui_draw.h"
-static int dvr_mode = 2;
+enum {{ REC_MODES = 3 }};
+static int rec_mode = 2;
 {names}
 typedef struct {{ n3_menu menu; int {", ".join(fields)}; }} input_ctl_t;
 {source}
@@ -156,7 +157,7 @@ def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
     assert DISP.count("log_setting(") == 2 and setting.count("log_setting(ic, set);") == 1
     assert setting.index("log_setting(ic, set);") > setting.index("case SET_COUNT:")
     kept = setting[setting.index("case SET_FORMAT:"):]
-    assert re.match(r"case SET_FORMAT:\s+if \(!worker && !avi_active\) [^;]+;\s+else return;", kept)
+    assert re.match(r"case SET_FORMAT:\s+if \(!worker\) [^;]+;\s+else return;", kept)
 
 
 def test_the_state_line() -> None:

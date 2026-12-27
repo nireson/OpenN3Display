@@ -37,7 +37,7 @@
 | ⚡ **60 fps, about 40–50 ms** | Glass-to-glass latency measured with a 240 fps camera in v0.6.3, on par with a conventional analog receiver. |
 | 🎛️ **Native goggles menu & HUD** | Tile menu and corner HUD in the Barlow font, driven with the goggles' 5D joystick. No PC in flight. |
 | 🔎 **All 40 channels + Find channel** | Bands A, B, E, F and R. **Find channel** searches the band and switches to your drone. |
-| 🎥 **Onboard DVR** | Records 1080p MP4 at about 60 fps to the SD card (AVI as a fallback) and replays clips on the goggles. |
+| 🎥 **Onboard DVR** | Records 1080p to the SD card with DJI's own recorder; the clips play in DJI's album. Our MP4 recorder takes over if DJI's fails. |
 | 🪂 **Standalone** | Once installed, open **Settings > Analog** on the goggles and fly. No cable, no PC. |
 | ↩️ **Reversible** | No `/system` or `/boot` writes. `/vendor` is backed up before the menu is added, and one click returns the goggles to stock. |
 
@@ -95,13 +95,13 @@ The [setup guide](docs/SETUP.md) explains every step.
 ### Goggles menu and HUD
 
 - **A simple HUD in the Barlow font**, drawn at the display's full 1920×1080 with its own icons. Bottom right: signal bars with dB and a trend arrow, the goggles' battery in percent, and the recording time. Bottom left: a drawing of the goggles with the antennas in use lit, live, then the antenna mode, frequency and bandwidth; the texts hide after 6 s and come back when the menu opens, the channel or antenna changes, or the signal gets weak. A weak signal turns the bars and dB amber; without a signal the corner reads **No signal** and a card asks whether the drone is on and on the right frequency. In 4:3 both corners stack in the black side bars.
-- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Clips**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters** and **Receiver** (antenna, auto level, bandwidth, NTSC V-sign), and has **Recording**, **Colour** and **Status**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
+- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters** and **Receiver** (antenna, auto level, bandwidth, NTSC V-sign), and has **Recording**, **Colour** and **Status**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
 - **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away.
 
 ### Recording (DVR)
 
-- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip), *AVI* or *DJI* (DJI's own recorder, not yet proven on goggles).
-- **The Clips tile** replays the newest clips on the goggles, and the app copies the last one to the PC.
+- **Recording to the SD card** in 1080p with DJI's own recorder, the default. The clip shows the whole screen, with the status line and the menu. **Settings > Recording** also has our own recorder: *MP4 clean* (the picture alone) and *MP4 + HUD*. It takes over by itself if DJI's recorder fails. Without a card nothing is recorded.
+- **Watching clips:** in DJI's album after you leave Analog, or on the PC: the app copies the last one.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>
@@ -115,9 +115,9 @@ The [setup guide](docs/SETUP.md) explains every step.
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range or with PAL ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
-- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Clips recorded on 2026-12-26 had lost about a fifth of their pictures; the repair is in, and not yet confirmed on goggles. Replay on the goggles uses their hardware decoder: a 1080p clip plays at its real speed with every picture (2,003 of 2,003 in 41 s, 2026-12-26, in a session started over USB; from the goggles' own menu not tried yet). If the decoder fails, a slower software one goes on.
+- **Recording:** DJI's recorder writes 1080p H.264 (MOV) at about 21 Mbit/s. In one clip on one pair of goggles about 2 % of the pictures were missing (2026-12-27). Our own recorder writes H.264 (MP4) at 12 Mbit/s and survives a crash with at most about 3 s lost, but it missed 6 % of the pictures, and 21 % with the menu open all the time. Both need an SD card and a session started from the goggles' own menu. Ours keeps 256 MiB free.
 - **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
-- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards. With **Recording** set to *DJI* before the start, `dji.media_server` stays on, because DJI's recorder is a part of it. That holds only for a session started from the goggles' own menu after a power-on; in any other one our own recorder takes over.
+- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards. With **Recording** on *DJI*, `dji.media_server` stays on, because DJI's recorder is a part of it. That holds only for a session started from the goggles' own menu; one started from the PC cannot record at all, because the system keeps it off the SD card. Going back to *DJI* from one of the MP4 choices works from the next start of Analog on.
 
 Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
 
@@ -286,7 +286,7 @@ OpenN3Display builds on the work of the DJI goggles research community:
 
 - **[OpenDJI](https://github.com/open-dji/OpenDJI)** (MIT): N3 root and ADB research, the safe `/vendor` update method, the file validator and the first PC receiver.
 - **AnalG3N** (GPL-3.0-or-later): the Sparrow2 receiver and the analog video decoder that ours descends from.
-- **djAI** (MIT): the AVI picture decoder and the basis of the DC tracker.
+- **djAI** (MIT): the basis of the DC tracker.
 - **OpenGoggles** (MIT): antenna and gain safeguards, and the NTSC color calibration.
 - **analog-n3** (GPL-3.0-or-later): weak-signal lock and N3 calibration findings.
 - **E420Z**: public documentation of the stream format.

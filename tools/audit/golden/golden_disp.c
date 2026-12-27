@@ -15,7 +15,7 @@
 #include <string.h>
 #include "n3_scale_yuv.h"
 #include "n3_overlay_yuv.h"
-#include "n3_mp4.h"
+#include "test_clip_reader.h"  /* n3_mp4.h and mp4_locate() */
 #include "n3_lat_stats.h"
 #include "n3_disp_policy.h"
 

@@ -96,8 +96,8 @@ def test_renderer_runs_the_client_and_leaves_without_cleanup() -> None:
     assert re.search(r'argc == 2 && !strcmp\(argv\[1\], "--djirec-stop"\)\)\s*_exit\(djirec_stop_run\(\)\);', main)
     leave = main[main.index("collect its pid") :]
     assert "i<300 && (i<150 || access(DJIREC_ACTIVE, F_OK)==0)" in leave  # 3 s, or 6 s while DJI closes a file
-    assert '"dvr_mode") == 0) {\n            if (atoi(v) >= 0 && atoi(v) <= 3) dvr_mode = atoi(v);' in disp
-    assert "static int dvr_mode; /* 0: MP4" in disp  # and stays the default
+    assert "static int rec_mode; /* what records: REC_DJI (0, the default)" in disp
+    assert "enum { REC_DJI, REC_MP4, REC_MP4_HUD, REC_MODES };" in _source("n3_dvr.h")
 
 
 def test_video0_is_asked_for_again_only_after_a_refusal() -> None:

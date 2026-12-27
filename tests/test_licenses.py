@@ -64,12 +64,13 @@ def test_programs_with_closed_libraries_hold_no_analg3n_code(program: str) -> No
 
 
 def test_the_search_for_analg3n_code_finds_it() -> None:
-    assert any(_from_analg3n(p) for p in _with_includes(REPO / "device/analog-sdr/test_n3_media.c"))
+    daemon = REPO / "device/analog-sdr/s2_sdr_daemon_n3.c"
+    assert any(_from_analg3n(p) for p in _with_includes(daemon) if p != daemon)
 
 
 def test_only_code_from_other_projects_is_mit() -> None:
     mit = {p.relative_to(REPO).as_posix() for p, lic in _files().items() if lic == MIT}
-    other = {"device/api.h", "device/analog-sdr/n3_mjdec.h", "src/openn3display/elf_validate.py"}
+    other = {"device/api.h", "src/openn3display/elf_validate.py"}
     assert other <= mit
     assert [f for f in mit - other if not f.startswith(("device/pc-display/", "device/scripts/"))] == []
 

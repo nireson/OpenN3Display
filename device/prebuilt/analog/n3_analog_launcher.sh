@@ -318,15 +318,15 @@ media_pause() {
     fi
 }
 
-# DJI's recorder is a part of dji_media_server. The service stays on only when that recorder was picked
-# (dvr_mode=3) and the renderer knows it: the /vendor copy may be older than this script. su cannot reach
+# DJI's recorder is a part of dji_media_server. The service stays on unless our own MP4 was picked (rec_mode=1 or 2
+# in analog.conf), and only when the renderer knows DJI's recorder: the /vendor copy may be older than this script. su cannot reach
 # the recorder. Of the starts only start-menu waits for its renderer, and so can watch the service.
 disp_has_djirec() { tr '\0' '\n' <"$DISP_BIN" 2>/dev/null | grep -q 'djirec\.active'; }
 media_wanted() {
     [ "${cmd:-}" = start-menu ] || return 1
     case "$CUR_CTX" in *start_dji_system*|*dji_services*) ;; *) return 1 ;; esac
     [ ! -e "$RUN_DIR/no_dji_rec" ] || return 1
-    grep -q '^dvr_mode=3$' "$ANALOG_HOME/analog.conf" 2>/dev/null && disp_has_djirec
+    ! grep -q '^rec_mode=[12]$' "$ANALOG_HOME/analog.conf" 2>/dev/null && disp_has_djirec
 }
 
 MEDIA_KEPT=0
@@ -519,13 +519,7 @@ stop_daemons() {
     : > "$RUN_DIR/disp_stop" 2>/dev/null || true
     disp_kill
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
-        printf 'record-stop\nset-mode digital\n' >> "$RUN_DIR/analog.cmd" 2>/dev/null
-        j=0
-        while [ "$j" -lt 15 ]; do
-            grep -q '^recording=1' "$RUN_DIR/analog.status" 2>/dev/null || break
-            sleep 0.1
-            j=$((j + 1))
-        done
+        printf 'set-mode digital\n' >> "$RUN_DIR/analog.cmd" 2>/dev/null
         # Kept fixed: the daemon acts on set-mode digital on its own loop and
         # publishes no acknowledgement this script could wait for.
         sleep 0.3

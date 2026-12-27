@@ -34,7 +34,6 @@ typedef unsigned long      size_t;
 #include "n3_fast_gain.h"
 static int fast_fault, fast_active;
 #endif
-#include "dvr_mjpeg.h"
 #include "sdr_gain.h"
 #include "n3_gain_map.h"
 #include "n3_mem_guard.h"   /* readmem/w32 never touch L1C ITCM */
@@ -369,7 +368,7 @@ static void set_rt_fifo(int prio)
 {
     int p = prio;
     /* SCHED_RESET_ON_FORK: threads and the rf-switch shell spawned later start as normal
-     * tasks; the demod threads raise themselves, the DVR encoder stays background. */
+     * tasks; the demod threads raise themselves. */
     sc6(SYS_sched_setscheduler, 0, 1u /* SCHED_FIFO */ | 0x40000000u /* SCHED_RESET_ON_FORK */,
         (u64)&p, 0, 0, 0);
 }
@@ -1877,42 +1876,6 @@ static u32 g_auto_ant_idx = 0u;  /* AUTO starts on ANT2 and probes on lock; the 
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
 
-/* ---- Async Non-Blocking Analog MJPEG-in-AVI DVR Engine ----------------- */
-typedef struct {
-    u32  rows;
-    u32  src_fmt;
-    int  aspect_16_9;
-    int  cvbs_ok;
-    char band_lbl[8];
-    u32  ch_num;
-    u32  freq_mhz;
-    s32  sig_db;
-    u32  ant_sel;
-    int  show_banner;
-    int  rec_pill;
-    u64  dvr_sec;
-    u64  ts_us;  /* capture (submit) time: places the frame on the AVI grid */
-} dvr_job_t;
-
-static u8               g_dvr_raw[2][SHM3_MAX_H * SHM3_MAX_W * 4u] __attribute__((aligned(64)));
-static dvr_job_t        g_dvr_jobs[2];
-static u32              g_dvr_canvas[CANVAS_W * CANVAS_H] __attribute__((aligned(64)));
-static dvr_u8           g_dvr_jpg[DVR_JPEG_CAP];
-static dvr_idx_entry_t  g_dvr_idx[DVR_MAX_FRAMES];
-static u8               g_dvr_stack[65536u] __attribute__((aligned(16)));
-static volatile u32     g_dvr_wr = 0u;
-static volatile u32     g_dvr_rd = 0u;
-static volatile int     g_dvr_want = 0;
-static volatile int     g_dvr_recording = 0;
-static volatile u64     g_dvr_start_us = 0ULL;
-static volatile u32     g_dvr_frames = 0u;
-/* Set when a clip stopped on a write error (SD removed, I/O error): shown by
- * the renderer as hud_meta bit 28, cleared by the next record start. */
-static volatile int     g_dvr_error = 0;
-static int              g_dvr_thread_ok = 0;
-static char             g_dvr_clip_path[128] = {0};
-static char             g_dvr_clip_dir[96] = {0};
-
 /* ---- Live analog video publish (SHM v3) ----
  * The demod's native frame (640x480 NTSC / 640x576 PAL deinterlaced, or one field tagged
  * FIELD|parity for BOB/RAW) goes into the build slot and sdr-view scales it ONCE into the
@@ -2026,9 +1989,9 @@ static void draw_static_rows(u32 *dst, u32 stride, u32 w, u32 x0, u32 x1, u32 y0
     }
 }
 
-/* Top debug OSD strip (16 px, OFF by default) and legacy REC pill (only when native 1080p HUD is OFF). */
+/* Top debug OSD strip (16 px, OFF by default). */
 static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num, u32 freq_mhz,
-                         s32 sig_db, u32 ant_sel, int show_banner, int rec_pill, u64 dvr_sec)
+                         s32 sig_db, u32 ant_sel, int show_banner)
 {
     if (show_banner) {
         px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
@@ -2068,23 +2031,8 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
         *p = 0;
         px_text_buf(dst, 8, 5, hud, cvbs_ok ? 0xffe8f7ff : 0xff9ec0d8);
     }
-    if (rec_pill) {
-        u32 mm = (u32)((dvr_sec / 60ULL) % 100ULL);
-        u32 ss = (u32)(dvr_sec % 60ULL);
-        char rb[24];
-        rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
-        rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
-        rb[6] = ':';
-        rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
-        rb[9] = 0;
-        px_fill_buf(dst, 562, 2, 74, 12, 0xff400a0a);
-        if ((dvr_sec & 1ULL) == 0ULL) px_fill_buf(dst, 566, 5, 6, 6, 0xffff3838);
-        px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
-    }
 }
 
-/* DVR copies the already-rendered SHM3 rows (~0.15-0.3 ms) and wakes the low-priority
- * worker thread so floating-point scaling & JPEG compression never delay demod or OLED. */
 #if N3_CVBS_SYNC_DIAGNOSTICS
 static void sync_log_end(char *log, char *p)
 {
@@ -2167,46 +2115,6 @@ static void log_abnormal_field(const cvbs_out_t *o, u64 now, u32 epoch, u32 seq,
 }
 #endif /* N3_CVBS_SYNC_DIAGNOSTICS */
 
-static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
-                                 int cvbs_ok, const char *band_lbl, u32 ch_num,
-                                 u32 freq_mhz, s32 sig_db, u32 ant_sel,
-                                 int show_banner, int rec_pill, u64 dvr_sec)
-{
-    if (!g_dvr_thread_ok || !__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE)) return;
-    if (!src_pixels || rows == 0u || rows > SHM3_MAX_H) return;
-    u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_RELAXED);
-    u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_ACQUIRE);
-    if ((wr - rd) >= 2u) return; /* disk busy: never stall live FPV feed */
-    u32 idx = wr & 1u;
-    size_t row_bytes = (src_fmt & SHM3_FMT_YUV) ? (size_t)(SHM3_MAX_W * 2u)
-                                                : (size_t)(SHM3_MAX_W * 4u);
-    size_t ncopy = (size_t)rows * row_bytes;
-    const u64 *s64 = (const u64 *)src_pixels;
-    u64 *d64 = (u64 *)g_dvr_raw[idx];
-    size_t qwords = ncopy >> 3;
-    for (size_t k = 0; k < qwords; k++) d64[k] = s64[k];
-    dvr_job_t *j = &g_dvr_jobs[idx];
-    j->rows        = rows;
-    j->src_fmt     = src_fmt;
-    j->aspect_16_9 = g_aspect_16_9;
-    j->cvbs_ok     = cvbs_ok;
-    for (int k = 0; k < 7 && band_lbl && band_lbl[k]; k++) {
-        j->band_lbl[k] = band_lbl[k];
-        j->band_lbl[k + 1] = 0;
-    }
-    if (!band_lbl || !band_lbl[0]) { j->band_lbl[0] = '?'; j->band_lbl[1] = 0; }
-    j->ch_num      = ch_num;
-    j->freq_mhz    = freq_mhz;
-    j->sig_db      = sig_db;
-    j->ant_sel     = ant_sel;
-    j->show_banner = show_banner;
-    j->rec_pill    = rec_pill;
-    j->dvr_sec     = dvr_sec;
-    j->ts_us       = now_us();
-    __atomic_store_n(&g_dvr_wr, wr + 1u, __ATOMIC_RELEASE);
-    sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
-}
-
 static volatile u32 g_st_on_time = 0u;   /* % of sync pulses on time in the last field */
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
@@ -2237,10 +2145,6 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     if (hud_font < 0 || hud_font > 3) hud_font = 0;
     if (hud_size < 0 || hud_size > 3) hud_size = 1;
     if (hud_color < 0 || hud_color > 7) hud_color = 0;
-    const int recording   = __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0;
-    const u64 dvr_sec     = (recording && g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
-                                ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
-    const int rec_pill    = recording ? 1 : 0;
 
     /* SHM flags:
      *   bit 0     : 4:3 pillarboxed
@@ -2277,18 +2181,14 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                  (1u << 19) |
                  (std_ntsc && fast_ntsc() && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |
                  (__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u);
-    u32 dvr_clamp = (dvr_sec > 8191ULL) ? 8191u : (u32)dvr_sec;
     u32 ch_m1     = (ch_num >= 1u && ch_num <= 8u) ? (ch_num - 1u) : 0u;
     u32 hud_meta  = (g_auto_ant_idx & 3u) |
                     ((band_lbl_to_idx(band_lbl) & 0xfu) << 2) |
                     ((ch_m1 & 7u) << 6) |
                     ((cvbs_ok ? 1u : 0u) << 9) |
-                    ((recording ? 1u : 0u) << 10) |
-                    ((dvr_clamp & 0x1fffu) << 11) |
                     (((u32)hud_side & 3u) << 24) |
                     ((show_banner ? 1u : 0u) << 26) |
-                    (1u << 27) | /* G3H_META_VALID_BIT */
-                    ((__atomic_load_n(&g_dvr_error, __ATOMIC_RELAXED) ? 1u : 0u) << 28);
+                    (1u << 27);  /* G3H_META_VALID_BIT */
 
     if (shm_ensure_mapped() != 0 || !g_shm) {
         if (cvbs_ok) {
@@ -2298,16 +2198,13 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                              g_aspect_16_9 ? CANVAS_W : (CANVAS_W - 80u), 0u, CANVAS_H, seq, bb, nbytes);
         }
         draw_osd_640(g_canvas.pixels, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
-                     show_banner, rec_pill, dvr_sec);
+                     show_banner);
         shm_commit_draw_buf(0xffffffffu, 1u, freq_mhz, sig_db, ant_sel, hsync_score, seq);
-        dvr_submit_shm_video(g_canvas.pixels, CANVAS_H, 0u, cvbs_ok, band_lbl, ch_num,
-                             freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
         g_stage_open = 0;
         return;
     }
 
     u32 slot;
-    u32 dvr_rows = 0u, dvr_fmt = 0u;
     if (cvbs_ok) {
         int rows = 0, frame_h = 0;
         unsigned fmt = 0u;
@@ -2322,29 +2219,20 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         if ((int)g_stage_rows < rows) {
             render_native_timed(g_shm->pixels[slot], (int)g_stage_rows, rows);
         }
-        dvr_rows = (u32)rows;
-        dvr_fmt  = (u32)fmt;
     } else {
         u32 fh = g_locked_ntsc ? 480u : 576u;
         slot = shm3_begin(CVBS_W, fh, fh, 0u);
         draw_static_rows(g_shm->pixels[slot], SHM3_MAX_W, CVBS_W, 0u, CVBS_W, 0u, fh,
                          seq, bb, nbytes);
-        dvr_rows = fh;
-        dvr_fmt  = 0u;
     }
     g_stage_open = 0;
 
     {
         u32 *ovl = g_shm->ovl;
         for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) ovl[i] = 0u;
-        if (show_banner || rec_pill) {
-            draw_osd_640(ovl, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
-                         show_banner, rec_pill, dvr_sec);
-        }
+        if (show_banner) draw_osd_640(ovl, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel, show_banner);
     }
     shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);
-    dvr_submit_shm_video(g_shm->pixels[slot], dvr_rows, dvr_fmt, cvbs_ok, band_lbl, ch_num,
-                         freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
 }
 
 static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -2523,11 +2411,6 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "usb_halt_clears="); p = buf_u64(p, (u64)g_usb_halt_clears); p = buf_str(p, "\n");
-    p = buf_str(p, "recording="); p = buf_u64(p, (u64)(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0)); p = buf_str(p, "\n");
-    p = buf_str(p, "dvr_frames="); p = buf_u64(p, (u64)__atomic_load_n(&g_dvr_frames, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
-    if (g_dvr_clip_path[0]) {
-        p = buf_str(p, "dvr_file="); p = buf_str(p, g_dvr_clip_path); p = buf_str(p, "\n");
-    }
     p = buf_str(p, "die=");       p = buf_str(p, rf_hk ? "Sparrow2-Analog-RX\n" : "Stock-O4-Digital\n");
     p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
     p = buf_str(p, "air_sw=");    p = buf_str(p, rf_hk ? "s2-volatile-rx\n" : "stock-o4\n");
@@ -2580,8 +2463,8 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
 
 /* Keep the memory the video needs in RAM: a page that was thrown out is read back from the disk while the
  * video thread waits. Only pages that are in use are locked. Locking everything up front took 22 MB on
- * analog-n3, and the goggles died in that test (a7239d4). The buffers of the AVI recorder, the spectrum
- * page and the capture command stay unlocked, also while they are in use. */
+ * analog-n3, and the goggles died in that test (a7239d4). The buffers of the spectrum page and
+ * the capture command stay unlocked, also while they are in use. */
 static void lock_hot_memory(void)
 {
     const s64 rc = sc6(SYS_mlockall, MCL_CURRENT | MCL_ONFAULT, 0, 0, 0, 0, 0);
@@ -2589,10 +2472,6 @@ static void lock_hot_memory(void)
         const u64 from = ((u64)&(buf) + 4095u) & ~4095ULL, to = ((u64)&(buf) + sizeof(buf)) & ~4095ULL; \
         if (to > from) sc6(SYS_munlock, from, to - from, 0, 0, 0, 0); \
     } while (0)
-    UNLOCK(g_dvr_raw);
-    UNLOCK(g_dvr_jpg);
-    UNLOCK(g_dvr_canvas);
-    UNLOCK(g_dvr_idx);
     UNLOCK(g_canvas);
     UNLOCK(g_iq_buf);
 #undef UNLOCK
@@ -5483,7 +5362,7 @@ static void pipe_drain(void)
 }
 
 /* 0, or -1 when the data did not all reach the file (EIO, ENOSPC, card gone). */
-static int dvr_write_all(int fd, const void *buf, size_t len)
+static int write_all(int fd, const void *buf, size_t len)
 {
     const u8 *p = (const u8 *)buf;
     size_t rem = len;
@@ -5496,297 +5375,6 @@ static int dvr_write_all(int fd, const void *buf, size_t len)
     }
     return 0;
 }
-static int dvr_write_cb(void *ctx, const void *buf, dvr_u32 len)
-{
-    return dvr_write_all((int)(s64)ctx, buf, len);
-}
-
-static u64 dvr_free_mib(const char *path)
-{
-    u64 sf[16];
-    for (int i = 0; i < 16; i++) sf[i] = 0ULL;
-    if (sc6(SYS_statfs, (u64)path, (u64)sf, 0, 0, 0, 0) != 0) return 0ULL;
-    u64 bsize = sf[1];
-    u64 bavail = sf[4];
-    if (bsize == 0ULL || bavail == 0ULL) return 0ULL;
-    return (bsize * bavail) >> 20;
-}
-
-/* A card is its own file system below /mnt/media_rw (a tmpfs). Without one nothing is recorded. */
-static int dvr_sd_mounted(void)
-{
-    u64 card[16] = {0}, parent[16] = {0};
-    return sc6(SYS_statfs, (u64)"/mnt/media_rw/sdcard0", (u64)card, 0, 0, 0, 0) == 0 &&
-           sc6(SYS_statfs, (u64)"/mnt/media_rw", (u64)parent, 0, 0, 0, 0) == 0 && card[0] != parent[0];
-}
-
-#define DVR_MIN_FREE_MIB 256ULL
-static int dvr_open_clip(char path_out[128])
-{
-    static const char root[] = "/mnt/media_rw/sdcard0/DCIM/OpenN3Display";
-    if (!dvr_sd_mounted()) return -1;
-    sys_mkdir("/mnt/media_rw/sdcard0/DCIM", 0775);
-    sys_mkdir(root, 0775);
-    if (dvr_free_mib(root) < DVR_MIN_FREE_MIB + 2ULL) return -1;
-    for (u32 num = 1u; num <= 9999u; num++) {
-        char *p = path_out;
-        p = buf_str(p, root);
-        p = buf_str(p, "/N3_");
-        *p++ = (char)('0' + ((num / 1000u) % 10u));
-        *p++ = (char)('0' + ((num / 100u)  % 10u));
-        *p++ = (char)('0' + ((num / 10u)   % 10u));
-        *p++ = (char)('0' + (num % 10u));
-        p = buf_str(p, ".avi");
-        s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
-        if (fd >= 0) {
-            dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-            dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 60u, 0u, 0u, 0u);
-            if (dvr_write_all((int)fd, hdr, sizeof(hdr))) {
-                sys_close((int)fd);
-                sys_unlink(path_out); /* header only: nothing recorded yet */
-                return -1;
-            }
-            buf_str(g_dvr_clip_dir, root);
-            return (int)fd;
-        }
-        /* missing or unwritable folder (ENOENT, EACCES, EROFS): no other name will work */
-        if (fd == -2 || fd == -13 || fd == -30) break;
-    }
-    return -1;
-}
-
-/* Header (and on close the idx1) for the grid written so far. 0 or -1. */
-static int dvr_flush_clip(int fd, const dvr_grid_t *g, int write_idx1)
-{
-    if (fd < 0) return 0;
-    u32 nframes = g->nframes < DVR_MAX_FRAMES ? g->nframes : DVR_MAX_FRAMES;
-    int rc = 0;
-    u32 idx1_total = 0u;
-    if (write_idx1 && nframes > 0u) {
-        u32 idx_payload = nframes * 16u;
-        dvr_u8 ih[8];
-        dvr_fourcc(ih, 'i','d','x','1');
-        dvr_le32(ih + 4, idx_payload);
-        sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
-        rc |= dvr_write_all(fd, ih, 8u);
-        for (u32 i = 0u; i < nframes && !rc; i++) {
-            dvr_u8 e[16];
-            dvr_fourcc(e, '0','0','d','c');
-            dvr_le32(e + 4, dvr_idx_flags(&g_dvr_idx[i]));
-            dvr_le32(e + 8, g_dvr_idx[i].offset);
-            dvr_le32(e + 12, g_dvr_idx[i].size);
-            rc |= dvr_write_all(fd, e, 16u);
-        }
-        idx1_total = rc ? 0u : 8u + idx_payload;
-    }
-
-    dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-    dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, g->fps ? g->fps : 60u, nframes, g->movi_bytes, idx1_total);
-    sys_lseek(fd, 0, SEEK_SET);
-    rc |= dvr_write_all(fd, hdr, sizeof(hdr));
-    sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
-    return rc;
-}
-
-static inline u32 dvr_mix_argb(u32 a, u32 b, int w)
-{
-    int r0 = (int)((a >> 16) & 0xffu), r1 = (int)((b >> 16) & 0xffu);
-    int g0 = (int)((a >> 8)  & 0xffu), g1 = (int)((b >> 8)  & 0xffu);
-    int b0 = (int)(a & 0xffu),         b1 = (int)(b & 0xffu);
-    int r = r0 + (((r1 - r0) * w) >> 8);
-    int g = g0 + (((g1 - g0) * w) >> 8);
-    int bl = b0 + (((b1 - b0) * w) >> 8);
-    return 0xff000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)bl;
-}
-
-static inline u32 dvr_yuv_argb(int y, int cb, int cr)
-{
-    int yy = (y - 16) * 298, u = cb - 128, v = cr - 128;
-    int r = (yy + 459 * v + 128) >> 8;
-    int g = (yy - 55 * u - 136 * v + 128) >> 8;
-    int b = (yy + 541 * u + 128) >> 8;
-    if (r < 0) r = 0; else if (r > 255) r = 255;
-    if (g < 0) g = 0; else if (g > 255) g = 255;
-    if (b < 0) b = 0; else if (b > 255) b = 255;
-    return 0xff000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
-}
-
-static void dvr_compose_canvas(const u8 *raw, const dvr_job_t *j, u32 *dst)
-{
-    const int rows = (int)j->rows;
-    const int is_yuv = (j->src_fmt & SHM3_FMT_YUV) ? 1 : 0;
-    const int is_fld = (j->src_fmt & SHM3_FMT_FIELD) ? 1 : 0;
-    const int par    = (j->src_fmt & SHM3_FMT_PARITY) ? 1 : 0;
-    const int ow     = j->aspect_16_9 ? (int)CANVAS_W : 480;
-    const int ox     = ((int)CANVAS_W - ow) / 2;
-    const int hmax   = rows - 1;
-    int x0[CANVAS_W], wx[CANVAS_W];
-
-    for (int x = 0; x < ow; x++) {
-        int fx_q8 = j->aspect_16_9 ? (x << 8) : (((2 * x + 1) * (int)CVBS_W * 128) / ow - 128);
-        if (fx_q8 < 0) fx_q8 = 0;
-        int ix = fx_q8 >> 8;
-        int fw = fx_q8 & 255;
-        if (ix >= (int)CVBS_W - 1) { ix = (int)CVBS_W - 2; fw = 255; }
-        x0[x] = ix;
-        wx[x] = fw;
-    }
-
-    for (int y = 0; y < (int)CANVAS_H; y++) {
-        u32 *o = dst + y * (int)CANVAS_W;
-        for (int x = 0; x < ox; x++) o[x] = 0xff000000u;
-        for (int x = ox + ow; x < (int)CANVAS_W; x++) o[x] = 0xff000000u;
-
-        int fy_q8 = is_fld ? ((((2 * y + 1) * (2 * rows) * 128) / (int)CANVAS_H - 128 - (par << 8)) >> 1)
-                           : (((2 * y + 1) * rows * 128) / (int)CANVAS_H - 128);
-        int iy = fy_q8 >> 8;
-        int wy = fy_q8 & 255;
-        if (fy_q8 < 0) { iy = 0; wy = 0; }
-        else if (iy >= hmax) { iy = hmax; wy = 0; }
-        int iy1 = (iy < hmax) ? (iy + 1) : iy;
-
-        if (is_yuv) {
-            const u8 *A = raw + (size_t)iy * (SHM3_MAX_W * 2u);
-            const u8 *B = raw + (size_t)iy1 * (SHM3_MAX_W * 2u);
-            for (int i = 0; i < ow; i++) {
-                int ix = x0[i], w = wx[i], c = (int)CVBS_W + (ix >> 1);
-                int ya = A[ix] + (((A[ix + 1] - A[ix]) * w) >> 8);
-                int yb = B[ix] + (((B[ix + 1] - B[ix]) * w) >> 8);
-                int yv = ya + (((yb - ya) * wy) >> 8);
-                o[ox + i] = dvr_yuv_argb(yv, (A[c] + B[c] + 1) >> 1,
-                                         (A[c + (int)(CVBS_W / 2u)] + B[c + (int)(CVBS_W / 2u)] + 1) >> 1);
-            }
-        } else {
-            const u32 *A = (const u32 *)(raw + (size_t)iy * (SHM3_MAX_W * 4u));
-            const u32 *B = (const u32 *)(raw + (size_t)iy1 * (SHM3_MAX_W * 4u));
-            if (j->aspect_16_9 && rows == (int)CANVAS_H && wy == 0) {
-                for (int i = 0; i < (int)CANVAS_W; i++) o[i] = A[i];
-            } else {
-                for (int i = 0; i < ow; i++) {
-                    int ix = x0[i], w = wx[i];
-                    u32 pa = (w == 0) ? A[ix] : dvr_mix_argb(A[ix], A[ix + 1], w);
-                    u32 pb = (w == 0) ? B[ix] : dvr_mix_argb(B[ix], B[ix + 1], w);
-                    o[ox + i] = (wy == 0) ? pa : dvr_mix_argb(pa, pb, wy);
-                }
-            }
-        }
-    }
-    draw_osd_640(dst, j->cvbs_ok, j->band_lbl, j->ch_num, j->freq_mhz,
-                 j->sig_db, j->ant_sel, j->show_banner, j->rec_pill, j->dvr_sec);
-}
-
-static void dvr_log_clip(const char *what, const char *path, const dvr_grid_t *g)
-{
-    char m[220], *mp = m;
-    mp = buf_str(mp, what);
-    mp = buf_str(mp, path);
-    mp = buf_str(mp, " frames="); mp = buf_u64(mp, g->nframes);
-    mp = buf_str(mp, " placeholders="); mp = buf_u64(mp, g->placeholders);
-    mp = buf_str(mp, " dropped="); mp = buf_u64(mp, g->dropped);
-    mp = buf_str(mp, " fps="); mp = buf_u64(mp, g->fps);
-    *mp++ = '\n';
-    log_write(1, m, (size_t)(mp - m));
-}
-
-static void dvr_worker_main(void)
-{
-    set_cpu_affinity(0x0eu); /* Cores 1-3: never compete with USB3 bulk reaper on Core 0 */
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)10, 0, 0, 0); /* pure background CFS: never preempt disp/demod */
-    int dfd = -1;
-    dvr_grid_t grid;
-    char clip_path[128];
-    clip_path[0] = 0;
-    for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
-
-    for (;;) {
-        int want = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE);
-        if (want && dfd < 0) {
-            dfd = dvr_open_clip(clip_path);
-            if (dfd >= 0) {
-                for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
-                if (!__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE))
-                    g_dvr_start_us = now_us(); /* a rollover keeps the session clock */
-                g_dvr_frames = 0u;
-                buf_str(g_dvr_clip_path, clip_path);
-                __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                char m[180], *mp = m;
-                mp = buf_str(mp, "[dvr] recording started: ");
-                mp = buf_str(mp, clip_path); *mp++ = '\n';
-                log_write(1, m, (size_t)(mp - m));
-            } else {
-                __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-                err_str("[dvr] failed to open recording clip\n");
-            }
-        } else if (!want && dfd >= 0) {
-            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            sys_close(dfd);
-            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            dfd = -1;
-            dvr_log_clip("[dvr] recording saved: ", clip_path, &grid);
-        }
-
-        if (dfd < 0) {
-            sleep_ms(50);
-            continue;
-        }
-
-        /* Allow for a maximum JPEG, the complete idx1, and block rounding. */
-        if (dvr_free_mib(g_dvr_clip_dir) < DVR_MIN_FREE_MIB + 2ULL) {
-            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-            err_str("[dvr] storage reserve reached; finalizing clip\n");
-            continue;
-        }
-        u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_RELAXED);
-        u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE);
-        if (rd == wr) {
-            sleep_ms(5);
-            continue;
-        }
-
-        u32 slot_idx = rd & 1u;
-        const dvr_job_t *job = &g_dvr_jobs[slot_idx];
-        u64 ts = job->ts_us;
-        u32 fps = dvr_grid_fps(job->rows, (job->src_fmt & SHM3_FMT_FIELD) ? 1 : 0);
-        dvr_compose_canvas(g_dvr_raw[slot_idx], job, g_dvr_canvas);
-        __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
-        int gap = dvr_grid_place(&grid, fps, ts);
-        if (gap < 0) continue; /* its grid slot is already filled */
-        dvr_u32 jsz = dvr_encode_jpeg_argb(g_dvr_canvas, CANVAS_W, CANVAS_H,
-                                           g_dvr_jpg, DVR_JPEG_CAP);
-        if (jsz == 0u) continue;
-        int werr = 0;
-        for (int i = 0; i < gap && !werr && grid.nframes + 1u < DVR_MAX_FRAMES; i++)
-            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, NULL, 0u, dvr_write_cb, (void *)(s64)dfd);
-        if (!werr)
-            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, g_dvr_jpg, jsz, dvr_write_cb, (void *)(s64)dfd);
-        g_dvr_frames = grid.nframes;
-        if (!werr && (grid.nframes % 60u) < (u32)gap + 1u)
-            werr = dvr_flush_clip(dfd, &grid, 0); /* header checkpoint about once a second */
-        if (werr) {
-            /* Keep what is on the card: best-effort header/idx1, never unlink. */
-            (void)dvr_flush_clip(dfd, &grid, 1);
-            sys_close(dfd);
-            dfd = -1;
-            __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            dvr_log_clip("[dvr] write error; recording stopped, clip kept: ", clip_path, &grid);
-            continue;
-        }
-        if (grid.nframes >= DVR_MAX_FRAMES || grid.movi_bytes >= (1u << 30)) {
-            /* Roll over to the next clip at 15 min or 1 GiB (u32 AVI offsets, FAT32);
-             * g_dvr_want stays set, so the next loop opens N3_<n+1>.avi. */
-            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            sys_close(dfd);
-            dfd = -1;
-            dvr_log_clip("[dvr] clip full; continuing in a new file: ", clip_path, &grid);
-        }
-    }
-}
-
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
@@ -5946,7 +5534,6 @@ int c_main(int argc, char **argv)
     if (!worker_ok) err_str("s2_sdr_daemon: decode worker thread failed to start, analog shows static only\n");
     g_iq_thread_ok = (spawn_worker_thread(iq_demod_main, g_iq_stack + sizeof(g_iq_stack), CLONE_THREAD_FLAGS) > 0);
     if (!g_iq_thread_ok) err_str("s2_sdr_daemon: I/Q demod thread failed to start, I/Q is demodulated on the USB thread\n");
-    g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
     __atomic_store_n(&g_aux_ok,
                      spawn_worker_thread(aux_worker_main, g_aux_stack + sizeof(g_aux_stack), CLONE_THREAD_FLAGS) > 0,
                      __ATOMIC_RELEASE);
@@ -5982,9 +5569,9 @@ int c_main(int argc, char **argv)
                             (u32)g_video_mode, (u32)g_locked_ntsc, 0u };
             s64 dfd = sys_open(PATH_BBDUMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (dfd >= 0) {
-                dvr_write_all((int)dfd, hdr, sizeof(hdr));
-                dvr_write_all((int)dfd, g_dump_ev, (size_t)g_dump_nev * 24u);
-                dvr_write_all((int)dfd, g_dump_buf, (size_t)g_dump_len);
+                write_all((int)dfd, hdr, sizeof(hdr));
+                write_all((int)dfd, g_dump_ev, (size_t)g_dump_nev * 24u);
+                write_all((int)dfd, g_dump_buf, (size_t)g_dump_len);
                 sys_close((int)dfd);
             }
             sys_munmap(g_dump_buf, (size_t)g_dump_cap);
@@ -6155,9 +5742,6 @@ int c_main(int argc, char **argv)
                                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
                         } else if (starts_with(line, "set-mode digital")) {
-                            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                            for (int dw = 0; dw < 30 && __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE); dw++)
-                                sleep_ms(20);
                             int was_active = (cur_mode != 0 || g_rf_hooked != 0);
                             cur_mode = 0;
                             start_wait = 0;
@@ -6206,7 +5790,6 @@ int c_main(int argc, char **argv)
                                     sys_close((int)ffd);
                                 }
                                 if (want_digital) {
-                                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                                     cur_mode = 0;
                                     start_wait = 0;
                                     last_tuned_nf = 0u;
@@ -6486,20 +6069,6 @@ int c_main(int argc, char **argv)
                             out_str(g_bw_next == 4u
                                     ? "[sdr] set-bw: 10 MHz from the next Analog start\n"
                                     : "[sdr] set-bw: 20 MHz from the next Analog start, if the radio hooks have it\n");
-                        } else if (starts_with(line, "record-toggle")) {
-                            int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
-                            if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
-                            if (nw) __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
-                            __atomic_store_n(&g_dvr_want, nw, __ATOMIC_RELEASE);
-                            write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
-                                                (u32)((now_us() - t_start) / 1000000ULL));
-                        } else if (starts_with(line, "record-start")) {
-                            if (cur_mode == 1) {
-                                __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
-                                __atomic_store_n(&g_dvr_want, 1, __ATOMIC_RELEASE);
-                            }
-                        } else if (starts_with(line, "record-stop")) {
-                            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                         } else if (starts_with(line, "bbdump ")) {
                             u64 mib = (u64)parse_dec(line + 7);
                             if (!g_dump_buf && mib >= 1u && mib <= 64u) {
@@ -6558,7 +6127,7 @@ int c_main(int argc, char **argv)
                                 if (mc > 2048u) mc = 2048u;
                                 if (s2_cmd(fd, CMD_R32, maddr + mdone, mc / 4u, 0, 0, &rsp, g_iq_buf, 2048u, 2000) != 0 ||
                                     rsp.len != mc) break;
-                                dvr_write_all((int)mfd, g_iq_buf, mc);
+                                write_all((int)mfd, g_iq_buf, mc);
                                 mdone += mc;
                             }
                             if (mfd >= 0) sys_close((int)mfd);
@@ -7130,7 +6699,6 @@ int c_main(int argc, char **argv)
                 } else if (start_wait && g_start_tries >= START_TRIES_MAX) {
                     /* Every setup of this start failed, or none brought a picture. */
                     start_give_up();
-                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                     cur_mode = 0;
                     start_wait = 0;
                     last_tuned_nf = 0u;

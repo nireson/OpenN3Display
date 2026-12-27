@@ -173,7 +173,7 @@ static inline uint64_t now_us(void)
 }
 
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' }; /* frequencies: k_ui_mhz */
-static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD, 3: DJI's recorder */
+static int rec_mode; /* what records: REC_DJI (0, the default), REC_MP4, REC_MP4_HUD (n3_dvr.h) */
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
@@ -1227,12 +1227,6 @@ static void race_field_end(int yuv, int same_field, int raced, uint64_t sts, uin
     g_rc.wake_us = 0;
 }
 
-/* play_overlay (n3_play.h) for the menu and HUD list. */
-static int play_ui_on_row(const void *ui, int y, int chroma)
-{
-    return ui_on_row(ui, y, chroma);
-}
-
 /* ---- Readings for the HUD ----
  * The status file, the scan report and DJI's log are read on a background thread. */
 static struct {
@@ -1408,12 +1402,12 @@ static void save_analog_conf(const input_ctl_t *ic)
     if (!fp) return;
     int bad = fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\nauto_level=%d\n"
-            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\ndvr_mode=%d\n"
+            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\nrec_mode=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
             "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->auto_level,
-            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, dvr_mode,
+            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, rec_mode,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
             ic->chroma_smooth, ic->weak_adapt, ic->rf_bw) < 0;
     bad |= ferror(fp) != 0;
@@ -1569,8 +1563,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->aspect_16_9 = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
-        } else if (strcmp(k, "dvr_mode") == 0) {
-            if (atoi(v) >= 0 && atoi(v) <= 3) dvr_mode = atoi(v);
+        } else if (strcmp(k, "rec_mode") == 0) {
+            if (atoi(v) >= 0 && atoi(v) < REC_MODES) rec_mode = atoi(v);
         } else if (strcmp(k, "saturation") == 0) {
             int value = atoi(v);
             if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
@@ -1600,6 +1594,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
      * (ANALOG_RESEARCH section 37). */
     if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4; /* as menu_conf_rf_bw in the receiver */
     if (saved_chroma >= 0 && conf_v >= 3) ic->chroma_smooth = saved_chroma;
+    /* The older dvr_mode= is not read: everyone who upgrades starts with DJI's recorder. Settings > Analog
+     * (mod_n3_menu.c) and the launcher (media_wanted) take a missing rec_mode= the same way. */
     /* Always push the decoder preferences (defaults when there is no conf), so the
      * daemon and this renderer agree from the first frame. Never set-bw here: the
      * receiver has read rf_bw itself before its first bandwidth write. */
@@ -1623,13 +1619,13 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
 /* One line in the log for each change made in the menu: the name on its tile and the new value. */
 static void log_setting(const input_ctl_t *ic, menu_setting_t set)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[4] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[REC_MODES] = { "DJI", "MP4 clean", "MP4 + HUD" };
     const char *word = NULL;
     int n = 0;
     switch (set) {
     case SET_ASPECT: word = ic->aspect_16_9 ? "16:9" : "4:3"; break;
     case SET_STANDARD: word = std[ic->std_mode]; break;
-    case SET_FORMAT: word = fmt[dvr_mode]; break;
+    case SET_FORMAT: word = fmt[rec_mode]; break;
     case SET_ANTENNA: word = k_ant_names[ic->ant_mode]; break;
     case SET_RF_BW: word = ic->rf_bw == 5 ? "20 MHz at the next start" : "10 MHz at the next start"; break;
     case SET_VSIGN: word = ic->vsign_pos ? "+1" : "-1"; break;
@@ -1679,7 +1675,7 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         ic->show_osd = !ic->show_osd;
         break;
     case SET_FORMAT:
-        if (!worker && !avi_active) dvr_mode = (dvr_mode + 4 + delta) % 4;
+        if (!worker) rec_mode = (rec_mode + REC_MODES + delta) % REC_MODES;
         else return; /* not while it records */
         break;
     case SET_AUTOLEVEL:
@@ -1776,22 +1772,10 @@ static void run_action(input_ctl_t *ic, menu_action a)
         g_stop = 1;
         break;
     case ACT_RECORD:
-        record_control(ic, !worker && !avi_active, dvr_mode);
+        record_control(ic, !worker, rec_mode);
         break;
     case ACT_SET:
         apply_setting(ic, a.set, a.delta);
-        break;
-    /* SD scans and clip opens run on the DVR service thread (n3_dvr.h). */
-    case ACT_CLIPS_LIST:
-        dvr_browse();
-        break;
-    case ACT_CLIP_STEP:
-        if (!worker && !avi_active && !svc_busy() && clip_count)
-            selected = (selected + clip_count + (unsigned)a.delta) % clip_count;
-        break;
-    case ACT_CLIP_PLAY:
-        if (clip_count) start_replay(ic);
-        else dvr_browse();
         break;
     }
 }
@@ -1835,11 +1819,6 @@ static void input_poll(input_ctl_t *ic)
             if (ev.type != EV_KEY) continue;
             if (ev.value == 1) fprintf(stderr,"Analog input event%d key=%u menu=%d row=%d\n",
                                        i,ev.code,ic->menu.page,ic->menu.row);
-            if (playing && ev.value == 1) {
-                end_replay();
-                if (ev.code == KEY_BACK) ic->back_down_us = now;
-                continue;
-            }
             menu_key_t key;
             if (!menu_key_of(ev.code, &key)) continue;
             if (key == MK_BACK && ev.value != 2) ic->back_down_us = ev.value ? now : 0; /* held 1.2 s: leave */
@@ -1877,11 +1856,10 @@ static int strip_visible(const uint32_t *strip)
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
     static const char *const std[3] = { "Auto", "NTSC", "PAL" };
-    static const char *const fmt[4] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" };
+    static const char *const fmt[REC_MODES] = { "DJI", "MP4 clean", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
-    static const char *names[3];
     /* Bandwidth: the one running now, the one picked for the next start, or that 20 MHz did not run */
     const int wide_now = ic->read.wide_radio;
     const menu_rf_note_t rf_note = menu_rf_note(ic->read.bw_note);
@@ -1906,10 +1884,6 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     const int ant_set = menu_ant_expected(ic->ant_mode, ants, rf_note), ant_kind = menu_ant_label(ant_set, ants, ant_label);
     snprintf(left_key, sizeof left_key, "%s|%d|%d|%d", ic->chan.name, ic->ant_mode, wide_now, ant_kind);
     const int left_shown = hud_left_shown(&ic->left, left_key, ic->menu.page != MP_CLOSED, hud.bars <= 1, now);
-    /* The clips page: up to 3 names; without any, why (recording, reading the SD), or none yet. */
-    int clip_pick = 0;
-    const unsigned n_clips = clip_window(names, &clip_pick);
-    const char *clip_note = n_clips ? NULL : clip_text();
     snprintf(sat, sizeof sat, "%d %%", ic->saturation);
     picture_adj_text(bright, sizeof bright, ic->brightness);
     picture_adj_text(contr, sizeof contr, ic->contrast);
@@ -1917,12 +1891,9 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     return (ui_view){
         .menu = &ic->menu, .hud = &hud, .channel = ic->chan.name, .mhz = ic->chan.mhz, .db = shm->signal_db,
         .searching = scanning ? shm->freq_mhz : 0,
-        .rec_s = worker ? rec_seconds(now)
-               : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
+        .rec_s = rec_seconds(now),
         .status_line = ic->show_osd && !searching,
         .notice = notice, .notice_bad = notice && dvr_notice_bad,
-        .clip_name = { n_clips > 0 ? names[0] : NULL, n_clips > 1 ? names[1] : NULL, n_clips > 2 ? names[2] : NULL },
-        .clip_pick = clip_pick, .clip_note = clip_note,
         .tall = !ic->aspect_16_9,
         .picture_adjusted = ic->brightness || ic->contrast || ic->gamma || ic->sharpness || ic->fast_bw || ic->std_mode,
         .filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt,
@@ -1933,7 +1904,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
-            [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[dvr_mode],
+            [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[rec_mode],
             [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
             [SET_ANTENNA] = menu_ant_value(ic->ant_mode, rf_note), [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
@@ -1967,14 +1938,6 @@ int main(int argc, char **argv)
         _exit(djirec_run());
     if (argc == 2 && !strcmp(argv[1], "--djirec-stop"))
         _exit(djirec_stop_run());
-    /* The replay's hardware decoder (n3_vdec.h): its process, and the bench check of it. */
-    if (argc == 3 && !strcmp(argv[1], "--vdec"))
-        _exit(vdec_main(atoi(argv[2])));
-    if (argc == 3 && !strcmp(argv[1], "--vdec-check")) {
-        const int bad = vdec_check(argv[2]);
-        fflush(stdout);
-        _exit(bad);
-    }
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;
@@ -2010,8 +1973,6 @@ int main(int argc, char **argv)
 
     const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;
     fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz, %s\n", rows_ahead ? "rows ahead of its scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")");
-    vdec.wanted = access(NO_HW_REPLAY_PATH, F_OK) != 0;
-    if (!vdec.wanted) fprintf(stderr, "n3_analog_disp: " NO_HW_REPLAY_PATH ": MP4 clips play in software\n");
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {
@@ -2019,7 +1980,7 @@ int main(int argc, char **argv)
         CPU_ZERO(&cpuset);
         CPU_SET(3, &cpuset);
         int aff_rc = sched_setaffinity(0, sizeof cpuset, &cpuset);
-        int rt_rc = display_thread_sched(1);
+        int rt_rc = display_thread_sched();
         fprintf(stderr, "n3_analog_disp: RT pin core=3 (aff=%d fifo20=%d)\n", aff_rc, rt_rc);
     }
 
@@ -2075,7 +2036,7 @@ int main(int argc, char **argv)
 
     int8_t plane = PLANE_VIDEO0;
     rc = disp_acquire(disp_inst, ACQUIRE_MODE_DISP, &plane);
-    /* dji_media_server takes VIDEO0 for a moment after each of its starts, and it may run now (dvr_mode 3) */
+    /* dji_media_server takes VIDEO0 for a moment after each of its starts, and it may run now (rec_mode DJI) */
     for (int i = 0; rc != 0 && i < 15 && !g_stop; ++i) {
         usleep(200000);
         plane = PLANE_VIDEO0;
@@ -2284,69 +2245,13 @@ int main(int argc, char **argv)
     exp_vsync_update();
     uint32_t restage_n = 0;   /* restage=: YUV frames scaled from row 0 at commit (nothing usable staged) */
     while (!g_stop) {
-        avi_active = !!(shm->hud_meta & (1u << 10));
-        avi_error = !!(shm->hud_meta & (1u << 28));
-        int was_playing = playing;
         ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;
         input_poll(&ic);
         if (g_stop) break;
-        /* Whole pictures from here on, or a clip. What only a new picture can tell is looked at below. */
-        if (scan_runs && (ic.menu.page != MP_CLOSED || playing || ic.scanning || g_dl.cap || (g_race.on && !race_held) || now_us() < scan_whole.until ||
+        /* Whole pictures from here on. What only a new picture can tell is looked at below. */
+        if (scan_runs && (ic.menu.page != MP_CLOSED || ic.scanning || g_dl.cap || (g_race.on && !race_held) || now_us() < scan_whole.until ||
                           !__atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE))) scan_stop(&surf_seq);
-        if (was_playing && !playing) {
-            t_report = now_us();
-            over_there = 0;
-            scan_drop_counts();
-            load_from = thread_us();
-            last_report_frames = frames;
-            blit_us = scale_us = prestage_us = 0;
-            blit_max = work_max = 0;
-            staged.gen = 0;
-        }
         dvr_poll(&ic);
-        if (playing) {
-            scan_stop(&surf_seq);
-            if (g_rc.surf >= 0) {   /* exp_race: that surface is on VIDEO0 already; the clip takes a fresh one */
-                if (pending_slot == g_rc.surf) pending_slot = -1;
-                g_rc.surf = -1;
-                g_rc.aborts++;
-            }
-            if (duration_sec > 0 && now_us() - t_start >= (uint64_t)duration_sec * 1000000ULL) break;
-            const uint64_t now = now_us();
-            replay_log(&player, now, 0);
-            if (now < player.due) {
-                const uint64_t wait = player.due - now;
-                usleep(wait < 5000 ? (useconds_t)wait : 5000);
-                continue;
-            }
-            /* Behind the clip's clock: don't draw, or go on at a later key picture (replay_pace in n3_play.h). */
-            const int show = replay_pace(&player, now);
-            if (show && pending_slot < 0) pending_slot = next_surface(surf_seq++);
-            ui_banner(&ui, "Playing a clip | Any key: live picture");
-            const play_overlay banner = { play_ui_on_row, ui_compose, &ui };
-            const int got = replay_frame(&player, show, work_canvas, show ? ion_va[pending_slot] : NULL,
-                                         DISP_STRIDE, &banner);
-            if (!got) {
-                end_replay();
-                staged.gen = 0;
-                t_report = now_us();
-                over_there = 0;
-                scan_drop_counts();
-                load_from = thread_us();
-                last_report_frames = frames;
-                blit_us = scale_us = prestage_us = 0;
-                blit_max = work_max = 0;
-                continue;
-            }
-            if (got == REPLAY_NOT_YET) { usleep(1000); continue; } /* hardware decoder; the surface stays ours */
-            if (!show) continue;
-            /* MP4 is already in the surface at 1920x1080 with the banner; AVI is 640x360. */
-            if (got == 1) render_nv12(work_canvas, CANVAS_H, CANVAS_W, NULL, &ui, ion_va[pending_slot]);
-            if (disp_push(disp_inst,plane,desc[pending_slot])) break;
-            pending_slot = -1;
-            staged.gen = 0;
-            continue;
-        }
         channel_follow(&ic, shm->freq_mhz, shm->mode == 1u && now_us() - last_frame_us < 1000000u, now_us());
         if (pending_slot < 0 && !scan_runs) pending_slot = next_surface(surf_seq++);
         uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
@@ -2434,7 +2339,7 @@ int main(int argc, char **argv)
             staged.gen = 0; staged.done_y = 0;
             continue;
         }
-        const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;
+        const uint32_t *strip = shm->ovl;
         const int by_rows = (sfmt & SHM3_FMT_YUV) && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && shm->mode == 1u && !strip_visible(strip);
         if (scan_runs && !by_rows) { /* a card, or the receiver's own strip */
             scan_stop(&surf_seq);

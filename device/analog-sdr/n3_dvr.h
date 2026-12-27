@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Playback and non-blocking recorder control. */
+/* Non-blocking recorder control. */
 #include "n3_avc.h"
-#include "n3_play.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <pthread.h>
@@ -13,22 +12,17 @@
  * brings it back (guarded reset handoff): losing the guard then is expected. */
 #define GUARD_HANDOFF DVR_DIR "guard_handoff"
 static pid_t worker;
-static int fallback, playing, avi_active, avi_error, avi_was, user_stop, term_sent;
+static int user_stop, term_sent;
 static uint64_t started, guard_check, watchdog_at, term_at;
 static unsigned seen_segment;
 /* The worker's program: our own MP4 recorder, DJI's recorder, or the end of a recording that DJI's recorder goes on
- * with because its worker was lost. Own MP4 follows a DJI worker that failed (after_dji), AVI an own MP4 (fallback). */
+ * with because its worker was lost. Own MP4 follows a DJI worker that failed (after_dji); nothing follows an own MP4. */
 enum { TOOL_MP4, TOOL_DJI, TOOL_DJI_END };
 static const char *after_dji; /* the notice when our own recorder takes over, "" none; NULL: nothing follows */
-static int own_mode;          /* and its dvr_mode */
+static int own_mode;          /* and its rec_mode */
+/* What records, as rec_mode in analog.conf. DJI's recorder is the default. */
+enum { REC_DJI, REC_MP4, REC_MP4_HUD, REC_MODES };
 static uint64_t rec_from;     /* when the recording began, 0: it still starts */
-static replay player;
-static struct {
-    char path[160];
-    time_t stamp;
-} clips[128];
-static unsigned selected, clip_count;
-
 /* ---- On-screen notices (audit P0-10): a recording never stops, rolls over or
  * fails without the pilot seeing it. Shown above the HUD for 4 s; bad: in red. */
 static char dvr_notice[80];
@@ -44,108 +38,26 @@ static const char *dvr_notice_text(void) {
     return dvr_notice[0] && now_us() < dvr_notice_until ? dvr_notice : NULL;
 }
 
-static int clip_order(const void *left, const void *right) {
-    const __typeof__(*clips) *a = left, *b = right;
-    if (a->stamp == b->stamp)
-        return strcmp(b->path, a->path);
-    return a->stamp > b->stamp ? -1 : 1;
-}
-/* DJI_*.MP4 on the SD is ours only if its moov carries the OpenN3Display marker
- * (finalised, checkpointed or recovered after a power cut alike). */
-static int clip_marked(int dir, const char *name) {
-    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return 0;
-    FILE *f = fdopen(fd, "rb");
-    if (!f) {
-        close(fd);
-        return 0;
-    }
-    uint32_t size = 0;
-    char mark[13];
-    long at = mp4_locate(f, &size);
-    int ours = at && size >= 29 && !fseek(f, at + 16, SEEK_SET) && fread(mark, 1, 13, f) == 13 &&
-               !memcmp(mark, "OpenN3Display", 13);
-    fclose(f);
-    return ours;
-}
-/* Runs on the DVR service thread, never on the display thread. */
-static void browse(void) {
-    const char *roots[] = {SD_FOLDER, SD_ROOT "/DCIM/OpenN3Display", BENCH_FOLDER,
-                           "/sdcard/DCIM/OpenN3Display", "/mnt/media_rw/emulated/DCIM/OpenN3Display"};
-    clip_count = selected = 0;
-    for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) {
-        DIR *d = opendir(roots[i]);
-        if (!d)
-            continue;
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            const char *n = e->d_name;
-            int dji = strlen(n) == 12 && !strncasecmp(n, "DJI_", 4) &&
-                      strspn(n + 4, "0123456789") == 4 && !strcasecmp(n + 8, ".MP4");
-            if (!dji && (strlen(n) != 11 || strncmp(n, "N3_", 3) || strspn(n + 3, "0123456789") != 4 ||
-                         (strcasecmp(n + 7, ".mp4") && strcasecmp(n + 7, ".avi"))))
-                continue;
-            struct stat st;
-            if (fstatat(dirfd(d), n, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) || !st.st_size)
-                continue;
-            if (dji && !clip_marked(dirfd(d), n))
-                continue;
-            unsigned k = clip_count;
-            if (k == 128) {
-                k = 0;
-                for (unsigned j = 1; j < 128; j++)
-                    if (clips[j].stamp < clips[k].stamp)
-                        k = j;
-                if (st.st_mtime <= clips[k].stamp)
-                    continue;
-            } else
-                clip_count++;
-            snprintf(clips[k].path, sizeof clips[k].path, "%s/%s", roots[i], n);
-            clips[k].stamp = st.st_mtime;
-        }
-        closedir(d);
-    }
-    qsort(clips, clip_count, sizeof clips[0], clip_order);
-}
 #ifndef SPAWN_ACTIONS /* n3_log_pipe.h: where the new process writes its log */
 #define SPAWN_ACTIONS NULL
 #endif
 /* ---- DVR service thread (audit P1-8) ----
- * Directory scans on the SD card, opening a clip (up to ~1 MiB of moov) and
- * posix_spawn of the MP4 worker can each block for tens or hundreds of ms.
- * They run here, on a normal-priority thread, never on the FIFO display thread.
+ * posix_spawn of the recorder's worker can block for tens or hundreds of ms.
+ * It runs here, on a normal-priority thread, never on the FIFO display thread.
  * One request at a time: the display thread posts it (svc_post) and picks up
- * the result in dvr_poll (svc_collect). While svc.busy is set the display
- * thread leaves clips[], clip_count, selected and player alone. */
-enum { SVC_NONE, SVC_BROWSE, SVC_OPEN, SVC_SPAWN };
+ * the result in dvr_poll (dvr_collect). */
+enum { SVC_NONE, SVC_SPAWN };
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     int running, request;
     _Atomic int busy, done;
     int kind; /* of the request in work; display thread only */
-    unsigned open_index;
-    int open_ok;
     int tool;
     char aspect[2], osd[2];
     pid_t spawn_pid;
 } svc = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
 
-static int svc_open(void) {
-    int fd = open(clips[svc.open_index].path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return 0;
-    FILE *f = fdopen(fd, "rb");
-    if (!f) {
-        close(fd);
-        return 0;
-    }
-    if (!replay_open(&player, f))
-        return 0; /* the display thread closes player */
-    replay_hw_open(&player);
-    return 1;
-}
 static void svc_spawn(void) {
     char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, NULL};
     if (svc.tool != TOOL_MP4) {
@@ -177,12 +89,7 @@ static void *svc_main(void *arg) {
         int kind = svc.request;
         svc.request = SVC_NONE;
         pthread_mutex_unlock(&svc.lock);
-        if (kind == SVC_BROWSE)
-            browse();
-        else if (kind == SVC_OPEN)
-            svc.open_ok = svc_open();
-        else if (kind == SVC_SPAWN)
-            svc_spawn();
+        svc_spawn();
         atomic_store(&svc.done, kind);
         pthread_mutex_lock(&svc.lock);
     }
@@ -201,12 +108,7 @@ static int svc_post(int kind) {
     atomic_store(&svc.busy, 1);
     svc.kind = kind;
     if (svc.running < 0) {
-        if (kind == SVC_BROWSE)
-            browse();
-        else if (kind == SVC_OPEN)
-            svc.open_ok = svc_open();
-        else
-            svc_spawn();
+        svc_spawn();
         atomic_store(&svc.done, kind);
         return 1;
     }
@@ -219,68 +121,11 @@ static int svc_post(int kind) {
 static int svc_busy(void) {
     return atomic_load(&svc.busy);
 }
-/* Why the clips page has no names: a recording runs or the SD is being read. NULL: nothing to explain. */
-static const char *clip_text(void) {
-    if (worker || avi_active || (svc_busy() && svc.kind == SVC_SPAWN))
-        return "Stop recording first";
-    if (svc_busy())
-        return svc.kind == SVC_OPEN ? "Opening..." : "Looking...";
-    return NULL;
-}
-
-/* The clips page shows up to 3 of count clips (newest first), with the selected one in the middle when it
- * can be. Returns how many; *start is the first shown. A selected past the end counts as the last. */
-static unsigned clip_window_of(unsigned count, unsigned selected, unsigned *start)
-{
-    const unsigned n = count < 3 ? count : 3;
-    if (selected >= count) selected = count ? count - 1 : 0;
-    unsigned first = selected ? selected - 1 : 0;
-    if (first > count - n) first = count - n;
-    *start = first;
-    return n;
-}
-
-/* The clips page: up to 3 names around the selected clip, newest first, and which is selected.
- * None while the SD is being read or a recording runs: clip_text() says why. */
-static unsigned clip_window(const char *names[3], int *pick) {
-    if (worker || avi_active || svc_busy())
-        return 0;
-    unsigned start = 0, n = clip_window_of(clip_count, selected, &start);
-    for (unsigned i = 0; i < n; i++)
-        names[i] = strrchr(clips[start + i].path, '/') + 1;
-    *pick = n ? (int)(selected - start) : 0;
-    return n;
-}
-
-/* The display thread is FIFO 20 on core 3 for live video. A 1080p MP4 is decoded in
- * software on that same thread and needs all of it: at FIFO it ran into RT throttling
- * once a second for the whole clip (kmsg, 2026-12-14). Replay runs as favoured CFS. */
+/* The display thread is FIFO 20 on core 3 for live video. */
 #define DISPLAY_FIFO_PRIO 20
-static int display_thread_sched(int live) {
-    struct sched_param sp = {.sched_priority = live ? DISPLAY_FIFO_PRIO : 0};
-    if (!live)
-        (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10);
-    return sched_setscheduler(0, live ? SCHED_FIFO : SCHED_OTHER, &sp);
-}
-static void end_replay(void) {
-    fprintf(stderr, "Replay ended at frame %u\n", player.index);
-    replay_log(&player, now_us(), 1);
-    replay_close(&player);
-    playing = 0;
-    if (display_thread_sched(1))
-        fprintf(stderr, "Display thread could not return to FIFO: %s\n", strerror(errno));
-}
-static void start_replay(input_ctl_t *ic) {
-    (void)ic;
-    if (!clip_count || worker || avi_active || svc_busy())
-        return;
-    svc.open_index = selected;
-    svc_post(SVC_OPEN);
-}
-static void dvr_browse(void) {
-    if (worker || avi_active || svc_busy())
-        return;
-    svc_post(SVC_BROWSE);
+static int display_thread_sched(void) {
+    struct sched_param sp = {.sched_priority = DISPLAY_FIFO_PRIO};
+    return sched_setscheduler(0, SCHED_FIFO, &sp);
 }
 /* Whole seconds for the clock on screen. -1: no worker records, -2: it is about to. */
 static int rec_seconds(uint64_t now) {
@@ -288,25 +133,22 @@ static int rec_seconds(uint64_t now) {
         return -1;
     return svc.tool == TOOL_DJI_END || !rec_from ? -2 : (int)((now - rec_from) / 1000000u);
 }
-/* mode as dvr_mode: 0 MP4, 1 AVI, 2 MP4 + HUD, 3 DJI's recorder */
+/* mode: REC_DJI, REC_MP4 or REC_MP4_HUD */
 static void record_control(input_ctl_t *ic, int want, int mode) {
     if (!want) {
         user_stop = 1;
         unlink(AVC_REQUEST);
-        fallback = 0;
-        send_analog_cmd(ic->cmd_path, "record-stop\n");
         return;
     }
-    if (worker || avi_active || playing || svc_busy())
+    if (worker || svc_busy())
         return;
     if (!sd_card_present()) {
         dvr_notify("NO SD CARD - NOT RECORDING", 1, "No SD card, not recording");
         return;
     }
     user_stop = 0;
-    clip_count = 0;
     unlink(AVC_STATUS);
-    if (mode != 3 && !access(DJIREC_ACTIVE, F_OK)) { /* DJI's recorder may still run: ours waits for its end */
+    if (mode != REC_DJI && !access(DJIREC_ACTIVE, F_OK)) { /* DJI's recorder may still run: ours waits for its end */
         after_dji = "";
         own_mode = mode;
         svc.tool = TOOL_DJI_END;
@@ -314,24 +156,19 @@ static void record_control(input_ctl_t *ic, int want, int mode) {
             dvr_notify("DJI REC LEFT OVER - ENDING IT", 0, "Closing the last recording first");
         return;
     }
-    if (mode != 1) {
-        int fd = open(AVC_REQUEST, O_CREAT | O_WRONLY | O_NOFOLLOW | O_TRUNC, 0600);
-        if (fd >= 0) {
-            close(fd);
-            strcpy(svc.aspect, ic->aspect_16_9 ? "1" : "0");
-            strcpy(svc.osd, mode == 2 ? "1" : "0");
-            svc.tool = mode == 3 ? TOOL_DJI : TOOL_MP4;
-            if (svc_post(SVC_SPAWN)) {
-                started = now_us();
-                fallback = 1;
-                if (mode == 3)
-                    dvr_notify("DJI REC STARTING", 0, "Starting the recorder");
-                return; /* worker is set when the spawn result is collected */
-            }
-            unlink(AVC_REQUEST);
-        }
+    int fd = open(AVC_REQUEST, O_CREAT | O_WRONLY | O_NOFOLLOW | O_TRUNC, 0600);
+    if (fd < 0) {
+        dvr_notify("REC START FAILED", 1, "Recording failed");
+        return;
     }
-    send_analog_cmd(ic->cmd_path, "record-start\n");
+    close(fd);
+    strcpy(svc.aspect, ic->aspect_16_9 ? "1" : "0");
+    strcpy(svc.osd, mode == REC_MP4_HUD ? "1" : "0");
+    svc.tool = mode == REC_DJI ? TOOL_DJI : TOOL_MP4;
+    started = now_us();
+    svc_post(SVC_SPAWN); /* worker is set when the spawn result is collected */
+    if (mode == REC_DJI)
+        dvr_notify("DJI REC STARTING", 0, "Starting the recorder");
 }
 /* DJI's recorder is out of the way: our own takes over, unless the pilot stopped meanwhile. */
 static void dji_fall_back(input_ctl_t *ic) {
@@ -343,14 +180,14 @@ static void dji_fall_back(input_ctl_t *ic) {
         dvr_notify("DJI REC STOPPED: NO CARD", 1, "Recording stopped: no card");
     else if (shown) {
         record_control(ic, 1, own_mode);
-        if (*shown)
+        if (*shown && svc_busy()) /* else it did not start, and record_control said so */
             dvr_notify("DJI REC FAILED - OWN MP4 NOW", 1, shown);
     }
 }
 /* DJI's worker failed. If its recording may still run, that is ended first: never two recorders at a time. */
 static void dji_failed(input_ctl_t *ic, const char *cause) {
     after_dji = cause && !strcmp(cause, DJIREC_OFF) ? "DJI recording: restart Analog first" : "Using our own recorder";
-    own_mode = 2;
+    own_mode = REC_MP4_HUD; /* the closest to DJI's clip, which shows the whole screen */
     if (access(DJIREC_ACTIVE, F_OK)) {
         dji_fall_back(ic);
         return;
@@ -448,18 +285,7 @@ static void dvr_collect(input_ctl_t *ic) {
     if (!kind)
         return;
     atomic_store(&svc.busy, 0);
-    if (kind == SVC_OPEN) {
-        if (svc.open_ok) {
-            fprintf(stderr, "Replay %s frames=%u\n", clips[selected].path, player.frames);
-            playing = 1;
-            (void)display_thread_sched(0);
-            player.due = now_us();
-            ic->menu.page = MP_CLOSED;
-        } else {
-            end_replay();
-            dvr_notify("CLIP COULD NOT BE OPENED", 1, "Clip can't be opened");
-        }
-    } else if (kind == SVC_SPAWN) {
+    if (kind == SVC_SPAWN) {
         if (svc.spawn_pid > 0) {
             worker = svc.spawn_pid;
             started = now_us();
@@ -475,23 +301,16 @@ static void dvr_collect(input_ctl_t *ic) {
         } else if (!worker || user_stop) { /* stopped while spawning: let it exit and reap it */
             unlink(AVC_REQUEST);
             if (!user_stop) {
-                dvr_notify("MP4 START FAILED - RECORDING AVI", 1, "MP4 failed, recording AVI");
-                send_analog_cmd(ic->cmd_path, "record-start\n");
+                if (svc.tool == TOOL_DJI)
+                    dji_failed(ic, NULL);
+                else
+                    dvr_notify("MP4 START FAILED", 1, "Recording failed");
             }
         }
     }
 }
 static void dvr_poll(input_ctl_t *ic) {
     dvr_collect(ic);
-#ifdef REPLAY_HW
-    if (!svc_busy())
-        (void)vdec_reap(); /* the last clip's decoder process */
-#endif
-    /* AVI (daemon) recordings: a stop the pilot did not ask for is shown. */
-    if (avi_was && !avi_active && !user_stop)
-        dvr_notify(avi_error ? "REC ERROR - AVI STOPPED" : "REC STOPPED", 1,
-                   avi_error ? "Recording failed" : "Recording stopped");
-    avi_was = avi_active;
     if (worker) {
         int status;
         char state[48] = "", file[40] = "";
@@ -506,24 +325,21 @@ static void dvr_poll(input_ctl_t *ic) {
             const int failed = !WIFEXITED(status) || WEXITSTATUS(status);
             if (svc.tool == TOOL_DJI_END) {
                 dji_ended(ic);
-            } else if (failed && svc.tool == TOOL_DJI) {
+            } else if (svc.tool == TOOL_DJI && (failed || (term_sent && !user_stop))) { /* it obeys our SIGTERM with 0 */
                 unlink(AVC_STATUS);
                 dji_failed(ic, cause);
             } else if (failed) {
                 unlink(AVC_STATUS);
-                int locked = cause && !strcmp(cause, "no access"); /* for AVI as well */
-                int again = !locked && fallback && !g_stop && !user_stop && sd_card_present();
+                int locked = cause && !strcmp(cause, "no access");
                 /* A killed worker leaves state=recording behind; only an error names a cause. */
                 const char *why = term_sent ? "STALLED" : !strncmp(state, "error:", 6) ? state : "STOPPED";
-                snprintf(msg, sizeof msg, "REC %s%s", why, again ? " - AVI NOW" : "");
+                snprintf(msg, sizeof msg, "REC %s", why);
                 for (char *c = msg; *c; c++)
                     *c = (char)toupper((unsigned char)*c);
-                snprintf(shown, sizeof shown, "%s%s%s",
+                snprintf(shown, sizeof shown, "%s%s",
                          term_sent ? "Recording stalled" : cause ? "Recording failed: " : "Recording stopped",
-                         !term_sent && cause ? cause : "", again ? ", now AVI" : "");
+                         !term_sent && cause ? cause : "");
                 dvr_notify(msg, 1, locked ? "Restart the goggles to record" : shown);
-                if (again)
-                    record_control(ic, 1, 1);
             } else if (cause) {
                 snprintf(msg, sizeof msg, "REC STOPPED: %s", cause);
                 for (char *c = msg; *c; c++)
@@ -553,7 +369,10 @@ static void dvr_poll(input_ctl_t *ic) {
                 kill(worker, SIGTERM);
                 term_sent = 1;
                 term_at = now;
-                dvr_notify("REC STALLED - RESTARTING", 1, "Recording stalled, restarting");
+                if (svc.tool == TOOL_DJI)
+                    dvr_notify("REC STALLED - RESTARTING", 1, "Recording stalled, restarting");
+                else
+                    dvr_notify("REC STALLED", 1, "Recording stalled");
             } else if (have && avc_status_read(&active, state, sizeof state, &segment, file, sizeof file)) {
                 if (!rec_from && active)
                     rec_from = now;
@@ -579,15 +398,15 @@ static void dvr_poll(input_ctl_t *ic) {
     close(fd);
     unlink(DVR_COMMAND);
     if (n > 0) {
-        /* "auto" is MP4, or DJI's recorder if that was picked on the goggles */
-        int mode = strstr(cmd, "avi") ? 1 : strstr(cmd, "mp4-osd") ? 2 : strstr(cmd, "mp4") ? 0
-                 : strstr(cmd, "dji") || dvr_mode == 3 ? 3 : 0;
+        /* "auto" is what was picked on the goggles */
+        int mode = strstr(cmd, "mp4-osd") ? REC_MP4_HUD : strstr(cmd, "mp4") ? REC_MP4
+                 : strstr(cmd, "dji") ? REC_DJI : rec_mode;
         if (!strncmp(cmd, "stop", 4))
             record_control(ic, 0, mode);
         else if (!strncmp(cmd, "start", 5))
             record_control(ic, 1, mode);
         else if (!strncmp(cmd, "toggle", 6))
-            record_control(ic, !worker && !avi_active, mode);
+            record_control(ic, !worker, mode);
     }
 }
 /* The launcher attaches the DJI UI with the input guard only once the stream

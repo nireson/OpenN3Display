@@ -303,7 +303,7 @@ static s64 g_stream_err_rc;
 static s32 g_finetune_nf;
 static u64 g_probe_gap_us;
 static int g_usb_2k_framing, g_spec_disabled, g_dual_fallback, g_dual_crashed, g_rf_gain_mode, g_video_mode;
-static int g_rf_gain_idx = 12, g_dvr_want, g_cv_inited;
+static int g_rf_gain_idx = 12, g_cv_inited;
 static volatile u32 g_pa_prearm;
 static u32 g_rf_bw = 4u;
 static int g_no_ant_iq, g_iq_dc = 1;  /* no file no_ant_iq; the CPU has FP16 */
@@ -788,9 +788,9 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t 
 #define PATH_ANALOG_ST "b"
 #define ANALG3N_VERSION "10.10.10-longer"
 ''' + helpers + _func("static const char *ant_chain_name(u32 idx)") + r'''
-static u32 g_rf_bw = 5u, g_rt_drops = ~0u, g_usb_halt_clears = ~0u, g_dvr_recording = 1u, g_dvr_frames = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
+static u32 g_rf_bw = 5u, g_rt_drops = ~0u, g_usb_halt_clears = ~0u, g_bb_band = 4u, g_bb_ch = 8u, g_live_fps = ~0u;
 static int g_rf_hooked = 1;
-static char g_dvr_clip_path[128], g_scan_mask_hex[24] = "ffffffffffffffffffffff";
+static char g_scan_mask_hex[24] = "ffffffffffffffffffffff";
 static volatile u32 g_st_on_time;
 static s32 read_soc_temp_c(void) { return -100; }
 static const char *note = "ok";
@@ -804,7 +804,6 @@ int main(void)
 {
     static const char *const notes[] = { "ok", "refused", "no_hook", "bench_guarded", "one_antenna", "ant_refused", "two_antennas", "four_antennas" };
     char back[16]; int wide = 7, good = 0;
-    memset(g_dvr_clip_path, 'x', sizeof g_dvr_clip_path - 1);
     write_analog_status_now(0, 0, 0, 0);
     printf("%d ", !strstr(status, "ant_active="));       /* nothing has run yet: no antenna is named */
     g_st_run = 5u;
@@ -876,7 +875,7 @@ def _set_antenna() -> str:
     return (_func("static u32 parse_hex(const char *s)") + _func("static s32 parse_dec(const char *s)")
             + "static void command(const char *line)\n{\n    int pipe_pending_reset = 0;\n"
             + _command('} else if (starts_with(line, "set-antenna ")) {', '} else if (starts_with(line, "set-gain ")) {')
-            + "\n    else " + _command('} else if (starts_with(line, "set-bw ")) {', '} else if (starts_with(line, "record-toggle")) {')
+            + "\n    else " + _command('} else if (starts_with(line, "set-bw ")) {', '} else if (starts_with(line, "bbdump ")) {')
             + "\n    (void)pipe_pending_reset;\n}\n")
 
 

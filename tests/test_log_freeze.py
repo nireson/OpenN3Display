@@ -53,7 +53,7 @@ def test_video_and_usb_threads_use_the_rings() -> None:
     write = _body("log_write")
     assert write.index("if (__atomic_load_n(&g_aux_ok") < write.index("n3_log_put(") < write.index("sys_write(fd")
     # The background threads write directly: the rings take one writer each.
-    for name in ("aux_worker_main", "dvr_worker_main", "par_helper_loop"):
+    for name in ("aux_worker_main", "par_helper_loop"):
         assert "log_use_ring" not in _body(name), name
 
 
@@ -74,10 +74,10 @@ def test_freezes_are_measured_and_reported() -> None:
     assert '"freezes="' in _src() and '"freeze_max_ms="' in _src()
 
 
-def test_memory_lock_leaves_the_recorder_out() -> None:
+def test_memory_lock_leaves_the_big_buffers_out() -> None:
     src = _src()
     assert "MCL_CURRENT | MCL_ONFAULT" in src and "MCL_FUTURE" not in src
     lock = _body("lock_hot_memory")
-    for buf in ("g_dvr_raw", "g_dvr_jpg", "g_dvr_canvas", "g_dvr_idx", "g_canvas", "g_iq_buf"):
+    for buf in ("g_canvas", "g_iq_buf"):
         assert f"UNLOCK({buf})" in lock, buf
     assert "SYS_mlock2" in _body("shm_map_file") and "MLOCK_ONFAULT" in _body("shm_map_file")

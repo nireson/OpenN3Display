@@ -311,7 +311,7 @@ Tick each row as *tested*, *not affected because …*, or *not tested*. "Not tes
 | Signal | Strong · medium · near threshold · none · VTX switched on late or off mid-session |
 | Radio | QUAD4R · DUAL · AUTO at 10 MHz · the same three at 20 MHz · mode change and channel hop |
 | `PA_TABLE` at boot | Uniform `2,2,2,2` / `3,3,3,3` · mixed · unset `4,4,4,4` |
-| Load | Menu open · HUD and REC strip · MP4 and AVI recording · replay |
+| Load | Menu open · HUD and REC strip · recording with DJI's recorder and with our MP4 |
 | Install | Fresh · **upgrade with an old `analog.conf`** · interrupted · mixed `/vendor` and `/data` builds |
 | Windows | 100 to 300 % scaling · other adb devices · phone tethering · NVIDIA generations, AMD, Intel, hybrid |
 | CI | Windows (UCRT, four Python versions) · Linux (glibc, ASan + UBSan) |
@@ -398,7 +398,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 - [ ] Every other selectable mode (DUAL and AUTO at 10 MHz; QUAD4R, DUAL and AUTO at 20 MHz): 2 minutes each, with a saved frame.
 - [ ] **Untethered cold boot**, cable out, from **Settings > Analog**: at least 5 starts over at least 2 power cycles.
 - [ ] Channel hop, channel search with the VTX on, VTX off and on again.
-- [ ] Recording to SD card untethered, then replay. PC streaming start, stop, and return of the DJI UI with its menu.
+- [ ] Recording to SD card untethered, then the clip in DJI's album. PC streaming start, stop, and return of the DJI UI with its menu.
 - [ ] Weak signal checked, or listed as not tested. The same for PAL.
 - [ ] Upgrade from the previous release with its saved `analog.conf`. Uninstall returns to stock.
 - [ ] Goggles left in `STOCK_DIGITAL`.

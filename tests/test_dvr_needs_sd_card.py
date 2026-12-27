@@ -32,7 +32,7 @@ def _run(ctl, goggles, monkeypatch, card: str, action: str, preset: str = "auto"
 
 
 @pytest.mark.parametrize("card", [NO_CARD, PLAIN_FOLDER])
-@pytest.mark.parametrize("action,preset", [("start", "auto"), ("start", "avi"), ("start", "mp4"),
+@pytest.mark.parametrize("action,preset", [("start", "auto"), ("start", "dji"), ("start", "mp4"),
                                            ("start", "mp4-osd"), ("toggle", "auto")])
 def test_start_without_a_card_is_refused_at_once(ctl, goggles, monkeypatch, card, action, preset) -> None:
     ok, msg, asked = _run(ctl, goggles, monkeypatch, card, action, preset)

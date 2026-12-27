@@ -231,13 +231,12 @@ static void *ds_ch_name(void *self, int idx)
 static int ds_shape_size(void *self) { (void)self; return 2; }
 static void *ds_shape_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "4:3" : "16:9"); }
 
-/* List order MP4, MP4 + HUD, AVI, DJI; dvr_mode is 0, 2, 1, 3. The table is its own inverse. */
-static const int k_rec_modes[4] = { 0, 2, 1, 3 };
-static int ds_rec_size(void *self) { (void)self; return 4; }
+/* The list is in the order of rec_mode (REC_DJI, REC_MP4, REC_MP4_HUD in n3_dvr.h). */
+static int ds_rec_size(void *self) { (void)self; return 3; }
 static void *ds_rec_name(void *self, int idx)
 {
     (void)self;
-    return g_ew_str(idx == 1 ? "MP4 + HUD" : idx == 2 ? "AVI" : idx == 3 ? "DJI" : "MP4");
+    return g_ew_str(idx == 1 ? "MP4" : idx == 2 ? "MP4 + HUD" : "DJI");
 }
 
 static int ds_status_size(void *self) { (void)self; return 2; }
@@ -356,13 +355,13 @@ static void set_shape(void *obj, int val)
 static int get_rec(void *obj)
 {
     (void)obj;
-    int mode = conf_get_int(PATH_ANALOG_CONF, "dvr_mode", 0);
-    return mode >= 0 && mode < 4 ? k_rec_modes[mode] : 0;
+    const int mode = conf_get_int(PATH_ANALOG_CONF, "rec_mode", 0);
+    return mode == 1 || mode == 2 ? mode : 0;
 }
 static void set_rec(void *obj, int val)
 {
     (void)obj;
-    if (val >= 0 && val < 4) (void)conf_set_int(PATH_ANALOG_CONF, "dvr_mode", k_rec_modes[val]);
+    if (val >= 0 && val < 3) (void)conf_set_int(PATH_ANALOG_CONF, "rec_mode", val);
 }
 
 static int get_status(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "osd", 1) != 0; }

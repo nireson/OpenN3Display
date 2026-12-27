@@ -9,7 +9,7 @@
 typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 /* MORE holds the three groups PICTURE, FILTERS and RECEIVER. */
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
-               MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
+               MP_RECEIVER, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
                SET_FORMAT, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
@@ -17,8 +17,7 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
                SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT,
                SET_COUNT } menu_setting_t;
-typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
-               ACT_CLIPS_LIST, ACT_CLIP_STEP, ACT_CLIP_PLAY } menu_act_t;
+typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
  * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and one antenna at
  * 20 MHz with hooks that combine none there; the setting itself is kept (s2_sdr_daemon_n3.c ant_in_use). */
@@ -47,13 +46,13 @@ typedef struct {
 #define MENU_WEAK_ADAPT_DEFAULT 1
 #define MENU_RF_BW_DEFAULT 5
 /* What a tile does: a setting (menu_setting_t), or one of these. */
-enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_CLIPS, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
+enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
        TILE_FILTERS, TILE_RECEIVER, TILE_BACK, TILE_STAY, TILE_YES, TILE_NONE = 0xFF };
 /* The pages of tiles: rows of one or two. */
 #define MENU_MAX_ROWS 5
 typedef uint8_t menu_row_t[2];
 static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
-                                          { SET_ASPECT, TILE_CLIPS },
+                                          { SET_ASPECT, TILE_NONE },
                                           { TILE_MORE, TILE_LEAVE } };
 static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, SET_FORMAT },
                                           { SET_SATURATION, SET_STATUS_LINE }, { TILE_BACK, TILE_NONE } };
@@ -82,7 +81,7 @@ static const menu_row_t *menu_page_rows(menu_page_t page, int *rows)
 #undef MENU_PAGE
 }
 
-/* Rows of tiles on a page; 0 on pages without tiles (channel grid, clips, loading). */
+/* Rows of tiles on a page; 0 on pages without tiles (channel grid, loading). */
 static int menu_rows(menu_page_t page)
 {
     int rows;
@@ -108,7 +107,6 @@ static menu_page_t menu_parent(menu_page_t page, int *tile)
     switch (page) {
     case MP_CHANNEL: *tile = TILE_CHANNEL; return MP_MAIN;
     case MP_MORE: *tile = TILE_MORE; return MP_MAIN;
-    case MP_CLIPS: *tile = TILE_CLIPS; return MP_MAIN;
     case MP_ASK_SCAN: *tile = TILE_FIND; return MP_MAIN;
     case MP_ASK_LEAVE: *tile = TILE_LEAVE; return MP_MAIN;
     case MP_PICTURE: *tile = TILE_PICTURE; return MP_MORE;
@@ -329,12 +327,6 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
         }
         m->page = MP_CLOSED;
         return a;
-    case MP_CLIPS:
-        if (down) {
-            a.act = ACT_CLIP_STEP;
-            a.delta = down;
-        } else if (key == MK_OK) a.act = ACT_CLIP_PLAY;
-        return a;
     default:
         break;
     }
@@ -362,7 +354,6 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
     case TILE_CHANNEL: menu_open(m, MP_CHANNEL); break;
     case TILE_RECORD: a.act = ACT_RECORD; break;
     case TILE_FIND: menu_open(m, MP_ASK_SCAN); break;
-    case TILE_CLIPS: menu_open(m, MP_CLIPS); a.act = ACT_CLIPS_LIST; break;
     case TILE_MORE: menu_open(m, MP_MORE); break;
     case TILE_LEAVE: menu_open(m, MP_ASK_LEAVE); break;
     case TILE_PICTURE: menu_open(m, MP_PICTURE); break;

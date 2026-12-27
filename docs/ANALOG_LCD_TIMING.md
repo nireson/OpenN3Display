@@ -130,7 +130,7 @@ The difference, 4.5 ms, has an error of about 5 ms. Both modes are gone. **Whole
 
 ## Not tested, or open
 
-- With rows ahead of the scan: a picture that breaks up, the menu, another channel, clips, recording, 20 MHz. The list: [AGENT_KT §7.2](AGENT_KT.md), item 13.
+- With rows ahead of the scan: a picture that breaks up, the menu, another channel, recording, 20 MHz. The list: [AGENT_KT §7.2](AGENT_KT.md), item 13.
 - Live PAL. Its strips and I/Q cut points ran on synthetic signals only.
 - More than one N3, and more than one camera.
 - The delay from light to light.
@@ -142,7 +142,6 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | Switch | Effect | Read |
 | --- | --- | --- |
 | `no_rows_ahead` | whole pictures, in the receiver and the renderer, still at 60 Hz. To compare with | at start |
-| `no_hw_replay` | MP4 clips play on the software decoder, which is too slow for 60 pictures a second. Normal is the hardware decoder (`n3_vdec.h`); `n3_analog_disp --vdec-check CLIP.MP4` compares the two | at start |
 | `no_tail_overlap`, or `set-tail-overlap 0` in `analog.cmd` | the last strip goes to the renderer whole | at start / at once |
 
 `exp_race` (`n3_vsync.h`) works only with `no_rows_ahead`. `exp_di_par` is gone: what it did is normal now.

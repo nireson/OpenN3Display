@@ -291,7 +291,8 @@ static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
 static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "QUAD" };
 static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n",
                                              "set-antenna dual\n", "set-antenna quad\n" };
-static int dvr_mode;
+enum { REC_DJI, REC_MP4, REC_MP4_HUD, REC_MODES };
+static int rec_mode;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
@@ -314,6 +315,7 @@ static input_ctl_t fresh(void)
                        .chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT, .weak_adapt = MENU_WEAK_ADAPT_DEFAULT,
                        .rf_bw = MENU_RF_BW_DEFAULT, .cmd_path = "analog.cmd" };
     sent[0] = 0;
+    rec_mode = REC_DJI;
     return ic;
 }
 static void put(const char *text)
@@ -403,6 +405,18 @@ int main(void)
         load_and_apply_analog_conf(&ic, 0, 0);
         CHECK(ic.rf_bw == widths[i].bw && !sent_tuning() && !strstr(sent, "set-bw"));
     }
+    /* Everyone who upgrades starts with DJI's recorder, whatever dvr_mode= an earlier version saved. */
+    static const struct { const char *conf; int rec; } recorders[] = {
+        { NULL, REC_DJI }, { "conf_v=4\n", REC_DJI }, { "conf_v=4\ndvr_mode=0\n", REC_DJI }, { "conf_v=4\ndvr_mode=1\n", REC_DJI },
+        { "conf_v=4\ndvr_mode=2\n", REC_DJI }, { "conf_v=4\ndvr_mode=3\n", REC_DJI }, { "conf_v=4\nrec_mode=0\n", REC_DJI },
+        { "conf_v=4\ndvr_mode=0\nrec_mode=1\n", REC_MP4 }, { "conf_v=4\nrec_mode=2\n", REC_MP4_HUD },
+        { "conf_v=4\nrec_mode=3\n", REC_DJI }, { "conf_v=4\nrec_mode=-1\n", REC_DJI } };
+    for (unsigned i = 0; i < sizeof recorders / sizeof recorders[0]; i++) {
+        ic = fresh();
+        put(recorders[i].conf);
+        load_and_apply_analog_conf(&ic, 0, 0);
+        CHECK(rec_mode == recorders[i].rec);
+    }
     /* Values off the menu's grid or out of range are ignored. */
     ic = fresh();
     put("conf_v=2\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
@@ -412,18 +426,19 @@ int main(void)
     ic = fresh();
     ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
     ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 4;
+    rec_mode = REC_MP4_HUD;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
     CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
-    CHECK(back.rf_bw == 4 && !strstr(sent, "set-bw"));
+    CHECK(back.rf_bw == 4 && !strstr(sent, "set-bw") && rec_mode == REC_MP4_HUD);
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
     CHECK(strncmp(text, "conf_v=4\n", 9) == 0);
-    CHECK(!strstr(text, "low_latency") && !strstr(text, "preset")); /* settings there are no more */
+    CHECK(!strstr(text, "low_latency") && !strstr(text, "preset") && !strstr(text, "dvr_mode")); /* settings there are no more */
     /* low_latency= of an earlier version, whatever it says, changes nothing: the same settings, the same commands, and it
      * is not saved again. The saved Chroma smooth and filters stay, which the old mode had turned off. */
     static const char *const said_before[] = { "", "low_latency=0\n", "low_latency=1\n", "low_latency=2\n",

@@ -86,8 +86,8 @@ def test_race_push_is_gated_and_a_raced_surface_is_never_pushed_twice() -> None:
     assert "g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot);" in main
     stage = _function(DISP, "try_prestage_yuv")
     assert "if (only_gen && (gen != only_gen || b != only_slot)) return 0;" in stage
-    # dropped fields, replays and stale draws give the raced surface up before drawing elsewhere
-    assert main.count("g_rc.aborts++;") == 4
+    # dropped fields and stale draws give the raced surface up before drawing elsewhere
+    assert main.count("g_rc.aborts++;") == 3
 
 
 def test_prestage_chunks_change_no_pixel_and_finish_on_all_cores() -> None:

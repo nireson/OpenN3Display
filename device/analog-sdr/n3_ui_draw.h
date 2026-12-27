@@ -72,8 +72,6 @@ typedef struct {
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
     int rec_s, status_line;                               /* rec_s -1: not recording, -2: starting */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
-    const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
-    const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
     const char *value[SET_COUNT];
     int tall;                                             /* the picture is 4:3 */
     int picture_adjusted, filters_on;                     /* More: any picture setting changed; filters on, 0..4 */
@@ -403,8 +401,7 @@ static const char *ui_help(int tile, const char *value, int recording)
     case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
     case TILE_BACK: return "Back to More";
     case SET_FORMAT:
-        return recording ? "Stop recording first" : UI_IS("AVI") ? "Bigger files, simple format"
-             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it"
+        return recording ? "Stop recording first" : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it"
              : UI_IS("DJI") ? "Whole screen, DJI's own recorder" : "MP4 of the picture alone";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
@@ -471,7 +468,7 @@ static const char *const ui_tile_labels[] = {
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
     [SET_WEAK_ADAPT] = "Weak-signal adapt",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
-    [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
+    [TILE_FIND] = "Find channel", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
     [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
 };
 
@@ -480,7 +477,7 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
 {
     static const signed char icons[] = {   /* 0: none (CHANNEL, number 0, is set below) */ [SET_ASPECT] = UI_IC_SHAPE, [SET_SATURATION] = UI_IC_COLOUR,
                                          [SET_STATUS_LINE] = UI_IC_STATUS, [TILE_CHANNEL] = UI_IC_CHANNEL,
-                                         [TILE_FIND] = UI_IC_FIND, [TILE_CLIPS] = UI_IC_CLIPS,
+                                         [TILE_FIND] = UI_IC_FIND,
                                          [TILE_MORE] = UI_IC_MORE, [TILE_LEAVE] = UI_IC_LEAVE };
     const int first = v->menu->page == MP_MAIN;
     int icon = first && kind < (int)sizeof icons && icons[kind] ? icons[kind] : -1;
@@ -495,7 +492,6 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
         value = v->rec_s >= 0 ? text : v->rec_s == -1 ? "Off" : "Starting";
         break;
     case TILE_FIND: value = "Search"; break;
-    case TILE_CLIPS: value = "Play"; break;
     case TILE_MORE: value = "More"; break;
     case TILE_LEAVE: value = "Leave"; break;
     case TILE_PICTURE: value = v->picture_adjusted ? "Adjusted" : "As it comes"; break;
@@ -567,27 +563,6 @@ static void ui_channel_page(ui_list *l, const ui_view *v)
             ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? UI_INK : UI_WHITE);
             if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, cursor ? UI_HIT_ON : UI_HIT);
         }
-}
-
-/* Up to three clips, newest first; or why there are none. */
-static void ui_clips_page(ui_list *l, const ui_view *v)
-{
-    const int step = UI_TILE_H + UI_TILE_GAP;
-    int n = 0;
-    while (n < 3 && v->clip_name[n]) n++;
-    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
-    if (!n) {
-        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        const int y = UI_TILE_Y + i * step, selected = i == v->clip_pick;
-        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? UI_WHITE : UI_PANEL);
-        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, selected ? UI_INK : UI_WHITE);
-        char fit[64];
-        ui_fit(fit, sizeof fit, UI_VALUE, v->clip_name[i], UI_TILE_W - 38);
-        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, selected ? UI_INK : UI_WHITE);
-    }
 }
 
 /* "Find your channel?" or "Leave Analog?", then Stay and the other answer. */
@@ -864,7 +839,6 @@ static void ui_draw(ui_list *l, const ui_view *v)
         break;
     case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
-    case MP_CLIPS: ui_clips_page(l, v); break;
     case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
     case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
     }
@@ -887,7 +861,7 @@ static void ui_banner_at(ui_list *l, int y, const char *s, uint32_t color)
     ui_text(l, UI_PANEL_X + 12, y + 16, UI_LABEL, fit, color);
 }
 
-/* One line at the bottom left, for the start-up and test pictures and for playback. */
+/* One line at the bottom left, for the start-up and test pictures. */
 static void ui_banner(ui_list *l, const char *s)
 {
     ui_clear(l);

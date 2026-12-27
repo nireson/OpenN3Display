@@ -43,9 +43,8 @@ static uint64_t now_us(void) {
 }
 #define N3_AVC_TEST
 #define N3_AVC_WRITER_TEST
-#define N3_REPLAY_TEST
 #include "n3_avc.h"
-#include "n3_play.h"
+#include "test_clip_reader.h"
 
 #undef assert
 #define assert(x)                                                                                            \
@@ -315,7 +314,7 @@ static unsigned clip_frames(const char *name) {
     static uint8_t dst[70000];
     while (replay_next(&r, dst, sizeof dst, &delay) > 0) got++;
     assert(got == n);
-    free(r.meta), free(r.kind);
+    replay_free(&r);
     fclose(f);
     return n;
 }

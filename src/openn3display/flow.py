@@ -18,7 +18,6 @@ WHATS_NEW: dict[str, tuple[str, ...]] = {
     "0.6.3": (
         "Smoother picture with less delay",
         "Cleaner picture on a weak signal",
-        "1080p60 recordings play back at normal speed",
     ),
     "0.6.2": ("New, simpler goggles screen and menu", "Stronger colors by default"),
     "0.6.1": ("Fewer lines and color bands with four antennas",),
@@ -32,7 +31,7 @@ WHATS_NEW: dict[str, tuple[str, ...]] = {
     "0.4.1": ("Color stays on with a weaker signal", "Tries again by itself when the receiver doesn't start"),
     "0.4.0": (
         "New menu on the goggles that finds your channel",
-        "Record to MP4 and play clips on the goggles",
+        "Record to the SD card in the goggles",
         "Faster start and far fewer dashed lines",
     ),
 }

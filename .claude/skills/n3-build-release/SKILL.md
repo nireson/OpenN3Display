@@ -19,7 +19,7 @@ Use these exact verified toolchains and build scripts so source edits, prebuilt 
 
 ## 2. ARM64 N3 Analog Build (`build_userspace.ps1`)
 
-Run whenever `s2_sdr_daemon_n3.c`, `sdr/*`, `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_mjdec.h`, `n3_play.h`, `mod_n3_menu.c`, or `device/analog-sdr/*.sh` change:
+Run whenever `s2_sdr_daemon_n3.c`, `sdr/*`, `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_djirec.h`, `n3_mov_fix.h`, `mod_n3_menu.c`, or `device/analog-sdr/*.sh` change:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
