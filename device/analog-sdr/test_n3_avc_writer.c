@@ -118,14 +118,14 @@ static void half_test(void) {
         for (unsigned i = 0; i < r->sl.h * 8u; i++) assert(r->pixels[i] == g * 1000 + (half ? i / 8 * 16 + i % 8 : i));
         avc_raw_drop(&raws);
     }
-    assert(first == 5 + (AVC_HALF_AFTER_US + 16682) / 16683 && !raws.lost); /* the 5th is the first to find 4 waiting */
+    assert(first == 5 + AVC_HALF_AFTER && !raws.lost); /* the 5th is the first to find 4 waiting */
     while (avc_raw_head(&raws)) avc_raw_drop(&raws);
-    /* it stays that way for a while, then whole frames come back */
-    publish(t + AVC_HALF_US - 1);
+    /* it stays that way, also minutes later with an empty queue, but not for a frame of another size */
+    publish(t + 200000000);
     assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 6);
     avc_raw_drop(&raws);
-    publish(t + AVC_HALF_US);
-    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 12);
+    publish(t + 200016683), shm.slot[shm.active_slot].h = 10;
+    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 10);
     avc_raw_drop(&raws);
     /* never a field, and never with the bench switch */
     for (int field = 0; field < 2; field++) {
@@ -155,6 +155,7 @@ static void half_test(void) {
 static unsigned cost_us(unsigned n) { return n % 180 == 0 ? 90000 : n % 12 == 0 ? 40000 : 12000; }
 static unsigned overload_us(unsigned n) { return (void)n, 20000; } /* whole frames that cost more than there is */
 static unsigned stall_at_us(unsigned n) { return n == 1 || n == 1800 ? 130000 : 12000; }
+static unsigned long_stall_us(unsigned n) { return n == 600 ? 300000 : 12000; }
 /* The encoder loop on 60 s of whole frames; half the lines cost 70 %. */
 static void frames_run(const char *name, unsigned (*cost)(unsigned)) {
     unsigned done = 0;
@@ -180,9 +181,12 @@ static void frames_test(void) {
     assert(!raws.lost && !raws.halved && raws.peak > AVC_HALF_DEPTH);
     frames_run("two stalls of 130 ms", stall_at_us);
     assert(!raws.lost && !raws.halved && raws.peak > AVC_HALF_FULL);
-    /* what it does not: nothing lost, and mostly half the lines */
+    /* one stall that is too long for it loses pictures, but the rest of the clip keeps every line */
+    frames_run("a stall of 300 ms", long_stall_us);
+    assert(raws.lost && raws.lost < 20 && !raws.halved);
+    /* what it does not: nothing lost, and half the lines from the first second on */
     frames_run("20 ms each", overload_us);
-    assert(!raws.lost && raws.halved > 3596 * 8 / 10);
+    assert(!raws.lost && raws.halved > 3596 - 60);
     raw_reset();
 }
 static void jitter_test(void) {

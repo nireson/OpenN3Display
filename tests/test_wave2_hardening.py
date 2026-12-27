@@ -82,8 +82,9 @@ def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_star
     disp = _read("n3_analog_disp.c")
     assert '#define PATH_MENU_CONF        "/data/dji/analog/analog.conf"' in daemon
     assert '#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"' in disp
-    assert int(re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1]) <= \
-        int(re.search(r"^#define ANALOG_CONF_VERSION (\d+)", disp, re.M)[1])
+    # Both take 10 MHz from the same version on, and 20 MHz from every other conf (tests: BW_PICK and test_phase1b_wiring).
+    assert re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1] == "4"
+    assert "if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4;" in _c_func(disp, "static void load_and_apply_analog_conf(")
     # The renderer saves the choice and sends set-bw only from the menu row, never at its start.
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     assert "rf_bw=%d" in _c_func(disp, "static void save_analog_conf(")
@@ -147,23 +148,24 @@ int main(void)
 {
     g_hook_caps = ODJI_CAP_BW5; g_rf_hooked = 1;       /* each run(): a start after a radio setup */
     put(PATH_MENU_CONF, NULL); put(PATH_BW5_EXPERIMENTAL, NULL); put(PATH_GUARD_ACK, NULL);
-    run("none");
-    put(PATH_MENU_CONF, "conf_v=2\nband=A\nrf_bw=5\n");
+    run("none");                                       /* no conf: 20 MHz */
+    put(PATH_MENU_CONF, "conf_v=4\nband=A\nrf_bw=5\n");
     run("menu");
     put(PATH_GUARD_ACK, "lease");                      /* guarded session: the menu's choice still runs */
     run("menu+guard");
-    put(PATH_MENU_CONF, "band=A\nrf_bw=5\n");          /* an old conf: the bandwidth of the moment, no choice */
+    put(PATH_MENU_CONF, "band=A\nrf_bw=4\n");          /* 10 MHz in an old conf: the default of then, no choice */
     run("old");
-    put(PATH_MENU_CONF, "conf_v=1\nrf_bw=5\n");
-    run("v1");
-    put(PATH_MENU_CONF, "conf_v=2\nrf_bw=4\n");
+    put(PATH_MENU_CONF, "conf_v=3\nrf_bw=4\n");
+    run("v3");
+    put(PATH_MENU_CONF, "conf_v=4\nrf_bw=4\n");
+    run("picked10");
     put(PATH_GUARD_ACK, NULL); put(PATH_BW5_EXPERIMENTAL, "");
     run("bench");                                      /* the bench flag wins over a saved 10 MHz, unguarded */
     put(PATH_GUARD_ACK, "lease");
     run("bench+guard");                                /* ... and stays refused in a guarded session */
     g_bw_next = 5u;
     run("cmd5+guard");                                 /* set-bw 5 from the menu row: for this next start */
-    g_bw_next = 4u; put(PATH_MENU_CONF, "conf_v=2\nrf_bw=5\n");
+    g_bw_next = 4u; put(PATH_MENU_CONF, "conf_v=4\nrf_bw=5\n");
     run("cmd4");                                       /* set-bw 4 wins over the conf and the flag */
     g_bw_next = 0u; put(PATH_BW5_EXPERIMENTAL, NULL);
     g_hook_caps = 0u;
@@ -214,9 +216,9 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
     subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(src), "-o", str(exe)],
                    check=True, timeout=90)
     out = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30).stdout
-    assert out == ("none=4 menu=5a menu+guard=5a old=4 v1=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
+    assert out == ("none=5a menu=5a menu+guard=5a old=5a v3=5a picked10=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
                    "nocap=4 [[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n] "
-                   "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]\n"
+                   "refused=4 [[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n]\n"
                    "new hook, no_iq_mrc=4 [[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q "
                    "only)\n] new hook=5a multi=0 FP16=5a multi=1 [[sdr] 20 MHz on up to four antennas\n] file=5a multi=0 "
                    "old hook=5a multi=0")
@@ -691,7 +693,7 @@ def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
 
 def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
     disp = _read("n3_analog_disp.c")
-    assert "#define ANALOG_CONF_VERSION 3" in disp
+    assert "#define ANALOG_CONF_VERSION 4" in disp
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     # a saved QUALITY (36 fps, lat_us ~40 ms) is never restored at start: no session inherits it by accident
     assert "set-preset 1\\n" in load and "set-preset %d" not in disp and '"preset"' not in load

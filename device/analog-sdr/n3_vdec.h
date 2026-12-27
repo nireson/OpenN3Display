@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* The goggles' H.264 decoder (/dev/vdec0) for the replay of our own MP4 clips. Only with the bench file hw_replay.
+/* The goggles' H.264 decoder (/dev/vdec0) for the replay of our own MP4 clips. The bench file no_hw_replay keeps the software.
  *
  * It runs in a process of its own ("n3_analog_disp --vdec <fd>"), started when a clip opens and ended with it:
  *  - The renderer's own duss_hal_initialize and libraries stay as they are, so nothing here can keep the live picture
@@ -35,7 +35,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#define VDEC_PATH "/data/local/tmp/odji/hw_replay"
+#define NO_HW_REPLAY_PATH "/data/local/tmp/odji/no_hw_replay"
 #define VDEC_W 1920u
 #define VDEC_H 1080u
 #define VDEC_STRIDE 2048u
@@ -44,7 +44,6 @@
 #define VDEC_STRMS 6u
 #define VDEC_STRM_BYTES (1u << 20) /* a picture of our recorder has up to about 90 KB */
 #define VDEC_AHEAD 3u             /* pictures inside the decoder: the next one is ready when its time comes */
-#define VDEC_MEM_KB (128u << 10)  /* free memory it needs: 32 MB for itself, the rest is reserve */
 #define VDEC_OPEN_US 900000u
 #define VDEC_ANSWER_US 500000u    /* longer without a picture: it hangs */
 #define VDEC_LAST_US 100000u      /* the same at the end of the clip: just the end */
@@ -296,9 +295,9 @@ static unsigned vdec_mem_free(void) {
     return kb;
 }
 static void vdec_bring_up(void) {
+    /* Only for the log, no limit: with the menu's rights about 100 MB are available. This decoder takes 6 MB of
+     * them, the software one 28 (goggles, 2026-12-26); its frames come from DJI's own video memory outside of it. */
     const unsigned kb = vdec_mem_free();
-    if (kb && kb < VDEC_MEM_KB)
-        vdec_die("memory", (int)kb);
     void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_GLOBAL), *vc = dlopen("libduml_vcodec.so", RTLD_NOW | RTLD_GLOBAL);
     if (!hal || !vc)
         vdec_die("library", !hal);
@@ -450,7 +449,7 @@ typedef struct {
     int frame; /* for vdec_give_back */
 } vdec_picture;
 static struct {
-    int wanted; /* the bench file was there at the start */
+    int wanted; /* 0: the bench file no_hw_replay was there at the start */
     int fd;     /* -1 without a decoder, as at the start: vdec_init */
     pid_t pid;
     pid_t old; /* its process was told to end and is not collected yet */

@@ -84,8 +84,8 @@ int main(void)
         name = LADDER_NAMES[act]
         if tries < 2:
             want = "retune"                       # never a reset for the first two, whatever runs
-        elif sel >= 5:
-            want = "one antenna"                  # several antennas: fewer of them first, still 20 MHz, no reset
+        elif sel >= 5 and (fly or setups >= 3):
+            want = "one antenna"                  # a picture was there: fewer antennas first, still 20 MHz, no reset
         elif not fly and setups >= 3:
             want = "end"                          # the start limit holds here too
         else:
@@ -181,7 +181,8 @@ static u32 bw_word, run_bw, chains;   /* run_bw, chains: what L1C runs since its
 static u32 hold, cur_nf, req4r, meas_word, boot_mode[4];
 static u32 tab[4][7], res[4][9];
 /* refusals to give: of the first requests on several antennas, on one, and whether for ever (-1) */
-static int refuse_multi, refuse_one, dead_l1c, die;   /* die: L1C stops in the tune after the next refusal (2: armed) */
+static int refuse_multi, refuse_one, dead_l1c, dead_wide, die;   /* dead_wide: L1C stops in every tune at 20 MHz */
+                                        /* die: L1C stops in the tune after the next refusal (2: armed) */
 static void set_chain(u32 i, u32 m)
 {
     static const s32 t[4] = { 10, 240, 20, -4 };       /* as mode 3, these taps move to mode 2 */
@@ -252,6 +253,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
         const u32 q4 = cmd == CMD_SCAN_CH ? (req4r ? 4u : 2u)
                      : (a1 & ODJI_TUNE_QUAD4R) && (bw_word == 4u || (caps & ODJI_CAP_MRC4_30M)) ? 4u : 2u;
         if (die == 2) { die = 0; dead_l1c = 1; }
+        if (dead_wide && bw_word == 5u) dead_l1c = 1;
         if (dead_l1c) { t_ms += 500u; w[0] = cur_nf; w[1] = 0u; rsp->len = 8u; break; }
         req4r = q4 == 4u ? (bw_word == 5u ? 2u : 1u) : 0u;
         if (a0 == cur_nf) { w[0] = cur_nf; w[1] = 0u; rsp->len = 8u; break; }
@@ -433,12 +435,14 @@ def _receiver() -> str:
 
 SESSION = r"""
 /* 0 none refused; the first request (1) or two (2) on several antennas; all on several (3); all (4); the first on one
- * antenna (5); L1C stops in the retune after the first refusal (6); ANT3's path mode cannot be moved (7) */
+ * antenna (5); L1C stops in the retune after the first refusal (6); ANT3's path mode cannot be moved (7); L1C stops in
+ * every tune at 20 MHz (8) */
 static void policy(int pol)
 {
     refuse_multi = pol == 1 || pol == 6 ? 1 : pol == 2 ? 2 : pol == 3 || pol == 4 ? -1 : 0;
     refuse_one = pol == 4 ? -1 : pol == 5 || pol == 6 ? 1 : 0;
     die = pol == 6;
+    dead_wide = pol == 8;
 }
 /* One session: Analog starts, runs 60 s, changes the channel once, runs 120 s. */
 int main(int argc, char **argv)
@@ -514,7 +518,7 @@ def test_every_session_ends_with_a_picture_and_never_harms_the_radio(session) ->
         assert int(r["refusals"]) <= 6, where
         four = hook and not off                         # 4 chains, whatever antenna is set
         several = four and (ant >= 5 or hook == 2)      # mask 0x0f: ... and with ODJI_CAP_CHAIN_DROP for every setting
-        gives_up = pol in (4, 6)
+        gives_up = pol in (4, 6) or (pol == 3 and several and when == 0)      # no picture yet: all antennas at 10 MHz
         if guard == 2 and when == 1 and gives_up:
             # The UI never lets go: no reset, still 20 MHz, and the session ends (stock O4 comes back).
             assert r["ends"] == "1" and r["resets"] == "1" and r["bw"] == "5" and r["drop"] == "1" and r["active"] == "1", where
@@ -683,6 +687,19 @@ int main(void)
 
 
 # ---- when the bandwidth is picked ----
+
+def test_goggles_that_cannot_run_20_mhz_get_a_picture_at_10(session) -> None:
+    """L1C stops in every tune at 20 MHz, which is the default: the third setup runs at 10 with the same antennas."""
+    for hook in (1, 2):
+        for ant, chains in ((ANT["quad"], "f"), (ANT["dual"], None), (ANT["auto"], None)):
+            r = session(hook, 0, ant, 0, 0, 8)
+            assert (r["bw"], r["resets"], r["ends"], r["alive"], r["note"], r["active"]) == ("4", "3", "0", "1", "refused", "0"), r
+            assert chains is None or r["ant"] == chains, r
+            assert [r[k] for k in ("live_bw", "under_ui", "torn", "added", "mask0c")] == ["0"] * 5 and float(r["first"]) < 75, r
+            # in flight: no end of the session, 20 MHz twice more, then 10
+            r = session(hook, 0, ant, 0, 1, 8)
+            assert (r["bw"], r["ends"], r["alive"], r["note"]) == ("4", "0", "1", "refused"), r
+
 
 def test_a_failed_first_setup_still_brings_20_mhz(tmp_path: Path) -> None:
     """The start's setup fails, so the hook's capabilities are not known: the pick waits for the setup that works."""

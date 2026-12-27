@@ -60,8 +60,9 @@
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
-/* 2: HYBRID default + rf_bw choice. 3: chroma_smooth is a choice (v0.6.0 saved its old default, 1, under conf_v=2). */
-#define ANALOG_CONF_VERSION 3
+/* 2: HYBRID default. 3: chroma_smooth is a choice (v0.6.0 saved its old default, 1, under conf_v=2). 4: so is rf_bw=4
+ * (up to v0.6.3 10 MHz was the default and saved as such). */
+#define ANALOG_CONF_VERSION 4
 #define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 #define STATUS_PATH "/data/local/tmp/odji/analog.status"
 #define SCAN_RESULTS_PATH "/data/local/tmp/odji/scan-results.txt"
@@ -1389,7 +1390,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->mono_comb = MENU_MONO_COMB_DEFAULT;
     ic->chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT;
     ic->weak_adapt = MENU_WEAK_ADAPT_DEFAULT;
-    ic->rf_bw = MENU_RF_BW_DEFAULT;                   /* 10 MHz */
+    ic->rf_bw = MENU_RF_BW_DEFAULT;                   /* 20 MHz */
     ic->back_down_us = 0;
     ic->cmd_path = cmd_path;
     for (int i = 0; i < 4; i++)
@@ -1596,8 +1597,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     /* conf_v=2 saved chroma_smooth=1 as v0.6.0's default. A saved preset= is not read: the decoder is always HYBRID. The
      * older one (set-preset 0 in analog.cmd, until the next start) decodes at about 36 fps with lat_us near 40 ms
      * (ANALOG_RESEARCH section 37). */
-    if (conf_v >= 2 && (saved_rf_bw == 4 || saved_rf_bw == 5)) ic->rf_bw = saved_rf_bw;
-    if (saved_chroma >= 0 && conf_v >= ANALOG_CONF_VERSION) ic->chroma_smooth = saved_chroma;
+    if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4; /* as menu_conf_rf_bw in the receiver */
+    if (saved_chroma >= 0 && conf_v >= 3) ic->chroma_smooth = saved_chroma;
     /* Always push the decoder preferences (defaults when there is no conf), so the
      * daemon and this renderer agree from the first frame. Never set-bw here: the
      * receiver has read rf_bw itself before its first bandwidth write. */
@@ -2017,8 +2018,8 @@ int main(int argc, char **argv)
 
     const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;
     fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz, %s\n", rows_ahead ? "rows ahead of its scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")");
-    vdec.wanted = access(VDEC_PATH, F_OK) == 0;
-    if (vdec.wanted) fprintf(stderr, "n3_analog_disp: " VDEC_PATH ": MP4 clips play on the hardware decoder\n");
+    vdec.wanted = access(NO_HW_REPLAY_PATH, F_OK) != 0;
+    if (!vdec.wanted) fprintf(stderr, "n3_analog_disp: " NO_HW_REPLAY_PATH ": MP4 clips play in software\n");
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {

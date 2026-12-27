@@ -1029,9 +1029,9 @@ static void other_clips(void) {
     replay_hw_open(&r);
     CHECK(!r.hw && !strcmp(r.hw_why, "profile") && spawns == before);
     replay_close(&r);
-    /* Without the bench file nothing starts at all. */
+    /* With the bench file no_hw_replay nothing starts at all. */
     vdec.wanted = 0;
-    scene = "no bench file";
+    scene = "no_hw_replay";
     CHECK((f = fopen("clip.mp4", "rb")) && replay_open(&r, f));
     replay_hw_open(&r);
     CHECK(!r.hw && !r.hw_why && spawns == before);

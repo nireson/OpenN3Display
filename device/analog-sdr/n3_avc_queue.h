@@ -30,19 +30,20 @@ typedef struct {
     unsigned seq, gen;
     int primed;            /* seq is valid; cleared when the daemon re-creates the shared memory */
     int was_full, whole;   /* whole: never take half the lines */
-    uint64_t behind, half_until; /* behind: since when AVC_HALF_DEPTH pictures wait, 0 = they do not */
+    unsigned half_h;       /* whole frames of this height are taken with half their lines */
+    unsigned behind;       /* pictures taken in a row while AVC_HALF_DEPTH or more waited */
 } avc_raws;
 
 /* A whole frame (640x480) has twice the lines of a field to widen, and scaling is most of the
- * recorder's work. When the encoder loop cannot keep up, whole frames are taken as their even lines for a while: a
- * complete picture with half the vertical detail instead of a lost one. One slow picture is not that, the queue is
- * there for it and drains again: AVC_HALF_DEPTH or more must have waited for AVC_HALF_AFTER_US, and AVC_HALF_FULL
- * must wait still. Always the same lines, so nothing jumps, and long enough that the sharpness does not flicker.
- * Fields (set-deinterlace bob) stay as they are. */
+ * recorder's work. When the encoder loop cannot keep up, whole frames are taken as their even lines: a complete
+ * picture with half the vertical detail instead of a lost one. One slow picture is not that, the queue is there for it
+ * and drains again: AVC_HALF_DEPTH or more must have waited at AVC_HALF_AFTER pictures in a row (a quarter of a second;
+ * pictures and not time, or one long stall would do), and AVC_HALF_FULL must wait still.
+ * Always the same lines, so nothing jumps, and for as long as the pictures keep that size: going back to try again
+ * would lose pictures and change the sharpness each time. Fields (set-deinterlace bob) stay as they are. */
 #define AVC_HALF_DEPTH 4u
 #define AVC_HALF_FULL 6u
-#define AVC_HALF_AFTER_US 250000u
-#define AVC_HALF_US 10000000u
+#define AVC_HALF_AFTER 15u
 
 /* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
 static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
@@ -68,14 +69,11 @@ static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
         return 0;
     q->freq_mhz = s->freq_mhz;
     q->signal_db = s->signal_db;
-    const uint64_t ts = q->sl.ts_us;
     if (waiting < AVC_HALF_DEPTH)
         r->behind = 0;
-    else if (!r->behind)
-        r->behind = ts;
-    else if (waiting >= AVC_HALF_FULL && ts - r->behind >= AVC_HALF_AFTER_US && !r->whole)
-        r->half_until = ts + AVC_HALF_US;
-    const int half = ts < r->half_until && (q->sl.fmt & SHM3_FMT_YUV) && !(q->sl.fmt & SHM3_FMT_FIELD) && !(q->sl.h & 1u);
+    else if (++r->behind > AVC_HALF_AFTER && waiting >= AVC_HALF_FULL && !r->whole)
+        r->half_h = q->sl.h;
+    const int half = q->sl.h == r->half_h && (q->sl.fmt & SHM3_FMT_YUV) && !(q->sl.fmt & SHM3_FMT_FIELD) && !(q->sl.h & 1u);
     if (half) {
         const size_t line = q->sl.stride * 2u;
         q->sl.h /= 2u;

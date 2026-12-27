@@ -150,8 +150,9 @@ def test_recorder_threads_share_the_rows_and_report() -> None:
     for field in ("taken=", "submitted=", "written=", "lost=", "full=", "late=", "half=", "queue=", "scale_us=", "cpu=",
                   "enc_wait_ms=", "write_max_us="):
         assert field in line, field
-    # still background work: no real-time class, never core 0
-    assert "SCHED_FIFO" not in avc and "setpriority(PRIO_PROCESS, 0, 8)" in run and "for (int i = 1; i <= 3; ++i)" in run
+    # Before DJI's programs (nice 8 lost a fifth of the pictures), behind the live picture's helpers, never real time, never core 0.
+    assert "SCHED_FIFO" not in avc and "if (setpriority(PRIO_PROCESS, 0, -4))\n        fprintf(" in run
+    assert int(re.search(r"#define RENDER_HELPER_NICE \(?(-\d+)", _source("n3_analog_disp.c"))[1]) < -4 and "for (int i = 1; i <= 3; ++i)" in run
 
 
 def test_mp4_replay_keeps_real_time_speed() -> None:
@@ -199,12 +200,15 @@ def test_replay_decodes_without_deblocking_only_if_the_library_takes_it() -> Non
     assert opened.index("h264_start(1)") < opened.index("av.free_ctx(&av.ctx);") < opened.index("return h264_start(0);")
 
 
-def test_hardware_replay_only_with_its_bench_file_and_in_a_process_of_its_own() -> None:
+def test_hardware_replay_is_normal_and_in_a_process_of_its_own() -> None:
     vdec, play, dvr, disp = (_source(n) for n in ("n3_vdec.h", "n3_play.h", "n3_dvr.h", "n3_analog_disp.c"))
-    assert '#define VDEC_PATH "/data/local/tmp/odji/hw_replay"' in vdec
+    assert '#define NO_HW_REPLAY_PATH "/data/local/tmp/odji/no_hw_replay"' in vdec
+    # A menu session has about 100 MB available. This decoder takes 6 of them, the software one 28 (goggles, 2026-12-26).
+    # A limit of 128 MB once kept it from ever starting there.
+    assert "vdec_die(\"memory\"" not in vdec
     main = disp[disp.index("int main(int argc"):]
-    assert main.count("vdec.wanted = access(VDEC_PATH, F_OK) == 0;") == 1 and "VDEC_PATH, F_OK" not in play + dvr
-    # Nothing starts without it, and the clip's file is opened before.
+    assert main.count("vdec.wanted = access(NO_HW_REPLAY_PATH, F_OK) != 0;") == 1 and "HW_REPLAY_PATH" not in play + dvr
+    # Nothing starts with that file, and the clip's file is opened before.
     opened = play[play.index("/* After replay_open, on the clip service"):]
     assert opened.index("!vdec.wanted || r->fps") < opened.index("vdec_start()")
     service = _function(dvr, "svc_open")

@@ -757,7 +757,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
     return 0;
 }
 
-/* RX bandwidth code: 4u = 10 MHz (default), 5u = 20 MHz (menu Bandwidth or bench flag). It is chosen
+/* RX bandwidth code: 4u = 10 MHz, 5u = 20 MHz (the default where the hooks can). It is chosen
  * once, when Analog starts (pick_startup_bw), and never changed while streaming.
  * There is deliberately no "toggle through the other bw" helper any more: a bw
  * write is a live L1C switch, the 2026-12-14 site=5 trigger, and toggling never
@@ -765,11 +765,11 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
  * A re-clock happens only through n3_tune_and_clock on a known channel. */
 static u32 g_rf_bw = 4u;
 
-/* 20 MHz is asked for in one of three ways, checked in this order at each fresh Analog start:
+/* Where the bandwidth comes from, checked in this order at each fresh Analog start:
  *  1. analog.cmd set-bw 4|5 (the goggles menu's Bandwidth row sends it when changed): for the next start;
  *  2. the bench flag file bw5_experimental: unguarded sessions only, as before (the launcher never attaches
  *     the guard while it exists);
- *  3. rf_bw=5 in the renderer's analog.conf (conf_v >= 2), where the menu keeps its Bandwidth choice.
+ *  3. the renderer's analog.conf, where the menu keeps its Bandwidth choice: 20 MHz unless 10 was picked.
  * A menu request (1 or 3) also runs in a guarded (Settings > Analog) session. That is safe for the order of
  * operations between radio reset and live UI guard: the bandwidth is written once, at the radio setup of a
  * fresh start, before attach_guard_async brings the UI back; a 20 MHz failure later (bw5_ladder) goes through
@@ -781,7 +781,7 @@ static u32 g_rf_bw = 4u;
 #define PATH_NO_GAIN_V2       ODJI_DIR "/no_gain_v2"   /* opt-out: gain by command and the old steps, as with older hooks */
 #define PATH_GUARD_ACK        ODJI_DIR "/analog-ack"
 #define PATH_MENU_CONF        "/data/dji/analog/analog.conf"   /* n3_analog_disp.c ANALOG_CONF_PATH */
-#define MENU_CONF_VERSION     2                                /* n3_analog_disp.c ANALOG_CONF_VERSION */
+#define MENU_CONF_VERSION     4                                /* n3_analog_disp.c ANALOG_CONF_VERSION */
 static int path_exists(const char *p)
 {
     s64 fd = sys_open(p, O_RDONLY, 0);
@@ -790,16 +790,16 @@ static int path_exists(const char *p)
     return 1;
 }
 
-/* rf_bw of the renderer's analog.conf: 4 or 5, 0 when absent, unreadable or from a conf older than
- * MENU_CONF_VERSION (those saved the bandwidth of the moment, not a choice). */
+/* 4 if 10 MHz was picked in the menu, else 5, also without a conf. A conf older than MENU_CONF_VERSION has rf_bw=4
+ * because that was the default, not because somebody picked it. */
 static u32 menu_conf_rf_bw(void)
 {
     static char buf[4096];
     s64 fd = sys_open(PATH_MENU_CONF, O_RDONLY, 0);
-    if (fd < 0) return 0u;
+    if (fd < 0) return 5u;
     s64 n = sys_read((int)fd, buf, sizeof(buf) - 1);
     sys_close((int)fd);
-    if (n <= 0) return 0u;
+    if (n <= 0) return 5u;
     buf[n] = 0;
     s32 conf_v = 0, rf_bw = 0;
     for (const char *line = buf; *line; ) {
@@ -808,15 +808,15 @@ static u32 menu_conf_rf_bw(void)
         while (*line && *line != '\n') line++;
         if (*line) line++;
     }
-    return conf_v >= MENU_CONF_VERSION && (rf_bw == 4 || rf_bw == 5) ? (u32)rf_bw : 0u;
+    return conf_v >= MENU_CONF_VERSION && rf_bw == 4 ? 4u : 5u;
 }
 
 /* PING status of the AP hook (ODJI_CAP_*, 0 from hooks without the 20 MHz ring and
  * rate check: those would put the capture ring on L1C's own buffers at bw=5). */
 static u32 g_hook_caps;
-static int g_bw5_refused;   /* 1 = stay at 10 MHz: the hook could not decode the 20 MHz rate this session */
+static int g_bw5_refused;   /* 1 = stay at 10 MHz: 20 MHz did not start this session */
 static u32 g_bw_next;       /* set-bw 4|5 for the next start; 0 = none, use the flag file or the menu's conf */
-static int g_bw5_drop;      /* 1 = 20 MHz ends with the next radio reset that really runs (bw5_ladder) */
+static int g_bw5_drop;      /* 1 = 20 MHz ends with the next radio reset that really runs (bw5_ladder, run_rf_switch) */
 static u32 g_bw5_tries;     /* bw5_ladder retunes in a row */
 static int g_bw5_say;       /* 1 = log the ring rate with the next good epoch at 20 MHz */
 static int g_bw_pick_due;   /* 1 = the hook had not answered yet: pick_startup_bw() once it has */
@@ -840,7 +840,7 @@ static int bw5_hook_ok(void)
            (!(g_hook_caps & ODJI_CAP_MRC4_30M) || (g_hook_caps & ODJI_CAP_IQ_MRC));
 }
 
-/* Where the request for 20 MHz comes from: 0 none (10 MHz), 1 bench flag, 2 the goggles menu. */
+/* Where the request for 20 MHz comes from: 0 none (10 MHz), 1 bench flag, 2 the goggles menu or its default. */
 static int bw5_request(void)
 {
     if (g_bw_next) return g_bw_next == 5u ? 2 : 0;
@@ -873,7 +873,7 @@ static void pick_startup_bw(void)
         s64 fd = sys_open(PATH_BW5_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) sys_close((int)fd);
         g_rf_bw = 5u;
-        out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5, picked in the menu)\n"
+        out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5)\n"
                              : "[sdr] RF bandwidth: 20 MHz (bw=5, bench flag)\n");
         out_str(g_bw5_multi ? "[sdr] 20 MHz on up to four antennas\n"
                 : (g_hook_caps & multi) != multi ? "[sdr] 20 MHz on one antenna (these radio hooks combine none there)\n"
@@ -885,7 +885,7 @@ static void pick_startup_bw(void)
                 ? ((g_hook_caps & ODJI_CAP_BW5)
                    ? "[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q only)\n"
                    : "[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n")
-                : g_bw5_refused ? "[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n"
+                : g_bw5_refused ? "[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n"
                                 : "[sdr] RF bandwidth: 10 MHz (bench flag refused in guarded mode)\n");
     }
 }
@@ -3027,9 +3027,11 @@ static void bw5_path_check(int fd, u32 ant)
 /* 20 MHz: a cold start that the hook refused for its ring rate (stream site 5, 0xe0000006; measured rate at
  * 0x6118001c). The hook stopped its DMA, so nothing streams until something is done:
  *   1. retune in place, up to BW5_RETUNES times: it aligns the path modes again and re-arms cold;
- *   2. several antennas: one antenna, still at 20 MHz, on the chains L1C runs. Not QUAD -> DUAL: with 4 chains running
+ *   2. several antennas with a picture before: one antenna, still at 20 MHz, on the chains L1C runs, because a reset takes
+ *      the picture away for longer. Before the first picture step 3 comes at once: 20 MHz is only the default, and all
+ *      antennas at 10 MHz are worth more than one at 20. Not QUAD -> DUAL: with 4 chains running
  *      DUAL would be the same request (mask 0x0f), and going back to 2 chains stops L1C;
- *   3. one antenna: 10 MHz, through a radio reset. The bandwidth never changes on the running radio (g_bw5_drop).
+ *   3. 10 MHz, through a radio reset. The bandwidth never changes on the running radio (g_bw5_drop).
  * Under a bound UI (guarded) step 3 is asked for, not done: run_rf_switch hands it to the launcher, and ends the
  * session after GUARD_RESET_WAIT_US if nobody takes the UI down. A start that has used all its radio setups ends.
  * tries: refusals answered with a retune; 0 again after step 2 and after BW5_GOOD_US without a refusal. So a row of
@@ -3043,7 +3045,7 @@ static int bw5_ladder(u32 rf_bw, u32 site, s64 rc, u32 sel_ant, u32 tries, int i
 {
     if (rf_bw != 5u || site != 5u || (u32)rc != 0xe0000006u) return BW5_NONE;
     if (tries < BW5_RETUNES) return BW5_RETUNE;
-    if (sel_ant >= ANT_DUAL) return BW5_ONE_ANT;
+    if (sel_ant >= ANT_DUAL && (in_flight || setups >= setups_max)) return BW5_ONE_ANT;
     if (!in_flight && setups >= setups_max) return BW5_END;
     return guarded ? BW5_ASK_RESET_10 : BW5_RESET_10;
 }
@@ -3498,7 +3500,7 @@ static void radio_started_over(void)
     g_bw_note = "refused";
     sys_unlink(PATH_BW5_ACTIVE);
     g_dual_fallback = g_dual_crashed;   /* the antenna setting runs again at 10 MHz */
-    out_str("[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n");
+    out_str("[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n");
 }
 
 #define RF_SWITCH_REFUSED (-2)   /* the UI is bound: the radio was not touched */
@@ -3529,6 +3531,9 @@ static int run_rf_switch(const char *action)
         sys_close((int)vfd);
         script = PATH_RF_SWITCH_V;
     }
+    /* Two setups at 20 MHz without a picture, whatever stopped them: the next one runs at 10. 20 MHz is the default, so
+     * goggles that cannot run it must not end every start without a picture. */
+    if (!revert && g_rf_bw == 5u && g_start_tries >= START_TRIES_MAX - 1u) g_bw5_drop = 1;
     if (!revert) g_start_tries++;   /* only here: a refusal above is not a try */
     s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
     if (pid < 0) return -1;

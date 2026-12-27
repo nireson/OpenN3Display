@@ -33,7 +33,7 @@
 
 | | |
 |---|---|
-| 📡 **4 antennas, combined** | QuadFusion (`QUAD4R`) joins all four antenna inputs into one cleaner picture. It is the default at 10 MHz. |
+| 📡 **4 antennas, combined** | QuadFusion (`QUAD4R`) joins all four antenna inputs into one cleaner picture. It is the default, at 20 MHz bandwidth. |
 | ⚡ **60 fps, about 40–50 ms** | Glass-to-glass latency measured with a 240 fps camera in v0.6.3, on par with a conventional analog receiver. |
 | 🎛️ **Native goggles menu & HUD** | Tile menu and corner HUD in the Barlow font, driven with the goggles' 5D joystick. No PC in flight. |
 | 🔎 **All 40 channels + Find channel** | Bands A, B, E, F and R. **Find channel** searches the band and switches to your drone. |
@@ -81,8 +81,8 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 ### Receiver
 
-- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too (new, not yet tried on goggles).
-- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 10 MHz is the default. 20 MHz runs on the antennas you selected and takes effect at the next start (the tile shows "20 MHz next start" until then).
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too (new since v0.6.3).
+- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 20 MHz is the default (new since v0.6.3, also after an update) and runs on the antennas you selected. A change takes effect at the next start (the tile shows "10 MHz next start" until then).
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
 
@@ -109,13 +109,13 @@ The [setup guide](docs/SETUP.md) explains every step.
 <br>
 
 - **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs an FM detector that follows the radio's changing DC offset (`sdr/n3_iq_dc.h`). DUAL, AUTO, ANT2 and ANT3 stay selectable and use the same detector. The older 9-tap 6 MHz IF filter with click blanker remains as a fallback.
-- **20 MHz:** selectable under **Settings > Receiver > Bandwidth** on the goggles and no longer experimental. It runs on the selected antennas (Quad: all four, live at 60 fps on 2026-12-24 with an option file that is no longer needed): 30.72 MSPS is averaged in pairs down to 15.36 MSPS and decoded by the detector with DC tracking.
+- **20 MHz:** the default, and no longer experimental. **Settings > Receiver > Bandwidth** on the goggles goes back to 10 MHz. Which of the two reaches further is not measured. It runs on the selected antennas (Quad: all four, live at 60 fps on 2026-12-24 with an option file that is no longer needed): 30.72 MSPS is averaged in pairs down to 15.36 MSPS and decoded by the detector with DC tracking.
 - **Latency:** in v0.6.3 the I/Q demodulator moved to its own core, which brought the goggles to 59.8–60.2 fps with 8.3–12.4 ms capture-to-display time and 40–50 ms glass-to-glass (240 fps camera). Details in the [changelog](CHANGELOG.md).
 - **Rows ahead of the scan** (new since v0.6.3): each row of the picture is drawn just before the LCD reads it, instead of waiting for the whole picture. The LCD stays at its 60 Hz. There is nothing to switch on. Run on one pair of goggles with one NTSC camera, never with PAL. How it works, and what is not tested: [ANALOG_LCD_TIMING.md](docs/ANALOG_LCD_TIMING.md).
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).
 - **Decoder:** 3-line adaptive comb filter for color, NEON, 640×480 motion-adaptive deinterlacing (`ADAPTIVE`) by default: no 16.7 ms stale field on motion as with the old `WEAVE` default. The streak filter, a clamp for single-line color burst and timing outliers, and the black-and-white line comb are on by default, and the receiver queues its next radio request early (L2), which halves the radio-to-host lag. To turn L2 off, create `/data/local/tmp/odji/no_pipe_epoch`. Measured on the goggles at 60 FPS on a strong signal; not tested yet at flight range or with PAL ([§36](docs/ANALOG_RESEARCH.md#36-phase-1--phase-2-latency-reduction-and-picture-quality--live-goggles-ab-bench-2026-12-18)).
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
-- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Replay on the goggles decodes in software: 1080p clips play at the right speed by leaving pictures out, so they are not smooth (new, not yet timed on the goggles).
+- **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Clips recorded on 2026-12-26 had lost about a fifth of their pictures; the repair is in, and not yet confirmed on goggles. Replay on the goggles uses their hardware decoder: a 1080p clip plays at its real speed with every picture (2,003 of 2,003 in 41 s, 2026-12-26, in a session started over USB; from the goggles' own menu not tried yet). If the decoder fails, a slower software one goes on.
 - **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
 - **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
 

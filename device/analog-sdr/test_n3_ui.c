@@ -210,7 +210,7 @@ static void menu_tiles(void)
 
     /* Defaults the menu shows are the receiver's (n3_menu.h, read when built) */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
-    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
+    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 5);
     CHECK(ANT_DEFAULT == ANT_QUAD);
 
     n3_menu m = at_page(MP_MAIN);
@@ -1365,13 +1365,13 @@ static void draw_help(void)
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
     /* true with one, two or four antennas at 20 MHz */
-    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "For a strong signal"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "The normal setting"));
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed", 0), "20 MHz did not work this time"));
     CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only", 0), "20 MHz is not available here"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now", 0), "At 20 MHz one antenna runs"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 2 now", 0), "At 20 MHz antennas 2 and 3"));
     CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual, 4 now", 0), "At 20 MHz all 4 antennas run"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Best on a weak signal"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Worth a try on a weak signal"));
     CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
     CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));
     CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));

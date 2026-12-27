@@ -430,7 +430,7 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
             memcpy(canvas, r->ovl, sizeof r->ovl);
             ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
-        /* The helpers have nice 8 on the cores of the decoder's FIFO threads. With a fixed share each picture waited
+        /* The helpers share their cores with the decoder's FIFO threads. With a fixed share each picture waited
          * for the one that got the least time; now every thread takes the next free rows. */
         render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);
         return;
@@ -447,7 +447,7 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
 }
 static void *avc_capture_main(void *arg) {
     (void)arg;
-    /* ~0.3 ms per picture. Above the scaling (nice 8), so a picture is copied before it is replaced. */
+    /* ~0.3 ms per picture. Above the scaling (nice -4), so a picture is copied before it is replaced. */
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
     uint64_t next_map = now_us() + 1000000;
     while (!cap.stop) {
@@ -552,12 +552,16 @@ static int avc_run(int synth, int wide, int osd) {
     CPU_ZERO(&allowed);
     for (int i = 1; i <= 3; ++i)
         CPU_SET(i, &allowed);
-    if (sched_setscheduler(0, SCHED_OTHER, &normal) || sched_setaffinity(0, sizeof allowed, &allowed) ||
-        setpriority(PRIO_PROCESS, 0, 8))
+    if (sched_setscheduler(0, SCHED_OTHER, &normal) || sched_setaffinity(0, sizeof allowed, &allowed))
         return 1;
+    /* Ahead of DJI's programs, behind the live picture (its helpers have nice -10, the decoder and the rows ahead of the
+     * scan are real time). With nice 8 three clips from the menu lost 19 to 21 % of their pictures (goggles, 2026-12-26).
+     * NatasFX measured 16 to 19 % there, 3.5 % with 0 and 0.1 % with -4, and the same live picture (pull request 74). */
+    if (setpriority(PRIO_PROCESS, 0, -4))
+        fprintf(stderr, "AVC: priority not raised, errno=%d\n", errno); /* slower, but it records */
     /* Scaling one 1080p frame on this thread alone kept up with 41 of 59.94 fps
      * next to the live pipeline (bench, 2026-12-14). Split it like the live
-     * renderer does; the helpers inherit the background priority set above. */
+     * renderer does; the helpers inherit the priority set above. */
     render_background = 1;
     yuv_geom[0].vlinear = yuv_geom[1].vlinear = 1;
     render_helpers_start();

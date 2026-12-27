@@ -3345,7 +3345,7 @@ Files, after the reviews: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `033e27b3
 
 ## 48. Early rows, fast lock and hardware replay joined (2026-12-25, PC only)
 
-**Removed since:** early rows and `fast_lock` are no longer in the code; the hardware replay is (§50). Files, tests and switches named here are in the history.
+**Removed since:** early rows and `fast_lock` are no longer in the code; the hardware replay is (§50), and since §52 it is the normal way: `hw_replay` does nothing any more, `no_hw_replay` is the file that switches it off. Files, tests and switches named here are in the history.
 
 Branch `feat/all`, on top of §47. **Nothing of it has run on goggles**, and no number here is measured on them. Each part is off without its bench file: `early_rows` (and `early_hold`), `fast_lock`, `hw_replay`. How they work: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md) and `n3_vdec.h`. What to check: [AGENT_KT §7.2](AGENT_KT.md), item 14 (only the hardware replay is left).
 
@@ -3533,3 +3533,65 @@ Without other writes the log took up to 1.9 ms with Analog running. So the disk 
 **Tests `[OFFLINE]`:** all 89 test files, 1,713 passed, 4 skipped (they need Linux). `test_n3_log_pipe.c`, which runs the log thread against a slow file and a full pipe, is one of those: it ran on the goggles, see above. Two independent reviews: no fault in the way of the log except that lines were lost when DJI's library ends the program itself, and a standstill of 60 ms or more in the drawing was missing in `slow_us=`; both closed.
 
 File: `n3_analog_disp` `44e562c2`. Everything else is that of §50.
+
+## 52. The owner's recordings: replay, recorder, and 20 MHz as the default (2026-12-26)
+
+Two sessions from the goggles' menu without a cable, with the build of §51: 10 MHz (clips 0059, 0060) and 20 MHz (0061). QUAD at each start, DUAL for more than half of the time, because the owner stepped through the antennas. The signal never fell below -29 dB in QUAD and -35 dB in DUAL, so **nothing here says how 20 MHz does on a weak signal**.
+
+**The live picture `[LIVE]`:** 59.5 to 60 shown a second, sync 100 %, no lost data, `rtdrop=0`, `behind_rows=0` in every report. Writes to the log took up to 52 ms, and the longest push stayed at 0.2 ms (§51). In whole-picture mode (menu open, UI attaching) a few standstills of 31 to 101 ms; the log does not say in which step.
+
+### 52.1 Replay
+
+The owner saw slow playback. `Replay total:` of two clips `[LIVE]`: speed 0.976 and 0.978, 580 of 991 pictures decoded, 411 skipped, up to 446 ms late. One picture takes the software 20 ms, and there are 16.7.
+
+The hardware decoder (§48) was there behind a bench file. Run with the rights of a menu session (`dji_services`, the `/vendor` binary) it refused: `vdec: memory failed (103656)`. That was our own limit of 128 MB of `MemAvailable`. The goggles have 100 MB then, and over ADB the file cannot be read, so the earlier checks never met the limit. Measured while `--vdec-check` ran: **the hardware decoder takes 6 MB of it, the software one 28 MB**. Its frames come from memory outside Linux' 460 MB. The limit protected from the smaller of the two and is gone.
+
+It is the normal way now; `no_hw_replay` is the bench file for the software one, which still goes on at any error. `[LIVE]` over USB, 20 MHz QUAD, DJI's UI under the guard, no transmitter, opened with the menu's keys (`replay_run.py`):
+
+| Clip | Speed | Shown | Skipped | Latest |
+| --- | ---: | ---: | ---: | ---: |
+| 0060, first 41 s | 1.000 | 2,003 of 2,003 | 0 | 8 ms |
+| the same again at once, 7 s | 1.001 | 345 of 345 | 0 | 2 ms |
+| 8 s, to its end | 1.000 | 467 of 467 | 0 | 1 ms |
+
+**Not run:** the decoder without the limit in a menu session. That needs the next `/vendor` install.
+
+### 52.2 The recorder lost a fifth of the pictures
+
+`[LIVE]` 19.2, 19.6 and 21.1 % of the pictures of the three clips, all because the queue of 8 was full, and nearly every picture had only half its lines. The time stamps are right. A picture took 9.3 ms of CPU and 16 to 17 ms of time: the recorder (nice 8) waited for other programs. NatasFX found the same in [pull request 74](https://github.com/nitinbngowda/OpenN3Display/pull/74) and measured 16 to 19 % lost at nice 8, 3.5 % at 0 and 0.1 % at -4, with the same live picture. Taken over from there:
+
+- **nice -4**: ahead of DJI's programs, behind the live picture (its helpers have -10, decoder and drawing are real time).
+- **Half the lines stay** once the recorder fell behind for 15 pictures in a row (one long stall is not that), for as long as the pictures keep their size. It went back after 10 s before, which would now lose pictures and change the sharpness every 10 s.
+
+`[OFFLINE]` with this build. **Not run on these goggles:** it needs the SD card, so a session without the cable.
+
+### 52.3 20 MHz is the default
+
+Asked for by the owner after this test. Without a saved choice both the receiver (`menu_conf_rf_bw()`) and the menu (`MENU_RF_BW_DEFAULT`) take 20 MHz. Up to v0.6.3 every conf said `rf_bw=4`, as the default and not as a choice, so 10 MHz counts only from `conf_v=4` on; `chroma_smooth` stays a choice from 3 on. Radio hooks without 20 MHz run at 10 as before. QUAD was the default already; an antenna picked in the menu lasts for one session.
+
+As a default 20 MHz must not cost anybody the picture. Two holes, found by review and closed `[MODEL]` (`tests/test_bw20_antennas.py`):
+
+- When the radio did not start at 20 MHz for another reason than a refused rate (L1C stops in the first tune, the DMA does not arm), all three setups ran at 20 and Analog ended without a picture, at every start. Now the third setup runs at 10 MHz with the same antennas. In flight too.
+- When the ring of several antennas was refused before the first picture, one antenna went on at 20 MHz. Now all antennas run at 10. In flight one antenna at 20 MHz stays the first step, because a radio reset takes the picture away for longer.
+
+The menu then says `10 MHz, 20 failed`, and the next start tries 20 MHz again. None of this was ever seen on the goggles here: 20 MHz started each time.
+
+### 52.4 Black lines in the clips
+
+Every picture of the three clips was checked by a script (12,441 pictures), and the worst ones by eye. `[LIVE]` for the counts, the causes are inferred. No raw I/Q exists of these sessions.
+
+| What | 0059, QUAD 10 MHz | 0060, DUAL 10 MHz | 0061, 20 MHz | Cause |
+| --- | ---: | ---: | ---: | --- |
+| Pictures with short dashes (one line high, about 3 % of the width) | 24 % | 37 % | 33 % | our receiver: the offset jumps of the radio (§27.6) |
+| Pictures with a line dashed across | 10 | 48 | 73 | probably the same jump, larger; often near a gain step |
+| Pictures with a band of coloured noise (0.25 to 2 ms) | 1 | 37 | 3 | short signal drops indoors, normal for analog video |
+
+- The short dashes sit at two times of the radio's 1 ms clock, 0.3 ms apart, in all three clips. That is where §27.6 found the offset jumping. `n3_iq_dc.h` corrects it, and the 1 to 2 us after some jumps stay visible. The percentages contain some chance hits.
+- **QUAD has far fewer than DUAL:** 0.08 against 0.76 dotted dashes a picture in the same unchanged scene at 20 MHz, with the same gain.
+- 20 MHz does not take them away. The clips show different scenes, so they do not say which bandwidth is better.
+- The recorder stored half the lines, so each dash looks twice as high in a clip as in the live picture.
+- No black picture, none repeated, no line torn sideways, no loss of colour.
+
+**Open:** a smaller rest after a jump. It needs raw I/Q with the dashes in it, in DUAL, where they are most frequent.
+
+**The build:** `s2_sdr_daemon` `8b575a8c`, `n3_analog_disp` `98622c5e`; hooks and launcher as in §51. All 89 test files, 1,728 passed, 4 skipped (they need Linux). With these files the replay ran once more on goggles: speed 1.002, 1,043 of 1,043 pictures, and the radio started at 20 MHz on four antennas `[LIVE]`.

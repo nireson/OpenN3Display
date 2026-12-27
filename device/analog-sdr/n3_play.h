@@ -43,7 +43,7 @@ typedef struct {
     unsigned next;      /* number of the next picture to be shown */
     unsigned hw_us;     /* this thread's work for the pictures inside, without drawing */
     unsigned hw_shown;
-    const char *hw_why; /* why the clip is decoded in software although hw_replay is there */
+    const char *hw_why; /* why the clip is decoded in software after all */
 } replay;
 #ifndef REPLAY_HW
 static void replay_hw_open(replay *r) { (void)r; }
@@ -590,7 +590,7 @@ static void play_copy_nv12(const vdec_picture *v, uint8_t *dst, unsigned dst_str
             memcpy(dst + (size_t)(chroma ? VDEC_H + y / 2 : y) * dst_stride, from, VDEC_W);
         }
 }
-/* After replay_open, on the clip service's thread. Without the bench file it does nothing. */
+/* After replay_open, on the clip service's thread. With the bench file no_hw_replay it does nothing. */
 static void replay_hw_open(replay *r) {
     if (!vdec.wanted || r->fps)
         return;

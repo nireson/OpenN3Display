@@ -41,11 +41,11 @@ typedef struct {
 #define MENU_DESPIKE_DEFAULT 1
 #define MENU_MONO_COMB_DEFAULT 1
 /* Weak-signal adapt starts on (g_weak_adapt=1); Chroma smooth starts off (g_chroma_smooth=0) to preserve CPU
- * headroom at 60 fps and can be toggled on in Advanced. Bandwidth starts at 10 MHz (bw code 4); 20 MHz (5) is
+ * headroom at 60 fps and can be toggled on in Advanced. Bandwidth starts at 20 MHz (bw code 5); 10 MHz (4) is
  * picked for the next start, never changed while streaming. */
 #define MENU_CHROMA_SMOOTH_DEFAULT 0
 #define MENU_WEAK_ADAPT_DEFAULT 1
-#define MENU_RF_BW_DEFAULT 4
+#define MENU_RF_BW_DEFAULT 5
 /* What a tile does: a setting (menu_setting_t), or one of these. */
 enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_CLIPS, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
        TILE_FILTERS, TILE_RECEIVER, TILE_BACK, TILE_STAY, TILE_YES, TILE_NONE = 0xFF };

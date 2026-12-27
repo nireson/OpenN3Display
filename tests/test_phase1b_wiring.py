@@ -251,7 +251,7 @@ def test_push_and_recycle_are_counted() -> None:
 
 
 def test_new_settings_defaults_and_conf_version_stays() -> None:
-    assert "#define ANALOG_CONF_VERSION 3" in DISP
+    assert "#define ANALOG_CONF_VERSION 4" in DISP
     init = _function(DISP, "input_init")
     assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
     assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
@@ -284,7 +284,7 @@ static int test_rename(const char *from, const char *to)
 #define fclose(f) test_fclose(f)
 #define rename(a, b) test_rename(a, b)
 #define ANALOG_CONF_PATH "analog.conf"
-#define ANALOG_CONF_VERSION 3
+#define ANALOG_CONF_VERSION 4
 @DEFINES@
 enum { ANT_MODES = 5, ANT_DUAL = 3, ANT_QUAD = 4 };
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
@@ -377,7 +377,7 @@ int main(void)
     CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
     CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
-    /* The weak-signal filters: conf_v=2 chroma_smooth=1 migrates to off (v0.6.0 default); conf_v=3 keeps choice. */
+    /* The weak-signal filters: conf_v=2 chroma_smooth=1 migrates to off (v0.6.0 default); from conf_v=3 on it is a choice. */
     ic = fresh();
     put("conf_v=2\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
     load_and_apply_analog_conf(&ic, 0, 0);
@@ -391,21 +391,18 @@ int main(void)
     ic = fresh();
     put("conf_v=3\nchroma_smooth=0\nweak_adapt=0\nrf_bw=4\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 0 && ic.rf_bw == 4);
+    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 0);
     CHECK(strstr(sent, "set-weak-adapt 0\n") && !strstr(sent, "set-chroma-smooth"));
-    /* rf_bw is a choice only in a conf_v >= 2 conf (older ones saved the bandwidth of the moment), and only 4 or 5. */
-    ic = fresh();
-    put("rf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4 && !sent_tuning());
-    ic = fresh();
-    put("conf_v=1\nrf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4);
-    ic = fresh();
-    put("conf_v=2\nrf_bw=7\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4);
+    /* 10 MHz is a choice only from conf_v=4 on: up to v0.6.3 it was the default and saved as such. Everything else is 20. */
+    static const struct { const char *conf; int bw; } widths[] = {
+        { NULL, 5 }, { "rf_bw=4\n", 5 }, { "conf_v=1\nrf_bw=5\n", 5 }, { "conf_v=2\nrf_bw=4\n", 5 }, { "conf_v=3\nrf_bw=4\n", 5 },
+        { "conf_v=4\nrf_bw=4\n", 4 }, { "conf_v=4\nrf_bw=5\n", 5 }, { "conf_v=4\nrf_bw=7\n", 5 }, { "conf_v=4\n", 5 } };
+    for (unsigned i = 0; i < sizeof widths / sizeof widths[0]; i++) {
+        ic = fresh();
+        put(widths[i].conf);
+        load_and_apply_analog_conf(&ic, 0, 0);
+        CHECK(ic.rf_bw == widths[i].bw && !sent_tuning() && !strstr(sent, "set-bw"));
+    }
     /* Values off the menu's grid or out of range are ignored. */
     ic = fresh();
     put("conf_v=2\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
@@ -414,18 +411,18 @@ int main(void)
     /* Saved and read back. */
     ic = fresh();
     ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
-    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 5;
+    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 4;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
     CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
-    CHECK(back.rf_bw == 5 && !strstr(sent, "set-bw"));
+    CHECK(back.rf_bw == 4 && !strstr(sent, "set-bw"));
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
-    CHECK(strncmp(text, "conf_v=3\n", 9) == 0);
+    CHECK(strncmp(text, "conf_v=4\n", 9) == 0);
     CHECK(!strstr(text, "low_latency") && !strstr(text, "preset")); /* settings there are no more */
     /* low_latency= of an earlier version, whatever it says, changes nothing: the same settings, the same commands, and it
      * is not saved again. The saved Chroma smooth and filters stay, which the old mode had turned off. */
