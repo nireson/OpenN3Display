@@ -33,7 +33,7 @@ When a new version is out, a bar at the top of the app says so. Click **Update a
 2. **Connect.** The app finds the goggles on USB by itself. If this PC has no driver for them, click **Install driver** and follow the steps on screen. Then click **Connect**, which turns ADB on until the next restart. The app now reads the firmware, the battery and the installed version.
 3. **Analog.** The **Analog** page lists what will happen. Click **Install**. The app backs up the goggles' vendor files, copies and checks the new files, adds **Settings > Analog**, and installs Persistent Root last. Restart the goggles when asked; the app checks that everything came back. The battery must be at 40 % or more.
    - **Use with this PC only** skips the menu and Persistent Root. Analog then starts only from the app.
-   - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first.
+   - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first. The first update from version 0.6.3 or older starts the channel and the Analog settings on the goggles from the new defaults, once. Recordings stay, and later updates keep what you save.
 4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.

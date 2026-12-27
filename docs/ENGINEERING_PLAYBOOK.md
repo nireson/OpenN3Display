@@ -52,7 +52,7 @@ This takes about 15 minutes on any design, performance or hard bugfix task. Skip
 *Ask: can a setting, a DMA format or a clock make this problem disappear?*
 - **Display path.** Instead of tuning the OMX tunnel, `n3_video0_rx` hands ION buffers straight to the `VIDEO0` plane. Latency went from 38–52 ms to 25–30 ms, with no `/vendor` writes.
 - **Panel rate.** We wrote beam racing to live with a 60.00 Hz panel and a 59.94 Hz source. PR #57 set the panel itself to 59.94 Hz through its blanking, which removes the beat. We ran it, saw the picture jump at the changes on film, and dropped it for rows drawn just ahead of the scan at 60 Hz (B1).
-- **QUAD4R ring.** With all chains in one path mode the radio packs four antennas into 8 B a sample instead of 16 B: 122.88 MB/s, not 245.76. We had been refusing that format as a fault (A1; picture lock still open, §7).
+- **QUAD4R ring.** With all chains in one path mode the radio packs four antennas into 8 B a sample instead of 16 B: 122.88 MB/s, not 245.76. We had been refusing that format as a fault (A1; picture lock seen on 2026-12-24, §7).
 
 **Lens 2 — Move the work** (other processor, core or memory)
 *Ask: does this have to run here? Who else can reach the same data, and has time to spare?*
@@ -370,7 +370,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 8. **No outside help:** no real adb, network, sibling checkout or PATH tool. `tests/conftest.py` blocks adb and permission prompts.
 
 ### 5.4 Prebuilt binaries and radio hooks
-- **Budgets:** AP hook 24,576 B (24,553 used on `dev`, 23,705 with the chain mask of `feat/round1-radio`), CP hook 6,912 B (6,904 and 6,828 used). Know the size before you design; assume there is no room.
+- **Budgets:** AP hook 24,576 B (23,705 used in v0.7.0), CP hook 6,912 B (6,828 used). Know the size before you design; assume there is no room.
 - **AP and CP hooks are one unit.** When the ring format, a CP op or a capability changes, build, install and ship both, and rebuild the daemon with them. From PowerShell: `./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3` (`powershell -File` cannot pass the list).
 - **Negotiate, never assume.** New behaviour needs an `ODJI_CAP_*` bit or CP caps word, and a tested fallback for a hook without it. An old hook that receives the DC-fit flag damages V-sync.
 - **Manifests:** rebuild through `build_userspace.ps1`. `SHA256SUMS.txt` and every device `.sh` are LF only. `analog.stamp` changes together with the binaries.
@@ -436,14 +436,14 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 ## 7. Open Gaps and Superseded Statements
 
-Checked on 2026-12-22 at `af97fa1`. Remove an entry when it is closed.
+Checked on 2026-12-27 at `e1095ba`. Remove an entry when it is closed.
 
 | Item | State |
 |---|---|
-| 8 B QUAD4R (`ce58e11`, `af97fa1`) | On `dev`, not in a release. Live without VTX only. Open: 60 fps picture lock with a VTX, and a unit that boots `4,4,4,4` (AGENT_KT §7.2 item 6) |
-| "QUAD cold start armed at 7.68 MSPS" (ANALOG_RESEARCH §39.3, AGENT_KT §3 `site=5` row, changelog 0.6.2) | **Superseded** by A1: it was 15.36 MSPS × 8 B |
+| 8 B QUAD4R (`ce58e11`, `af97fa1`) | In v0.7.0. Live with a transmitter for 10 minutes at 59.9 shown pictures a second (ANALOG_RESEARCH §46.2). Open: a unit that boots `4,4,4,4` (AGENT_KT §7.2 item 6; only one N3 was tested) |
+| "QUAD cold start armed at 7.68 MSPS" (ANALOG_RESEARCH §39.3, changelog 0.6.2) | **Superseded** by A1: it was 15.36 MSPS × 8 B |
 | `quad_path_align()` "LIVE-VERIFIED" (AGENT_KT §7.2 item 3) | True for the alignment itself, not for the QUAD stream (A2) |
 | `release.yml` runs independently of `ci.yml` | A red sanitizer job does not stop a publish. Check by hand (§6 B) |
 | FFmpeg in `release.yml` | Downloaded from a "latest release" URL without a pinned SHA-256. Zadig and OpenDJI are pinned |
 | Portable ZIP content check | Runs only in `release.yml`, at tag time |
-| `exp_race` | Never measured with its counters recorded. "0 ms gain" is unproven either way (G2) |
+| `exp_race` | Never measured with its counters recorded. "0 ms gain" is unproven either way (G2). It works only with `no_rows_ahead` now, so it no longer matters for normal use |

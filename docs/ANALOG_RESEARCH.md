@@ -3627,7 +3627,7 @@ L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one t
 
 ## 54. DJI's own recorder during Analog (2026-12-27)
 
-**Not proven:** a weak signal, a recording longer than 70 s, and the build in which it is the default (AGENT_KT §7.2 item 17). From the goggles' menu: §54.2.
+**Not proven:** a recording longer than 138 s (§54.6), and a longer time on a weak signal. From the goggles' menu: §54.2.
 
 Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
 
@@ -3707,7 +3707,7 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **What DJI does:** `/proc/display/timing` shows a second timing of the same panel, 2214 x 1119 at the same 148.5 MHz, so 59.940 Hz (ANALOG_LCD_TIMING, "LCD facts"). It stayed for every Analog session until the end of the day's tests.
 - **Effect:** pictures were complete and none was lost, but each waited for the next refresh as before the change of 2026-12-26. Whoever used an O4 drone before Analog got no benefit from it, without any message.
 - **Fix:** the renderer knows both of DJI's timings and takes the one that the VSYNCs show (`scan_lcds`, `scan_lcd_follow()`). It writes nothing to the LCD. `[OFFLINE]` Eight more cases in the simulator (NTSC in four phases, 60 Hz camera, PAL, slow strips, real pictures) and the thread at both rates.
-- `[LIVE]` With the fix (LCD59_2, files only in `/data` for that run, QUAD at 10 MHz, -61 dB, the LCD still at 59.94 Hz): `the LCD runs at 59.94 Hz`, then rows ahead in 49 of 51 reports, the first two being the start. 2,400 pictures in 40 s, none with late rows, none shown twice, the clock never lost, core 65 %. From the end of a field to the VSYNC that shows it -1.8 ms, against 6 to 15 ms in the sessions of §54.5 without the fix. One start, 40 s measured; the installed build does not have the fix yet.
+- `[LIVE]` With the fix (LCD59_2, files only in `/data` for that run, QUAD at 10 MHz, -61 dB, the LCD still at 59.94 Hz): `the LCD runs at 59.94 Hz`, then rows ahead in 49 of 51 reports, the first two being the start. 2,400 pictures in 40 s, none with late rows, none shown twice, the clock never lost, core 65 %. From the end of a field to the VSYNC that shows it -1.8 ms, against 6 to 15 ms in the sessions of §54.5 without the fix. One start, 40 s measured.
 - `[LIVE]` The same from the goggles' own menu with the fix installed (FINAL2, QUAD at 20 MHz, the O4 drone linked earlier in the same power-on): rows ahead in every report after the start until our menu was opened, 3,135 pictures, none with late rows, 60 a second, sync 100 %.
 
 ### 54.5 A very weak signal: 10 against 20 MHz, QUAD against DUAL (2026-12-27)

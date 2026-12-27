@@ -11,7 +11,7 @@ Use these exact verified toolchains and build scripts so source edits, prebuilt 
 
 | Target | Source Files | Toolchain | Manifest |
 |---|---|---|---|
-| **N3 ARM64 Analog Userspace** (`s2_sdr_daemon`, `n3_analog_disp`, `mod_n3_menu.so`) | `device/analog-sdr/*.c`, `sdr/cvbs/*.c` | Android NDK `26.1.10909125` (`clang.exe`, `aarch64-linux-android28-clang.cmd`, `llvm-strip.exe`) | `device/prebuilt/analog/SHA256SUMS.txt` |
+| **N3 ARM64 Analog Userspace** (`s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `mod_n3_menu.so`) | `device/analog-sdr/*.c`, `sdr/cvbs/*.c` | Android NDK `26.1.10909125` (`clang.exe`, `aarch64-linux-android28-clang.cmd`, `llvm-strip.exe`) | `device/prebuilt/analog/SHA256SUMS.txt` |
 | **N3 ARM64 PC Receiver** (`n3_video0_rx`) | `device/video0-rx/n3_video0_rx.c` | `aarch64-linux-android28-clang` (`device/video0-rx/build.sh`) | `device/prebuilt/SHA256SUMS.txt` |
 | **Sparrow2 Cortex-M7 Firmware Hooks** (`s2_ap_hook.bin`, `s2_cp_hook_n3.bin`) | `device/analog-sdr/s2_ap_hook.c` + `.ld`, `s2_cp_hook_n3.c` + `.ld` | `Arm.GnuArmEmbeddedToolchain` (`arm-none-eabi-gcc` `14.2.x` on PATH) | `device/prebuilt/analog/SHA256SUMS.txt` |
 | **Windows Native DXGI/NVENC Sender** (`n3_dxgi_nvenc.exe`) | `host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp` | `MartinStorsjo.LLVM-MinGW.UCRT` (`x86_64-w64-mingw32-clang++.exe`) | `host/dxgi-nvenc-sender/SHA256SUMS.txt` |
@@ -19,16 +19,16 @@ Use these exact verified toolchains and build scripts so source edits, prebuilt 
 
 ## 2. ARM64 N3 Analog Build (`build_userspace.ps1`)
 
-Run whenever `s2_sdr_daemon_n3.c`, `sdr/*`, `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_djirec.h`, `n3_mov_fix.h`, `mod_n3_menu.c`, or `device/analog-sdr/*.sh` change:
+Run whenever `s2_sdr_daemon_n3.c`, `sdr/*`, `n3_analog_disp.c`, `n3_scale_yuv.h`, `n3_scan.h`, `n3_scan_out.h`, `n3_log_pipe.h`, `n3_menu.h`, `n3_conf.h`, `n3_lk_load.{h,c}`, `n3_guard.h`, `n3_dvr.h`, `n3_avc.h`, `n3_mp4.h`, `n3_djirec.h`, `n3_mov_fix.h`, `mod_n3_menu.c`, or `device/analog-sdr/*.sh` change:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
 ```
 
 What it enforces automatically:
-- Builds `s2_sdr_daemon` as freestanding static ELF (`-mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3`), `n3_analog_disp` (`-O3 -mcpu=cortex-a55 -ldl`), and `mod_n3_menu.so` (`-shared -fPIC -O2 -ldl`).
-- Strips all three with `llvm-strip.exe` into `device/prebuilt/analog/`.
-- Rejects any `\r` (CRLF) inside `device/analog-sdr/*.sh`, copies LF scripts to `device/prebuilt/analog/`, and rewrites `device/prebuilt/analog/SHA256SUMS.txt`.
+- Builds `s2_sdr_daemon` as freestanding static ELF (`-mcpu=cortex-a53 -mtune=cortex-a55 -mno-outline-atomics -O3`), `n3_analog_disp` (`-O3 -mcpu=cortex-a55 -ldl`), `mod_n3_menu.so` (`-shared -fPIC -O2 -ldl`), and `n3_lk_load` (`-O2`).
+- Strips all four with `llvm-strip.exe` into `device/prebuilt/analog/`.
+- Rejects any `\r` (CRLF) inside `device/analog-sdr/*.sh`, copies LF scripts to `device/prebuilt/analog/`, and rewrites `analog.stamp` and `SHA256SUMS.txt` there.
 - **Never alters `s2_ap_hook.bin` or `s2_cp_hook_n3.bin` (`throw "Unexpected change"` guard).**
 
 ## 3. Sparrow2 ARM Cortex-M7 Firmware Hooks (Caution)

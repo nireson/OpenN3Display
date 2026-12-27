@@ -2,10 +2,10 @@
 # Low latency on Goggles N3: rows ahead of the LCD's scan
 
 How Analog keeps its delay short, why, the limits, and what was measured. One Goggles N3 (`e3t_zv300`, firmware `01.00.0900`),
-NTSC cameras, 20 to 26 December 2026, unless a line says otherwise. **Live PAL video was never tested.**
+NTSC cameras, 20 to 27 December 2026, unless a line says otherwise. **Live PAL video was never tested.**
 
 **There is no Low Latency Mode, and nothing of ours changes the LCD's timing.** The LCD runs as DJI set it, at 60 or 59.94 Hz ([the two](#lcd-facts-for-further-work)), and each row is drawn just before the LCD reads it. `[LIVE]` on 2026-12-26, one unit and one NTSC
-camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). A picture that breaks up, the menu, clips and recording are still open. The build without the code that changed the LCD's timing passed near on the same day, 5 minutes (§50); weak signal and film were with the build before it.
+camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). The menu, another channel, 20 MHz, recording with DJI's recorder and 59.94 Hz passed too (§50, §54). A picture that breaks up and PAL are still open. The build without the code that changed the LCD's timing passed near on the same day, 5 minutes (§50); weak signal and film were with the build before it.
 
 What came before it was never in a release: the LCD set to the camera's 59.94 Hz, with the modes Standard and Ultra, early rows and `fast_lock`. It was taken out on 2026-12-26 ([why](#removed-the-lcd-in-step-with-the-camera)). The full text about it is in the history of this file, commit `c073040`.
 
@@ -36,7 +36,7 @@ drawn in it, and each block of 16 rows is drawn when the receiver has decoded it
   which wears off again; a field that breaks off does not count for that. If the drawing itself was held up and the LCD has passed it, it goes on 64 rows ahead of the scan. The rows
   between show an older picture for that refresh. If over 25 % of the pictures have late rows in three reports in a row, whole pictures for 30 s.
 - **If `VIDEO0` keeps every surface** for 250 ms, the renderer ends with `VIDEO0 frame recycle timeout`, as with whole pictures, and the launcher brings DJI's picture back.
-- **Who draws** (`n3_scan_out.h`): a thread of its own on core 3, one FIFO priority above the main loop. The main loop starts it after a whole picture and stops it for the menu, a clip,
+- **Who draws** (`n3_scan_out.h`): a thread of its own on core 3, one FIFO priority above the main loop. The main loop starts it after a whole picture and stops it for the menu,
   a message card, a channel search, no signal or a lost VSYNC clock.
 - **At a start** whole pictures come first: the VSYNC's clock needs 256 refreshes, about 4.3 s. Their mean period also
   tells which of DJI's two timings runs, and so when each row is read. At any other rate it stays with whole pictures. Until 2026-12-27 it did that at 59.94 Hz too (ANALOG_RESEARCH §54.4).
@@ -127,15 +127,17 @@ from `VIDEO0` to the display's buffer change. It was given up for what it needs:
 | Standard | 12 14 13 12 14 12 | 53.5 ms |
 | Ultra | 10 13 11 11 12 13 12 12 | 49 ms |
 
-The difference, 4.5 ms, has an error of about 5 ms. Both modes are gone. **Whole pictures at 60 Hz were not counted in this session, and rows ahead of the scan never**, so these figures give no gain. If they are right, camera and LCD response take about
-31 ms, and nothing in the goggles alone gets under 30 ms with this camera. They were never measured alone.
+The difference, 4.5 ms, has an error of about 5 ms. Both modes are gone. Whole pictures at 60 Hz were not counted in this session, so these figures give no gain.
+
+`[LIVE]` **Rows ahead of the scan** were filmed on 27 December 2026 (build 4849ca3): 29.6 ms on average over 42 flashes at 120 pictures a second (95 % 27.7 to 31.4, single ones 12.7 to 44.1), one analog camera, one N3. No log confirms the
+mode (Quad and 20 MHz were asked for). It is another film and setup, so the two cannot be compared.
 
 ## Not tested, or open
 
-- With rows ahead of the scan: a picture that breaks up, the menu, another channel, recording, 20 MHz. The list: [AGENT_KT §7.2](AGENT_KT.md), item 13.
+- With rows ahead of the scan: a picture that breaks up. The list: [AGENT_KT §7.2](AGENT_KT.md), item 13.
 - Live PAL. Its strips and I/Q cut points ran on synthetic signals only.
 - More than one N3, and more than one camera.
-- The delay from light to light.
+- The delay from light to light in the same setup as v0.6.3, and with more than one camera.
 
 ## For the bench
 
@@ -165,7 +167,7 @@ Not with `no_rows_ahead`. With `timing=rows` `lat_us` is 0/0: a picture is hande
 
 | Key | Meaning |
 | --- | --- |
-| `rows=` | `ahead`: it runs. `whole`: whole pictures now (menu, clip, no signal, too many late rows). `no_clock`: the VSYNC's clock is not known yet, or the VSYNCs do not come at 60 Hz |
+| `rows=` | `ahead`: it runs. `whole`: whole pictures now (menu, no signal, too many late rows). `no_clock`: the VSYNC's clock is not known yet, or the VSYNCs do not come at 60 or 59.94 Hz |
 | `pictures=` | sent in this way in these 2 s |
 | `held=` | refreshes that showed the last picture once more |
 | `rows_late=` | pictures with rows of the picture before, or drawn too late |

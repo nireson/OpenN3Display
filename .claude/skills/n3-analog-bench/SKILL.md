@@ -52,9 +52,9 @@ grep ' /vendor ' /proc/mounts
    powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
    .\.venv\Scripts\python.exe -m pytest -v tests
    ```
-2. **Push tethered bundle files to `/data/dji/analog/`** (never push CRLF `.sh` files — always push from `device/prebuilt/analog/`):
+2. **Push tethered bundle files to `/data/dji/analog/`** (never push CRLF `.sh` files — always push from `device/prebuilt/analog/`). The radio hooks and the daemon belong together, and the loader checks the hooks against `SHA256SUMS.txt`:
    ```powershell
-   @("s2_sdr_daemon","n3_analog_disp","s2_rf_switch.sh","n3_analog_launcher.sh","n3_menu_supervisor.sh") | ForEach-Object {
+   @("s2_sdr_daemon","n3_analog_disp","n3_lk_load","mod_n3_menu.so","s2_ap_hook.bin","s2_cp_hook_n3.bin","analog.stamp","s2_rf_switch.sh","n3_analog_launcher.sh","n3_menu_supervisor.sh","SHA256SUMS.txt") | ForEach-Object {
        & $adb push "device\prebuilt\analog\$_" "/data/dji/analog/$_"
    }
    @'
@@ -70,7 +70,7 @@ grep ' /vendor ' /proc/mounts
      '@ -replace "`r`n", "`n" | & $adb shell sh
      ```
    - Inspect live telemetry (`/data/local/tmp/odji/analog.status`, `avc.status`, `sdr_daemon.log`, `analog_disp.log`, `rf-switch.log`):
-     - Healthy lock: `59.4–60.0 FPS`, `hsync=100%`, `holes` flat or 0, `conc=0%`, `dec_us ~6.5 ms`.
+     - Healthy lock: `59.4–60.0 FPS`, `hsync=100%`, `holes` flat or 0, `conc=0%`, `dec_us` about 10 ms with QUAD at 20 MHz. In the renderer's log `timing=rows rows=ahead`, `behind_rows=0` (menu closed). Judge by the shown frames (`shm3:` `fps=`).
      - Note `analog.cmd` accepts runtime commands (`set-preset 0|1`, `set-auto-level 0|1`, `readmem 712070a0 8` for L1C `0xc001` produced/consumed counters).
    - **Remember known bench limits (`docs/ANALOG_RESEARCH.md` §18, §20.3):**
      - 20 MHz (`bw=5`) is the default since 2026-12-26; for a 10 MHz run send `set-bw 4` before the start or save `rf_bw=4` under `conf_v=4`; live switching to `bw=5` (20 MHz) stalled L1C `0xc001` ~1 in 3–5 switches and was removed. `set-bw` only picks the next start; the shipped hooks run 20 MHz (`docs/ANALOG_RESEARCH.md` §39.4, §42; the selected antennas run there, the file `no_bw5_multi` puts one antenna back; checklist in `docs/AGENT_KT.md` §7.2 item 10).

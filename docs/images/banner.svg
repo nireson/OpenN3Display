@@ -21,7 +21,7 @@
     <text x="66" y="190" font-size="20" fill="#a4a9b2">Built-in 4-antenna radio · no external module · no soldering</text>
     <rect x="64" y="222" width="144" height="40" rx="20" fill="#f2c84b"/>
     <text x="136" y="249" font-size="20" font-weight="700" text-anchor="middle" fill="#111214">Analog FPV</text>
-    <text x="224" y="249" font-size="20" font-weight="700" fill="#f3f4f6">QuadFusion · 60 fps · 40–50 ms · 1080p DVR</text>
+    <text x="224" y="249" font-size="20" font-weight="700" fill="#f3f4f6">60 fps · under 30 ms on average in our test</text>
     <rect x="65" y="275" width="142" height="34" rx="17" fill="#6aa9ff" fill-opacity=".14" stroke="#6aa9ff" stroke-width="1.5"/>
     <text x="136" y="298" font-size="17" font-weight="600" text-anchor="middle" fill="#6aa9ff">PC streaming</text>
     <text x="224" y="298" font-size="18" fill="#a4a9b2">25–30 ms · 1080p60 over USB</text>

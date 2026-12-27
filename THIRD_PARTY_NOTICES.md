@@ -28,6 +28,7 @@ corresponding source or a written offer for it (section 5).
 - `device/analog-sdr/`: `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_shm.h`,
   `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`,
   `n3_ui_cache.h`, `n3_scan.h`, `n3_scan_out.h`, `n3_log_pipe.h`, `film/*`, `n3_buzzer.h`,
+  `n3_lat_stats.h`, `n3_vsync.h`, `n3_disp_policy.h`, `n3_ui_icons.h`, `make_ui_icons.ps1`,
   `n3_overlay_yuv.h`, `n3_scale_yuv.h` (section 3.2), `n3_guard.h`, `n3_avc.h`,
   `n3_avc_queue.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_djirec.h`, `n3_mov_fix.h`, `make_ui_font.ps1`,
   `build_userspace.ps1`, `build_hooks.ps1`, `*.sh`, `n3_lk_load.c`,
@@ -39,7 +40,7 @@ corresponding source or a written offer for it (section 5).
 
 - `device/analog-sdr/s2_sdr_daemon_n3.c`
 - `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`, `s2_quad_pi.h`,
-  `test_ring_snap.c`, `atan2_6x6_itcm.h`
+  `s2_bw5_v2.h`, `test_ring_snap.c`, `test_bw5_v2.c`, `atan2_6x6_itcm.h`
 - `device/analog-sdr/s2_cp_hook_n3.c`, `s2_cp_hook_n3.ld`
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
@@ -106,7 +107,7 @@ earlier package count only when they belong to the same version of the program).
 | `bin/n3_dxgi_nvenc.exe` | **GPL-3.0-or-later** with the linking permission of section 1.1 (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
 | `device/prebuilt/n3_video0_rx` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `device/video0-rx/n3_video0_rx.c` |
 | `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
-| `device/prebuilt/analog/n3_analog_disp` | **GPL-3.0-or-later** with the linking permission of section 1.1, with the OFL-1.1 font of section 1 | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_ui_font.h`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_djirec.h`, `n3_mov_fix.h`, `n3_mp4.h`, `n3_scale_yuv.h` |
+| `device/prebuilt/analog/n3_analog_disp` | **GPL-3.0-or-later** with the linking permission of section 1.1, with the OFL-1.1 font of section 1 | `n3_analog_disp.c` and the headers it includes (section 1: our own code, and the font `n3_ui_font.h`); `build_userspace.ps1` |
 | `device/prebuilt/analog/mod_n3_menu.so` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |
 | `device/prebuilt/analog/n3_lk_load` | **GPL-3.0-or-later** | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
