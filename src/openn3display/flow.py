@@ -15,6 +15,12 @@ from .usb_state import UsbState
 # Shown above "Update now": what the goggles get, newest version first. Every release needs an entry
 # (tests/test_flow.py checks it); () means there is nothing new on the goggles.
 WHATS_NEW: dict[str, tuple[str, ...]] = {
+    "0.7.0": (
+        "Less delay: under 30 ms on average in our test",
+        "Four antennas at 20 MHz, now the default",
+        "Records with DJI's own recorder",
+        "The joystick's directions are the right way round",
+    ),
     "0.6.3": (
         "Smoother picture with less delay",
         "Cleaner picture on a weak signal",
