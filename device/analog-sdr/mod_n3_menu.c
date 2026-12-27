@@ -11,7 +11,7 @@
  *     - Start Analog  : button, named after the chosen channel; says "Starting Analog..." once pressed
  *     - Band          : R / F / E / B / A
  *     - Channel       : 1 .. 8 (shows live MHz)
- *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
+ *     - Before you fly: Picture shape, Status line (analog.conf)
  *     - Test picture  : button, 6 s
  *
  * "Start Analog" writes /data/local/tmp/odji/menu_trigger so the
@@ -49,7 +49,6 @@
 #define ID_ANALOG_START   0x404
 #define ID_ANALOG_LABEL   0x405
 #define ID_ANALOG_SHAPE   0x406
-#define ID_ANALOG_REC     0x407
 #define ID_ANALOG_STATUS  0x408
 #define ID_ANALOG_TEST    0x409
 #define ID_OPTIONS        0x010   /* added to a list row's id: its page of options */
@@ -137,7 +136,6 @@ static uint64_t g_ds_vmt_mode[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_band[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_shape[VMT_DS_QWORDS];
-static uint64_t g_ds_vmt_rec[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
@@ -230,14 +228,6 @@ static void *ds_ch_name(void *self, int idx)
 
 static int ds_shape_size(void *self) { (void)self; return 2; }
 static void *ds_shape_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "4:3" : "16:9"); }
-
-/* The list is in the order of rec_mode (REC_DJI, REC_MP4, REC_MP4_HUD in n3_dvr.h). */
-static int ds_rec_size(void *self) { (void)self; return 3; }
-static void *ds_rec_name(void *self, int idx)
-{
-    (void)self;
-    return g_ew_str(idx == 1 ? "MP4" : idx == 2 ? "MP4 + HUD" : "DJI");
-}
 
 static int ds_status_size(void *self) { (void)self; return 2; }
 static void *ds_status_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "Off" : "On"); }
@@ -352,18 +342,6 @@ static void set_shape(void *obj, int val)
     if (val == 0 || val == 1) (void)conf_set_int(PATH_ANALOG_CONF, "aspect169", !val);
 }
 
-static int get_rec(void *obj)
-{
-    (void)obj;
-    const int mode = conf_get_int(PATH_ANALOG_CONF, "rec_mode", 0);
-    return mode == 1 || mode == 2 ? mode : 0;
-}
-static void set_rec(void *obj, int val)
-{
-    (void)obj;
-    if (val >= 0 && val < 3) (void)conf_set_int(PATH_ANALOG_CONF, "rec_mode", val);
-}
-
 static int get_status(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "osd", 1) != 0; }
 static void set_status(void *obj, int val)
 {
@@ -408,8 +386,6 @@ static const struct {
       (void *)get_ch, (void *)set_ch },
     { ID_ANALOG_SHAPE, "Picture shape", g_ds_vmt_shape, (void *)ds_shape_size, (void *)ds_shape_name,
       (void *)get_shape, (void *)set_shape },
-    { ID_ANALOG_REC, "Recording", g_ds_vmt_rec, (void *)ds_rec_size, (void *)ds_rec_name,
-      (void *)get_rec, (void *)set_rec },
     { ID_ANALOG_STATUS, "Status line", g_ds_vmt_status, (void *)ds_status_size, (void *)ds_status_name,
       (void *)get_status_idx, (void *)set_status_idx },
 };
@@ -482,7 +458,6 @@ static void hook_define_menu(void *tree)
     add_list(sub_analog, "Channel", ID_ANALOG_CH);
     if (g_label4) g_add_item2(sub_analog, g_ew_str("Before you fly"), ID_ANALOG_LABEL);
     add_list(sub_analog, "Picture shape", ID_ANALOG_SHAPE);
-    add_list(sub_analog, "Recording", ID_ANALOG_REC);
     if (g_switch4)
         g_add_item2(sub_analog, g_ew_str("Status line"), ID_ANALOG_STATUS);
     else

@@ -24,7 +24,6 @@
 #define AVC_REQUEST DVR_DIR "avc.request"
 #define AVC_STATUS DVR_DIR "avc.status"
 #define DJIREC_ACTIVE DVR_DIR "djirec.active" /* DJI's recorder may be recording for us (n3_djirec.h) */
-#define DJIREC_OFF "service off"              /* its cause when DJI's service is paused */
 #define SD_ROOT "/mnt/media_rw/sdcard0"
 #define SD_FOLDER SD_ROOT "/DCIM/100MEDIA"
 #define BENCH_FOLDER DVR_DIR "dvr"
@@ -408,10 +407,9 @@ static struct {
     avc_raws raws;
     pthread_t thread;
     shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
-    int osd;
     _Atomic int stop;
 } cap;
-static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int osd, uint64_t *ts_us) {
+static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, uint64_t *ts_us) {
     static uint32_t canvas[CANVAS_W * CANVAS_H];
     static ui_list ui;
     if (!r) {
@@ -424,17 +422,13 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
     /* The daemon's publish time of this frame, not the time this worker got to it. */
     *ts_us = sl.ts_us ? sl.ts_us : now_us();
     ui.areas = ui.count = 0;
-    if (osd) {
-        char line[64];
-        snprintf(line, sizeof line, "Analog  %u MHz  %d dB", r->freq_mhz, r->signal_db);
-        ui_banner(&ui, line);
-    }
+    char line[64];
+    snprintf(line, sizeof line, "Analog  %u MHz  %d dB", r->freq_mhz, r->signal_db);
+    ui_banner(&ui, line);
     if (sl.fmt & SHM3_FMT_YUV) {
         live_overlay ov = { .strip = { .canvas = canvas }, .ui = &ui };
-        if (osd) {
-            memcpy(canvas, r->ovl, sizeof r->ovl);
-            ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
-        }
+        memcpy(canvas, r->ovl, sizeof r->ovl);
+        ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         /* The helpers share their cores with the decoder's FIFO threads. With a fixed share each picture waited
          * for the one that got the least time; now every thread takes the next free rows. */
         render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);
@@ -443,10 +437,10 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
     if (wide) {
         /* QUALITY (ARGB) 16:9: scale the native 480/576 lines straight to 1080 like the live
          * picture does, not through the 640x360 canvas (audit P1-2: 360-line recordings). */
-        render_nv12(r->pixels, sl.h, sl.stride, osd ? r->ovl : NULL, &ui, b->pBuffer);
+        render_nv12(r->pixels, sl.h, sl.stride, r->ovl, &ui, b->pBuffer);
     } else {
         /* 4:3 pillarbox: same 640x360 canvas as the live 4:3 QUALITY picture. */
-        resample_shm3_to_640x360(r->pixels, sl.w, sl.h, sl.stride, osd ? r->ovl : NULL, wide, 0, canvas);
+        resample_shm3_to_640x360(r->pixels, sl.w, sl.h, sl.stride, r->ovl, wide, 0, canvas);
         render_nv12(canvas, CANVAS_H, CANVAS_W, NULL, &ui, b->pBuffer);
     }
 }
@@ -457,7 +451,7 @@ static void *avc_capture_main(void *arg) {
     uint64_t next_map = now_us() + 1000000;
     while (!cap.stop) {
         const uint32_t pub = __atomic_load_n(&cap.link.shm->pub_seq, __ATOMIC_ACQUIRE);
-        if (!avc_raw_take(&cap.raws, cap.link.shm, cap.osd)) {
+        if (!avc_raw_take(&cap.raws, cap.link.shm)) {
             struct timespec ts = {0, 20000000};
             syscall(SYS_futex, (uint32_t *)&cap.link.shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
         }
@@ -547,7 +541,7 @@ static void avc_log(uint64_t now, unsigned submitted) {
     avc_seen.halved = halved;
     avc_seen.submit_us = avc_seen.wait_us = 0;
 }
-static int avc_run(int synth, int wide, int osd) {
+static int avc_run(int synth, int wide) {
     prctl(PR_SET_NAME, "n3_avc", 0, 0, 0);
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
@@ -653,7 +647,6 @@ static int avc_run(int synth, int wide, int osd) {
     wr.internal = internal;
     wr.quiet = synth;
     wr.beat = now_us();
-    cap.osd = osd;
     cap.raws.whole = access(DVR_DIR "no_avc_light", F_OK) == 0; /* for the bench: scale as before */
     avc_seen.at = wr.beat;
     avc_seen.cpu_us = avc_cpu_us();
@@ -730,7 +723,7 @@ static int avc_run(int synth, int wide, int osd) {
         buffer *b = enc.in[i];
         uint64_t ts = 0;
         const uint64_t scale = now_us();
-        avc_render(b, raw, ++seq, wide, osd, &ts);
+        avc_render(b, raw, ++seq, wide, &ts);
         n3_lat_add(&avc_seen.scale, scale, now_us());
         if (raw)
             avc_raw_drop(&cap.raws);

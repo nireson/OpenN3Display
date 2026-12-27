@@ -132,8 +132,6 @@ def test_a_change_in_the_menu_is_logged_by_name_and_value(tmp_path: Path) -> Non
 #include <stdlib.h>
 #include <string.h>
 #include "n3_ui_draw.h"
-enum {{ REC_MODES = 3 }};
-static int rec_mode = 2;
 {names}
 typedef struct {{ n3_menu menu; int {", ".join(fields)}; }} input_ctl_t;
 {source}
@@ -145,19 +143,16 @@ int main(void)
 }}
 """).splitlines()
     assert all(re.fullmatch(r"n3_analog_disp: menu: [A-Z][\w -]+ = \S.*", line) for line in said), said
-    for want in ("Antenna = QUAD", "Colour = 120", "Recording = MP4 + HUD",
-                 "Bandwidth = 20 MHz at the next start"):
+    for want in ("Antenna = QUAD", "Colour = 120", "Bandwidth = 20 MHz at the next start"):
         assert f"n3_analog_disp: menu: {want}" in said, want
-    assert len(said) == len(set(said)) == 18   # every setting has its line
+    assert len(said) == len(set(said)) == 17   # every setting has its line
 
 
-def test_each_change_is_logged_once_and_a_refused_one_never() -> None:
+def test_each_change_is_logged_once() -> None:
     setting = DISP[DISP.index("static void apply_setting("):]
     setting = setting[:setting.index("\n}\n")]
     assert DISP.count("log_setting(") == 2 and setting.count("log_setting(ic, set);") == 1
     assert setting.index("log_setting(ic, set);") > setting.index("case SET_COUNT:")
-    kept = setting[setting.index("case SET_FORMAT:"):]
-    assert re.match(r"case SET_FORMAT:\s+if \(!worker\) [^;]+;\s+else return;", kept)
 
 
 def test_the_state_line() -> None:

@@ -46,7 +46,7 @@ typedef struct {
 #define AVC_HALF_AFTER 15u
 
 /* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
-static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
+static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s) {
     const unsigned seq = __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE);
     const unsigned tail = atomic_load(&r->tail);
     const unsigned waiting = tail - atomic_load(&r->head);
@@ -83,8 +83,7 @@ static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
     } else {
         memcpy(q->pixels, s->pixels[slot], (size_t)q->sl.h * q->sl.stride * ((q->sl.fmt & SHM3_FMT_YUV) ? 2u : 4u));
     }
-    if (osd)
-        memcpy(q->ovl, s->ovl, sizeof q->ovl);
+    memcpy(q->ovl, s->ovl, sizeof q->ovl);
     atomic_thread_fence(memory_order_acquire);
     if (__atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE) != gen)
         return 0; /* overwritten while copying: a newer one is there */

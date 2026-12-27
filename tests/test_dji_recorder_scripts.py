@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Recording with DJI's own recorder (rec_mode=0, the default): what the scripts, the menu library and the PC do for it.
+"""Recording with DJI's own recorder, which every recording starts with: what the scripts, the menu library and the PC do for it.
 
 The recorder is a part of dji_media_server, which every other session pauses. A recording goes on without
 the process that started it, so djirec.active marks it from the start until the recorder is idle again.
@@ -58,9 +58,9 @@ MEDIA = ("media_pause", "disp_has_djirec", "media_wanted", "bg_services_pause", 
          "wait_renderer")
 
 
-def _goggles(tmp: Path, *, mode: int = 0, renderer: bytes = b"\x7fELF\0/data/local/tmp/odji/djirec.active\0") -> None:
+def _goggles(tmp: Path, *, renderer: bytes = b"\x7fELF\0/data/local/tmp/odji/djirec.active\0") -> None:
     (tmp / "boot_id").write_bytes(BOOT.encode() + b"\n")
-    (tmp / "analog.conf").write_bytes(b"conf_v=4\naspect169=1\ndvr_mode=0\nrec_mode=%d\nosd=1\n" % mode)
+    (tmp / "analog.conf").write_bytes(b"conf_v=4\naspect169=1\nosd=1\n")
     (tmp / "disp").write_bytes(renderer)
     (tmp / "state").write_bytes(b"running\n")
     (tmp / "prop").write_bytes(b"1\n")
@@ -81,30 +81,25 @@ def _paused(tmp: Path) -> bool:
 
 
 @pytest.mark.parametrize("ctx", [MENU, HELPER])
-def test_service_stays_on_when_djis_recorder_was_picked(tmp_path: Path, ctx: str) -> None:
+def test_service_stays_on_for_djis_recorder(tmp_path: Path, ctx: str) -> None:
     _goggles(tmp_path)
     out, _ = _session(tmp_path, 'bg_services_pause\necho "KEPT=$MEDIA_KEPT"\n', ctx=ctx)
     assert not _paused(tmp_path) and "KEPT=1" in out and "pid 915" in out
 
 
 @pytest.mark.parametrize("conf", [None, b"", b"conf_v=4\n", b"conf_v=4\ndvr_mode=0\n", b"conf_v=4\ndvr_mode=1\n",
-                                  b"conf_v=4\ndvr_mode=2\n", b"conf_v=4\ndvr_mode=3\n"])
-def test_everyone_who_upgrades_starts_with_djis_recorder(tmp_path: Path, conf: bytes | None) -> None:
-    """The script, the renderer (test_phase1b_wiring.py) and Settings > Analog agree on a file without rec_mode=."""
+                                  b"conf_v=4\ndvr_mode=2\n", b"conf_v=4\ndvr_mode=3\n",
+                                  b"conf_v=4\nrec_mode=1\n", b"conf_v=4\nrec_mode=2\n"])
+def test_no_saved_choice_switches_djis_recorder_off(tmp_path: Path, conf: bytes | None) -> None:
+    """The recorder cannot be picked any more; what an earlier version saved does not count."""
     _goggles(tmp_path)
     (tmp_path / "analog.conf").unlink()
     if conf is not None:
         (tmp_path / "analog.conf").write_bytes(conf)
     _session(tmp_path, "bg_services_pause\n")
     assert not _paused(tmp_path)
-    assert 'conf_get_int(PATH_ANALOG_CONF, "rec_mode", 0);\n    return mode == 1 || mode == 2 ? mode : 0;' in _read("mod_n3_menu.c")
-
-
-@pytest.mark.parametrize("mode", [1, 2])
-def test_our_own_recorder_pauses_it_as_before(tmp_path: Path, mode: int) -> None:
-    _goggles(tmp_path, mode=mode)
-    out, _ = _session(tmp_path, 'bg_services_pause\necho "KEPT=$MEDIA_KEPT"\n')
-    assert _paused(tmp_path) and "paused dji_media_server" in out and "KEPT=0" in out
+    for name in ("mod_n3_menu.c", "n3_menu.h", "n3_ui_draw.h", "n3_dvr.h", "n3_analog_launcher.sh"):
+        assert "rec_mode" not in _read(name) and "SET_FORMAT" not in _read(name), name
 
 
 @pytest.mark.parametrize("case", ["su", "pc_start", "opt_out", "old_renderer"])
@@ -118,7 +113,7 @@ def test_service_is_paused_when_the_recorder_cannot_be_used(tmp_path: Path, case
 
 
 def test_bench_switch_still_keeps_it_on(tmp_path: Path) -> None:
-    _goggles(tmp_path, mode=1)
+    _goggles(tmp_path)
     _session(tmp_path, "bg_services_pause\n", env="N3_KEEP_MEDIA=1", ctx=SU, cmd="start")
     assert not _paused(tmp_path)
 
@@ -315,12 +310,6 @@ def test_the_refusal_is_logged_away_from_the_ui_thread() -> None:
     assert "mlog" not in stop[:stop.index("\n}\n")] and "active" not in stop[:stop.index("\n}\n")]
     loop = guard[guard.index("static void *guard_loop("):]
     assert "refused a stop" in loop[:loop.index("static int guard_resolve(")]
-
-
-def test_settings_offer_djis_recorder_first() -> None:
-    src = _read("mod_n3_menu.c")
-    assert 'idx == 1 ? "MP4" : idx == 2 ? "MP4 + HUD" : "DJI"' in src
-    assert 'if (val >= 0 && val < 3) (void)conf_set_int(PATH_ANALOG_CONF, "rec_mode", val);' in src
 
 
 # ------------------------------------------------------------------ PC and boot hook

@@ -521,7 +521,7 @@ static void test_not_available(void) {
     CHECK(run_worker() == 3 && !srv.gets);
     reset();
     env.runs = srv.there = 0;
-    CHECK(run_worker() == 3 && !strcmp(seen.state, "error:" DJIREC_OFF) && mono_us == t0);
+    CHECK(run_worker() == 3 && !strcmp(seen.state, "error:service off") && mono_us == t0);
     reset();
     no_library = 1;
     CHECK(run_worker() == 3 && !mark.exists);
@@ -543,7 +543,7 @@ static void test_start_answers(void) {
     srv.busy_starts = 1000;
     CHECK(run_worker() == 3 && !mark.exists && !fixed.n && mono_us - t0 < 4 * S);
     static const struct { int rc, code; const char *state; } answers[] = {
-        {-1006, 0, "error:storage full"}, {-1008, 0, "error:no card"}, {-1012, 3, "error:did not start"},
+        {-1006, 3, "error:did not start"}, {-1008, 3, "error:did not start"}, {-1012, 3, "error:did not start"},
     };
     for (unsigned i = 0; i < sizeof answers / sizeof *answers; i++) {
         reset();
@@ -632,7 +632,7 @@ static void test_foreign_stop_once(void) {
 }
 static void test_foreign_stop_four_times(void) {
     srv.foreign_every = 5 * S;
-    CHECK(run_worker() == 0 && !strcmp(seen.state, "error:stopped"));
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:stopped"));
     CHECK(srv.starts == 4 && srv.stops == 0 && fixed.n == 4 && seen.segment == 3 && !mark.exists);
     /* DJI stopped because the card is full: said as it is, no new file */
     reset();

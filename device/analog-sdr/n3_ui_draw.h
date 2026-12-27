@@ -391,7 +391,7 @@ static void ui_compose(uint8_t *out, int y, int chroma, const void *context)
 /* ---- menu panel ---- */
 
 /* The helper line of More and its groups: what the selected tile does, for the value it has now. */
-static const char *ui_help(int tile, const char *value, int recording)
+static const char *ui_help(int tile, const char *value)
 {
     const char *v = value ? value : "";
 #define UI_IS(s) (!strcmp(v, s))
@@ -400,9 +400,6 @@ static const char *ui_help(int tile, const char *value, int recording)
     case TILE_FILTERS: return "Clean up a noisy picture";
     case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
     case TILE_BACK: return "Back to More";
-    case SET_FORMAT:
-        return recording ? "Stop recording first" : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it"
-             : UI_IS("DJI") ? "Whole screen, DJI's own recorder" : "MP4 of the picture alone";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
     case SET_SHARPNESS:
@@ -461,7 +458,7 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
 
 static const char *const ui_tile_labels[] = {
     [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
-    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status", [SET_FORMAT] = "Recording",
+    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status",
     [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
@@ -536,7 +533,7 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     const int kind = menu_tile(m->page, m->row, m->col);
     ui_help_tile(l, UI_TILE_Y + rows * step,
                  m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s != -1));
+                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : ""));
 }
 
 /* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */

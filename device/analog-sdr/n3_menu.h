@@ -11,7 +11,7 @@ typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
                MP_RECEIVER, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
-               SET_FORMAT, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
+               SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
@@ -54,7 +54,7 @@ typedef uint8_t menu_row_t[2];
 static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
                                           { SET_ASPECT, TILE_NONE },
                                           { TILE_MORE, TILE_LEAVE } };
-static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, SET_FORMAT },
+static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, TILE_NONE },
                                           { SET_SATURATION, SET_STATUS_LINE }, { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
                                              { SET_BW, SET_STANDARD }, { TILE_BACK, TILE_NONE } };

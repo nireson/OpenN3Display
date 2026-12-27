@@ -1218,13 +1218,11 @@ class AnalogController:
             return True, rows, f"Scanned {len(rows)} channels"
         return False, [], (r.stdout + "\n" + r.stderr).strip() or "No scan rows returned"
 
-    def set_dvr(self, action: str = "toggle", preset: str = "auto") -> tuple[bool, str]:
+    def set_dvr(self, action: str = "toggle") -> tuple[bool, str]:
         """Start, stop, or toggle on-goggles recording during Analog."""
         act = action.strip().lower()
         if act not in ("start", "stop", "toggle"):
             return False, f"Invalid DVR action {action!r} (expected start, stop, or toggle)"
-        if preset not in ("auto", "dji", "mp4", "mp4-osd"):
-            return False, f"Invalid DVR preset {preset!r}"
         if not self._has_adb():
             return False, "ADB not connected"
         r = self.dev.shell(
@@ -1235,7 +1233,7 @@ class AnalogController:
                 else "grep -q '^recording=1' avc.status 2>/dev/null || "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
-            + f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
+            + f"echo '{act}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
             "sleep 0.6; i=0; "

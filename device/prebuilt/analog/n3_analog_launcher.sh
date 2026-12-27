@@ -247,7 +247,7 @@ restore_cpu_dvfs() {
 }
 
 # Pause the media server, which steals CPU cores while Analog is active, unless its recorder
-# was picked (media_wanted). Bind markers to boot_id so a crash+reboot never alters stock state.
+# is wanted (media_wanted). Bind markers to boot_id so a crash+reboot never alters stock state.
 # sys_perf_log keeps running. Starting it again restarts DJI's DDR trace, and all four
 # kernel panics on record came 0.09-0.41 s after that (docs/ANALOG_RESEARCH.md 32.2).
 # PERF_MARK is only left by older versions, which did stop it.
@@ -318,15 +318,15 @@ media_pause() {
     fi
 }
 
-# DJI's recorder is a part of dji_media_server. The service stays on unless our own MP4 was picked (rec_mode=1 or 2
-# in analog.conf), and only when the renderer knows DJI's recorder: the /vendor copy may be older than this script. su cannot reach
-# the recorder. Of the starts only start-menu waits for its renderer, and so can watch the service.
+# DJI's recorder is a part of dji_media_server. The service stays on when the renderer knows that recorder: the
+# /vendor copy may be older than this script. su cannot reach the recorder. Of the starts only start-menu waits for
+# its renderer, and so can watch the service.
 disp_has_djirec() { tr '\0' '\n' <"$DISP_BIN" 2>/dev/null | grep -q 'djirec\.active'; }
 media_wanted() {
     [ "${cmd:-}" = start-menu ] || return 1
     case "$CUR_CTX" in *start_dji_system*|*dji_services*) ;; *) return 1 ;; esac
     [ ! -e "$RUN_DIR/no_dji_rec" ] || return 1
-    ! grep -q '^rec_mode=[12]$' "$ANALOG_HOME/analog.conf" 2>/dev/null && disp_has_djirec
+    disp_has_djirec
 }
 
 MEDIA_KEPT=0

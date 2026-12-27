@@ -16,13 +16,10 @@ static int user_stop, term_sent;
 static uint64_t started, guard_check, watchdog_at, term_at;
 static unsigned seen_segment;
 /* The worker's program: our own MP4 recorder, DJI's recorder, or the end of a recording that DJI's recorder goes on
- * with because its worker was lost. Own MP4 follows a DJI worker that failed (after_dji); nothing follows an own MP4. */
+ * with because its worker was lost. Every recording starts with DJI's recorder; there is no setting for it. Our own MP4
+ * only follows a DJI worker that failed, and nothing follows an own MP4. */
 enum { TOOL_MP4, TOOL_DJI, TOOL_DJI_END };
-static const char *after_dji; /* the notice when our own recorder takes over, "" none; NULL: nothing follows */
-static int own_mode;          /* and its rec_mode */
-/* What records, as rec_mode in analog.conf. DJI's recorder is the default. */
-enum { REC_DJI, REC_MP4, REC_MP4_HUD, REC_MODES };
-static uint64_t rec_from;     /* when the recording began, 0: it still starts */
+static uint64_t rec_from; /* when the recording began, 0: it still starts */
 /* ---- On-screen notices (audit P0-10): a recording never stops, rolls over or
  * fails without the pilot seeing it. Shown above the HUD for 4 s; bad: in red. */
 static char dvr_notice[80];
@@ -54,12 +51,12 @@ static struct {
     _Atomic int busy, done;
     int kind; /* of the request in work; display thread only */
     int tool;
-    char aspect[2], osd[2];
+    char aspect[2];
     pid_t spawn_pid;
 } svc = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
 
 static void svc_spawn(void) {
-    char *args[] = {"n3_avc", "--avc", svc.aspect, svc.osd, NULL};
+    char *args[] = {"n3_avc", "--avc", svc.aspect, NULL};
     if (svc.tool != TOOL_MP4) {
         args[1] = svc.tool == TOOL_DJI ? "--djirec" : "--djirec-stop";
         args[2] = NULL;
@@ -129,17 +126,12 @@ static int display_thread_sched(void) {
 }
 /* Whole seconds for the clock on screen. -1: no worker records, -2: it is about to. */
 static int rec_seconds(uint64_t now) {
-    if (!worker || (svc.tool == TOOL_DJI_END && (!after_dji || user_stop)))
+    if (!worker || (svc.tool == TOOL_DJI_END && user_stop))
         return -1;
     return svc.tool == TOOL_DJI_END || !rec_from ? -2 : (int)((now - rec_from) / 1000000u);
 }
-/* mode: REC_DJI, REC_MP4 or REC_MP4_HUD */
-static void record_control(input_ctl_t *ic, int want, int mode) {
-    if (!want) {
-        user_stop = 1;
-        unlink(AVC_REQUEST);
-        return;
-    }
+/* tool: TOOL_DJI, or TOOL_MP4 once that one failed. */
+static void record_start(input_ctl_t *ic, int tool) {
     if (worker || svc_busy())
         return;
     if (!sd_card_present()) {
@@ -148,14 +140,6 @@ static void record_control(input_ctl_t *ic, int want, int mode) {
     }
     user_stop = 0;
     unlink(AVC_STATUS);
-    if (mode != REC_DJI && !access(DJIREC_ACTIVE, F_OK)) { /* DJI's recorder may still run: ours waits for its end */
-        after_dji = "";
-        own_mode = mode;
-        svc.tool = TOOL_DJI_END;
-        if (svc_post(SVC_SPAWN))
-            dvr_notify("DJI REC LEFT OVER - ENDING IT", 0, "Closing the last recording first");
-        return;
-    }
     int fd = open(AVC_REQUEST, O_CREAT | O_WRONLY | O_NOFOLLOW | O_TRUNC, 0600);
     if (fd < 0) {
         dvr_notify("REC START FAILED", 1, "Recording failed");
@@ -163,37 +147,38 @@ static void record_control(input_ctl_t *ic, int want, int mode) {
     }
     close(fd);
     strcpy(svc.aspect, ic->aspect_16_9 ? "1" : "0");
-    strcpy(svc.osd, mode == REC_MP4_HUD ? "1" : "0");
-    svc.tool = mode == REC_DJI ? TOOL_DJI : TOOL_MP4;
+    svc.tool = tool;
     started = now_us();
     svc_post(SVC_SPAWN); /* worker is set when the spawn result is collected */
-    if (mode == REC_DJI)
+    if (tool == TOOL_DJI)
         dvr_notify("DJI REC STARTING", 0, "Starting the recorder");
+}
+static void record_control(input_ctl_t *ic, int want) {
+    if (want) {
+        record_start(ic, TOOL_DJI);
+        return;
+    }
+    user_stop = 1;
+    unlink(AVC_REQUEST);
 }
 /* DJI's recorder is out of the way: our own takes over, unless the pilot stopped meanwhile. */
 static void dji_fall_back(input_ctl_t *ic) {
-    const char *shown = after_dji;
-    after_dji = NULL;
     if (user_stop || g_stop)
         dvr_notify("DJI REC STOPPED", 0, "Recording stopped");
     else if (!sd_card_present())
         dvr_notify("DJI REC STOPPED: NO CARD", 1, "Recording stopped: no card");
-    else if (shown) {
-        record_control(ic, 1, own_mode);
-        if (*shown && svc_busy()) /* else it did not start, and record_control said so */
-            dvr_notify("DJI REC FAILED - OWN MP4 NOW", 1, shown);
+    else {
+        record_start(ic, TOOL_MP4);
+        if (svc_busy()) /* else it did not start, and record_start said so */
+            dvr_notify("DJI REC FAILED - OWN MP4 NOW", 1, "Using our own recorder");
     }
 }
 /* DJI's worker failed. If its recording may still run, that is ended first: never two recorders at a time. */
-static void dji_failed(input_ctl_t *ic, const char *cause) {
-    after_dji = cause && !strcmp(cause, DJIREC_OFF) ? "DJI recording: restart Analog first" : "Using our own recorder";
-    own_mode = REC_MP4_HUD; /* the closest to DJI's clip, which shows the whole screen */
+static void dji_failed(input_ctl_t *ic) {
     if (access(DJIREC_ACTIVE, F_OK)) {
         dji_fall_back(ic);
         return;
     }
-    if (user_stop)
-        after_dji = NULL;
     svc.tool = TOOL_DJI_END;
     if (svc_post(SVC_SPAWN))
         dvr_notify("DJI REC LOST - ENDING IT", 1, user_stop ? "Closing the recording" : "Recording stopped, restarting");
@@ -201,7 +186,6 @@ static void dji_failed(input_ctl_t *ic, const char *cause) {
 /* --djirec-stop has ended, or never started. */
 static void dji_ended(input_ctl_t *ic) {
     if (!access(DJIREC_ACTIVE, F_OK)) { /* it may still record, so ours stays off */
-        after_dji = NULL;
         dvr_notify("DJI REC DID NOT END", 1, "Recording failed, restart the goggles");
     } else
         dji_fall_back(ic);
@@ -302,7 +286,7 @@ static void dvr_collect(input_ctl_t *ic) {
             unlink(AVC_REQUEST);
             if (!user_stop) {
                 if (svc.tool == TOOL_DJI)
-                    dji_failed(ic, NULL);
+                    dji_failed(ic);
                 else
                     dvr_notify("MP4 START FAILED", 1, "Recording failed");
             }
@@ -327,7 +311,7 @@ static void dvr_poll(input_ctl_t *ic) {
                 dji_ended(ic);
             } else if (svc.tool == TOOL_DJI && (failed || (term_sent && !user_stop))) { /* it obeys our SIGTERM with 0 */
                 unlink(AVC_STATUS);
-                dji_failed(ic, cause);
+                dji_failed(ic);
             } else if (failed) {
                 unlink(AVC_STATUS);
                 int locked = cause && !strcmp(cause, "no access");
@@ -344,10 +328,7 @@ static void dvr_poll(input_ctl_t *ic) {
                 snprintf(msg, sizeof msg, "REC STOPPED: %s", cause);
                 for (char *c = msg; *c; c++)
                     *c = (char)toupper((unsigned char)*c);
-                if (!strcmp(cause, "stopped")) /* DJI's side ended every file */
-                    strcpy(shown, "Recording stopped by the goggles");
-                else
-                    snprintf(shown, sizeof shown, "Recording stopped: %s", cause);
+                snprintf(shown, sizeof shown, "Recording stopped: %s", cause);
                 dvr_notify(msg, 1, shown);
             } else if (!file[0]) { /* stopped before the first picture */
                 dvr_notify("REC STOPPED", 0, "Recording stopped");
@@ -398,15 +379,13 @@ static void dvr_poll(input_ctl_t *ic) {
     close(fd);
     unlink(DVR_COMMAND);
     if (n > 0) {
-        /* "auto" is what was picked on the goggles */
-        int mode = strstr(cmd, "mp4-osd") ? REC_MP4_HUD : strstr(cmd, "mp4") ? REC_MP4
-                 : strstr(cmd, "dji") ? REC_DJI : rec_mode;
+        /* An older PC app also names a format, which no longer counts. */
         if (!strncmp(cmd, "stop", 4))
-            record_control(ic, 0, mode);
+            record_control(ic, 0);
         else if (!strncmp(cmd, "start", 5))
-            record_control(ic, 1, mode);
+            record_control(ic, 1);
         else if (!strncmp(cmd, "toggle", 6))
-            record_control(ic, !worker, mode);
+            record_control(ic, !worker);
     }
 }
 /* The launcher attaches the DJI UI with the input guard only once the stream

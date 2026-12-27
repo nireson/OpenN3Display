@@ -76,7 +76,7 @@
   - Shipped defaults (since v0.6.2): `ANT_DEFAULT = ANT_QUAD` (falls back to `DUAL` without `ODJI_CAP_QUAD`), `sat=100`, `weak_adapt=1`, `chroma_smooth=0`; since 2026-12-26 also 20 MHz. On this branch 10 MHz QUAD runs the `s2_quad_pi.h` weights and `sdr/n3_iq_dc.h` by default (file `no_iq_dc` = older detector, `build_hooks.ps1 -OldQuad` = older weights, bench only; §45). Dual, Auto, 2 and 3 use the same path (file `no_ant_iq` = as before; Dual and Auto ran on goggles on 2026-12-26, 2 and 3 not yet). Hooks: `s2_ap_hook.bin` 23,705 / 24,576 B, `s2_cp_hook_n3.bin` 6,828 / 6,912 B ITCM; check the free bytes before adding hook code.
   - QUAD rings carry i8x4 (8 B a sample); never read them as int16 ([docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) §37.6). FM demodulation of I/Q streams stays on `iq_demod_main` (Core 0, `SCHED_FIFO 38`); the USB3 reader thread only copies into `g_iq_ring` (§39.2).
   - Keep `N3_FAST_GAIN_BENCH` **disabled** and `[1,1]/2 shadd16` **enabled** (`#ifndef CP_NO_IF_LPF`).
-  - Recording runs in a worker process (`n3_analog_disp --djirec` or `--avc`), never on the display thread or `demod_worker`. `rec_mode` in `analog.conf`: 0 DJI (default), 1 MP4, 2 MP4 + HUD. There is no AVI recorder and no clip player any more; DJI's album plays the clips.
+  - Recording runs in a worker process (`n3_analog_disp --djirec` or `--avc`), never on the display thread or `demod_worker`. There is no setting: every recording starts with DJI's recorder, and our MP4 (always with the HUD) only follows when that fails. There is no AVI recorder and no clip player any more; DJI's album plays the clips.
   - Keep `VOP` (`VIDEO0`/`gfx0`) row strides `256`-byte aligned (`1920x1080` NV12, `OSD_W=384` → `stride=1536`).
 
 ---

@@ -47,8 +47,8 @@ static void suite_conf(void)
     conf_put("conf_v=2\nosd=1\nfuture=9\n");
     CHECK(conf_set_int(CONF, "osd", 0));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\n"));
-    CHECK(conf_set_int(CONF, "rec_mode", 2)); /* key absent: added at the end */
-    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\nrec_mode=2\n"));
+    CHECK(conf_set_int(CONF, "ch", 2)); /* key absent: added at the end */
+    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\nch=2\n"));
     conf_put("conf_v=2\nosd=1"); /* last line without a line end */
     CHECK(conf_set_int(CONF, "aspect169", 1));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=1\naspect169=1\n"));
@@ -213,7 +213,7 @@ static void menu_tiles(void)
         }
     CHECK(menu_tile(MP_MAIN, 4, 0) == TILE_NONE && menu_tile(MP_MAIN, -1, 0) == TILE_NONE);
     CHECK(menu_rows(MP_MORE) == 4 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
-    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
+    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_cols(MP_MORE, 1) == 1);
     CHECK(menu_tile(MP_MORE, 2, 0) == SET_SATURATION && menu_tile(MP_MORE, 2, 1) == SET_STATUS_LINE);
     CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_cols(MP_MORE, 3) == 1);
     CHECK(menu_rows(MP_PICTURE) == 4 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
@@ -1138,7 +1138,7 @@ static ui_view view(menu_page_t page)
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
                       .status_line = 1, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ants = 7, .left_shown = 1,
-                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Off", "Quad", "+1",
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
 
@@ -1236,7 +1236,6 @@ static void draw_pages(void)
     v.rec_s = -2; /* DJI's recorder needs a second or more */
     draw_checked(&v, r);
     CHECK(drew("Starting") && !drew("Off") && !drew_part("..."));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "DJI", 0), "Whole screen, DJI's own recorder"));
     v.rec_s = 134;
     draw_checked(&v, r);
     second = screen;
@@ -1251,18 +1250,8 @@ static void draw_pages(void)
     v = view(MP_MORE);
     draw_checked(&v, r);
     CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
-          drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
+          drew("Quad") && !drew("Recording") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
     CHECK(drew("Brightness, contrast and more"));
-    for (int i = 0; menu_tile(MP_MORE, g_m.row, g_m.col) != SET_FORMAT; i++) {
-        CHECK(i < 8);
-        g_m.row = i / 2;
-        g_m.col = i % 2;
-    }
-    draw_checked(&v, r);
-    CHECK(!drew("Stop recording first"));
-    v.rec_s = -2; /* it cannot be changed while DJI's recorder starts either */
-    draw_checked(&v, r);
-    CHECK(drew("Stop recording first"));
     v = view(MP_MORE);
     v.picture_adjusted = 1;
     v.filters_on = 3;
@@ -1335,7 +1324,7 @@ static void draw_help(void)
     static const char *const onoff[] = { "On", "Off", NULL };
     static const char *const values[SET_COUNT][10] = {
         [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
-        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "DJI", "MP4 clean", "MP4 + HUD" },
+        [SET_STANDARD] = { "Auto", "NTSC", "PAL" },
         [SET_VSIGN] = { "+1", "-1" },
         [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
                         "10 MHz only" },
@@ -1353,42 +1342,31 @@ static void draw_help(void)
                 for (int i = 0; i < 10 && list_of[i]; i++) {
                     if (kind < SET_COUNT) v.value[kind] = list_of[i];
                     const char *help = pages[p] == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                                     : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "", 0);
+                                     : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "");
                     CHECK(help != NULL);
                     draw_checked(&v, r);
                     if (help && !drew(help)) { failures++; printf("help not drawn: %d %s\n", kind, help); }
                     CHECK(!drew_part("..."));
                 }
             }
-    /* the Recording tile while a recording runs: its value stays, the line says why */
-    ui_view v = view(MP_MORE);
-    g_m.row = 1;
-    g_m.col = 1;
-    CHECK(menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
-    v.value[SET_FORMAT] = "DJI";
-    v.rec_s = 30;
-    draw_checked(&v, r);
-    CHECK(drew("Stop recording first") && drew("DJI"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "DJI", 1), "Stop recording first"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "MP4 clean", 0), "MP4 of the picture alone"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual", 0), "Joins antennas 2 and 3"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad"), "Joins all 4 antenna inputs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual"), "Joins antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto"), "Uses the best single antenna"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "2"), "Antenna 2 only"));
     /* true with one, two or four antennas at 20 MHz */
-    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "The normal setting"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed", 0), "20 MHz did not work this time"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only", 0), "20 MHz is not available here"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now", 0), "At 20 MHz one antenna runs"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 2 now", 0), "At 20 MHz antennas 2 and 3"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual, 4 now", 0), "At 20 MHz all 4 antennas run"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Worth a try on a weak signal"));
-    CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
-    CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));
-    CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));
-    CHECK(ui_help(TILE_CHANNEL, "", 0) == NULL && ui_help(SET_ASPECT, "16:9", 0) == NULL);
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start"), "The normal setting"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed"), "20 MHz did not work this time"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only"), "20 MHz is not available here"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now"), "At 20 MHz one antenna runs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 2 now"), "At 20 MHz antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual, 4 now"), "At 20 MHz all 4 antennas run"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz"), "Worth a try on a weak signal"));
+    CHECK(!strcmp(ui_help(SET_BW, "On"), "Can be easier to see when weak"));
+    CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low"), "Crisper edges, more grain"));
+    CHECK(!strcmp(ui_help(TILE_BACK, ""), "Back to More"));
+    CHECK(ui_help(TILE_CHANNEL, "") == NULL && ui_help(SET_ASPECT, "16:9") == NULL);
     /* the first page and the questions draw no helper line */
-    v = view(MP_MAIN);
+    ui_view v = view(MP_MAIN);
     draw_checked(&v, r);
     CHECK(!drew("Back to the first page") && !drew("Back to More"));
 }

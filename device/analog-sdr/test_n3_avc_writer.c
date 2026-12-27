@@ -76,12 +76,12 @@ static void raw_reset(void) {
 }
 static void raw_test(void) {
     raw_reset();
-    assert(!avc_raw_take(&raws, &shm, 0) && !avc_raw_head(&raws)); /* nothing committed yet */
+    assert(!avc_raw_take(&raws, &shm) && !avc_raw_head(&raws)); /* nothing committed yet */
     publish(100);
-    assert(avc_raw_take(&raws, &shm, 0) && !avc_raw_take(&raws, &shm, 0)); /* a picture is taken once */
+    assert(avc_raw_take(&raws, &shm) && !avc_raw_take(&raws, &shm)); /* a picture is taken once */
     shm.commit_seq++; /* same picture seen under a newer number */
-    assert(!avc_raw_take(&raws, &shm, 0));
-    for (int i = 0; i < 40; i++) publish(200 + i), avc_raw_take(&raws, &shm, 0);
+    assert(!avc_raw_take(&raws, &shm));
+    for (int i = 0; i < 40; i++) publish(200 + i), avc_raw_take(&raws, &shm);
     assert(raws.tail - raws.head == AVC_RAW_N); /* full: never overwrites what waits */
     for (unsigned n = 1; n <= AVC_RAW_N; n++) {
         avc_raw *r = avc_raw_head(&raws);
@@ -89,15 +89,15 @@ static void raw_test(void) {
         avc_raw_drop(&raws);
     }
     assert(!avc_raw_head(&raws));
-    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.gen == gen);
+    assert(avc_raw_take(&raws, &shm) && avc_raw_head(&raws)->sl.gen == gen);
     assert(raws.lost == 41 - AVC_RAW_N - 1); /* every picture is either queued or counted */
     avc_raw_drop(&raws);
     publish(1), shm.slot[shm.active_slot].fmt |= SHM3_FMT_UI;
-    assert(!avc_raw_take(&raws, &shm, 0));
+    assert(!avc_raw_take(&raws, &shm));
     publish(1), shm.slot[shm.active_slot].h = SHM3_MAX_H + 1;
-    assert(!avc_raw_take(&raws, &shm, 0));
+    assert(!avc_raw_take(&raws, &shm));
     publish(1), shm.slot[shm.active_slot].gen = 0; /* being rewritten */
-    assert(!avc_raw_take(&raws, &shm, 0));
+    assert(!avc_raw_take(&raws, &shm));
 }
 /* A queue that stays nearly full: a whole frame is taken as its even lines (8 words each here). */
 static void half_test(void) {
@@ -108,7 +108,7 @@ static void half_test(void) {
     unsigned n = 0, first = 0;
     while (n < 40) {
         publish(t += 16683);
-        assert(avc_raw_take(&raws, &shm, 0));
+        assert(avc_raw_take(&raws, &shm));
         if (!first && raws.halved) first = n + 1; /* gen of the first one */
         if (++n <= 6) continue;
         const avc_raw *r = avc_raw_head(&raws);
@@ -121,10 +121,10 @@ static void half_test(void) {
     while (avc_raw_head(&raws)) avc_raw_drop(&raws);
     /* it stays that way, also minutes later with an empty queue, but not for a frame of another size */
     publish(t + 200000000);
-    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 6);
+    assert(avc_raw_take(&raws, &shm) && avc_raw_head(&raws)->sl.h == 6);
     avc_raw_drop(&raws);
     publish(t + 200016683), shm.slot[shm.active_slot].h = 10;
-    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.h == 10);
+    assert(avc_raw_take(&raws, &shm) && avc_raw_head(&raws)->sl.h == 10);
     avc_raw_drop(&raws);
     /* never a field, and never with the bench switch */
     for (int field = 0; field < 2; field++) {
@@ -132,7 +132,7 @@ static void half_test(void) {
         raws.whole = !field;
         pub_fmt = field ? SHM3_FMT_FIELD : 0;
         for (unsigned n = 0; n < 60; n++) { /* long enough behind for half the lines */
-            publish(t += 16683), avc_raw_take(&raws, &shm, 0);
+            publish(t += 16683), avc_raw_take(&raws, &shm);
             if (n >= 6 && n < 48) avc_raw_drop(&raws);
         }
         assert(!raws.halved && raws.peak == AVC_RAW_N);
@@ -140,12 +140,12 @@ static void half_test(void) {
         /* why pictures were lost: four while the queue was full, two because nobody looked in time */
         avc_raw_drop(&raws);
         publish(t += 16683);
-        assert(avc_raw_take(&raws, &shm, 0));
+        assert(avc_raw_take(&raws, &shm));
         assert(!lost && raws.lost && raws.lost_full == raws.lost);
         const unsigned full = raws.lost;
         avc_raw_drop(&raws);
         for (int i = 0; i < 3; i++) publish(t += 16683);
-        assert(avc_raw_take(&raws, &shm, 0) && raws.lost == full + 2 && raws.lost_full == full);
+        assert(avc_raw_take(&raws, &shm) && raws.lost == full + 2 && raws.lost_full == full);
     }
 }
 /* 60 s at 59.94 pictures/s. The cost per picture is fitted so that the old loop loses what it lost on the
@@ -170,7 +170,7 @@ static void frames_run(const char *name, unsigned (*cost)(unsigned)) {
             busy = (busy > r->sl.ts_us ? busy : r->sl.ts_us) + (r->sl.h == 6 ? us * 7u / 10u : us);
             avc_raw_drop(&raws);
         }
-        avc_raw_take(&raws, &shm, 0);
+        avc_raw_take(&raws, &shm);
     }
     printf("whole frames, %s: lost %u, half the lines %u, most waiting %u\n", name, raws.lost, raws.halved, raws.peak);
 }
@@ -205,7 +205,7 @@ static void jitter_test(void) {
             busy = from + cost_us(++done);
             avc_raw_drop(&raws);
         }
-        avc_raw_take(&raws, &shm, 0);
+        avc_raw_take(&raws, &shm);
     }
     uint64_t free_at = 0; /* before: only the newest picture, and only when idle */
     for (unsigned i = 1; i <= total; i++) {

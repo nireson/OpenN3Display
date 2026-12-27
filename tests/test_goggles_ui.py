@@ -58,15 +58,15 @@ def test_corners_fall_back_to_one_line_in_4_3(tmp_path: Path) -> None:
 
 def test_settings_rows_in_order() -> None:
     define = _function(_source("mod_n3_menu.c"), "hook_define_menu")
-    titles = ["Start Analog", "Band", "Channel", "Before you fly", "Picture shape", "Recording",
+    titles = ["Start Analog", "Band", "Channel", "Before you fly", "Picture shape",
               "Status line", "Test picture"]
     at = [define.index(f'"{t}"') for t in titles]
-    assert at == sorted(at)
+    assert at == sorted(at) and "Recording" not in define
 
 
 def test_settings_write_one_conf_key_each() -> None:
     src = _source("mod_n3_menu.c")
-    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "osd", "rec_mode"]
+    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "osd"]
     assert '#define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"' in src
     for forbidden in ("fopen(", "fscanf(", "fprintf("):
         assert forbidden not in _source("n3_conf.h")
@@ -159,14 +159,13 @@ def test_settings_send_what_the_old_menu_sent() -> None:
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
         "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
-    assert "if (!worker) rec_mode = (rec_mode + REC_MODES + delta) % REC_MODES;" in setting
-    for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
+    for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE",
                  "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",
                  "SET_WEAK_ADAPT"):
         assert f"case {kind}:" in setting, kind
     action = _function(disp, "run_action")
-    assert r'"search common\n"' in action and "record_control(ic, !worker, rec_mode)" in action
+    assert r'"search common\n"' in action and "record_control(ic, !worker);" in action
     assert r'"set-mode analog band %c ch %c freq %u\n"' in _function(disp, "send_tune")
 
 

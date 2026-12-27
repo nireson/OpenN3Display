@@ -173,7 +173,6 @@ static inline uint64_t now_us(void)
 }
 
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' }; /* frequencies: k_ui_mhz */
-static int rec_mode; /* what records: REC_DJI (0, the default), REC_MP4, REC_MP4_HUD (n3_dvr.h) */
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
@@ -1402,12 +1401,12 @@ static void save_analog_conf(const input_ctl_t *ic)
     if (!fp) return;
     int bad = fprintf(fp,
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\nauto_level=%d\n"
-            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\nrec_mode=%d\n"
+            "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
             "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->auto_level,
-            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation, rec_mode,
+            ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
             ic->chroma_smooth, ic->weak_adapt, ic->rf_bw) < 0;
     bad |= ferror(fp) != 0;
@@ -1563,8 +1562,6 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->aspect_16_9 = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
-        } else if (strcmp(k, "rec_mode") == 0) {
-            if (atoi(v) >= 0 && atoi(v) < REC_MODES) rec_mode = atoi(v);
         } else if (strcmp(k, "saturation") == 0) {
             int value = atoi(v);
             if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
@@ -1594,8 +1591,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
      * (ANALOG_RESEARCH section 37). */
     if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4; /* as menu_conf_rf_bw in the receiver */
     if (saved_chroma >= 0 && conf_v >= 3) ic->chroma_smooth = saved_chroma;
-    /* The older dvr_mode= is not read: everyone who upgrades starts with DJI's recorder. Settings > Analog
-     * (mod_n3_menu.c) and the launcher (media_wanted) take a missing rec_mode= the same way. */
+    /* dvr_mode= and rec_mode= of earlier versions are not read: there is no choice of recorder (n3_dvr.h). */
     /* Always push the decoder preferences (defaults when there is no conf), so the
      * daemon and this renderer agree from the first frame. Never set-bw here: the
      * receiver has read rf_bw itself before its first bandwidth write. */
@@ -1619,13 +1615,12 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
 /* One line in the log for each change made in the menu: the name on its tile and the new value. */
 static void log_setting(const input_ctl_t *ic, menu_setting_t set)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[REC_MODES] = { "DJI", "MP4 clean", "MP4 + HUD" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" };
     const char *word = NULL;
     int n = 0;
     switch (set) {
     case SET_ASPECT: word = ic->aspect_16_9 ? "16:9" : "4:3"; break;
     case SET_STANDARD: word = std[ic->std_mode]; break;
-    case SET_FORMAT: word = fmt[rec_mode]; break;
     case SET_ANTENNA: word = k_ant_names[ic->ant_mode]; break;
     case SET_RF_BW: word = ic->rf_bw == 5 ? "20 MHz at the next start" : "10 MHz at the next start"; break;
     case SET_VSIGN: word = ic->vsign_pos ? "+1" : "-1"; break;
@@ -1673,10 +1668,6 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         break;
     case SET_STATUS_LINE:
         ic->show_osd = !ic->show_osd;
-        break;
-    case SET_FORMAT:
-        if (!worker) rec_mode = (rec_mode + REC_MODES + delta) % REC_MODES;
-        else return; /* not while it records */
         break;
     case SET_AUTOLEVEL:
         ic->auto_level = !ic->auto_level;
@@ -1772,7 +1763,7 @@ static void run_action(input_ctl_t *ic, menu_action a)
         g_stop = 1;
         break;
     case ACT_RECORD:
-        record_control(ic, !worker, rec_mode);
+        record_control(ic, !worker);
         break;
     case ACT_SET:
         apply_setting(ic, a.set, a.delta);
@@ -1856,7 +1847,6 @@ static int strip_visible(const uint32_t *strip)
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
     static const char *const std[3] = { "Auto", "NTSC", "PAL" };
-    static const char *const fmt[REC_MODES] = { "DJI", "MP4 clean", "MP4 + HUD" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
@@ -1904,7 +1894,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .value = {
             [SET_ASPECT] = ic->aspect_16_9 ? "16:9" : "4:3", [SET_SATURATION] = sat,
             [SET_BW] = ic->fast_bw ? "On" : "Off", [SET_STANDARD] = std[ic->std_mode],
-            [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off", [SET_FORMAT] = fmt[rec_mode],
+            [SET_STATUS_LINE] = ic->show_osd ? "On" : "Off",
             [SET_AUTOLEVEL] = ic->auto_level ? "On" : "Off",
             [SET_ANTENNA] = menu_ant_value(ic->ant_mode, rf_note), [SET_VSIGN] = ic->vsign_pos ? "+1" : "-1",
             [SET_BRIGHTNESS] = bright, [SET_CONTRAST] = contr, [SET_GAMMA] = gam,
@@ -1931,9 +1921,9 @@ int main(int argc, char **argv)
      * in the middle of a line, with the next of our own lines (stderr) glued to it, and the last ones never. */
     setvbuf(stdout, NULL, _IOLBF, 4096);
     if (argc == 2 && !strcmp(argv[1], "--avc-test"))
-        _exit(avc_run(1, 1, 0));
-    if (argc == 4 && !strcmp(argv[1], "--avc"))
-        _exit(avc_run(0, atoi(argv[2]), atoi(argv[3])));
+        _exit(avc_run(1, 1));
+    if (argc == 3 && !strcmp(argv[1], "--avc"))
+        _exit(avc_run(0, atoi(argv[2])));
     if (argc == 2 && !strcmp(argv[1], "--djirec"))
         _exit(djirec_run());
     if (argc == 2 && !strcmp(argv[1], "--djirec-stop"))
@@ -2036,7 +2026,7 @@ int main(int argc, char **argv)
 
     int8_t plane = PLANE_VIDEO0;
     rc = disp_acquire(disp_inst, ACQUIRE_MODE_DISP, &plane);
-    /* dji_media_server takes VIDEO0 for a moment after each of its starts, and it may run now (rec_mode DJI) */
+    /* dji_media_server takes VIDEO0 for a moment after each of its starts, and it runs now for its recorder */
     for (int i = 0; rc != 0 && i < 15 && !g_stop; ++i) {
         usleep(200000);
         plane = PLANE_VIDEO0;

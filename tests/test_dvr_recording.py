@@ -78,7 +78,7 @@ def test_nothing_records_without_an_sd_card() -> None:
     avc, dvr = _source("n3_avc.h"), _source("n3_dvr.h")
     present = _function(avc, "sd_card_present")
     assert "SD_ROOT" in present and "st_dev !=" in present  # a bare folder is not a card
-    control = _function(dvr, "record_control")
+    control = _function(dvr, "record_start")  # DJI's recorder and ours both go through it
     refuse = control.index("if (!sd_card_present()) {")
     assert '"NO SD CARD - NOT RECORDING", 1, "No SD card, not recording"' in control[refuse:] and refuse < control.index("AVC_REQUEST, O_CREAT")
     # Only the colour-bar bench (--avc-synth) may write to /data.

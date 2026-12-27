@@ -96,8 +96,6 @@ def test_renderer_runs_the_client_and_leaves_without_cleanup() -> None:
     assert re.search(r'argc == 2 && !strcmp\(argv\[1\], "--djirec-stop"\)\)\s*_exit\(djirec_stop_run\(\)\);', main)
     leave = main[main.index("collect its pid") :]
     assert "i<300 && (i<150 || access(DJIREC_ACTIVE, F_OK)==0)" in leave  # 3 s, or 6 s while DJI closes a file
-    assert "static int rec_mode; /* what records: REC_DJI (0, the default)" in disp
-    assert "enum { REC_DJI, REC_MP4, REC_MP4_HUD, REC_MODES };" in _source("n3_dvr.h")
 
 
 def test_video0_is_asked_for_again_only_after_a_refusal() -> None:
@@ -112,10 +110,9 @@ def test_video0_is_asked_for_again_only_after_a_refusal() -> None:
 
 def test_texts_fit_and_the_worker_is_short_of_them() -> None:
     dvr = _source("n3_dvr.h")
-    for text in ("Starting the recorder", "Using our own recorder", "DJI recording: restart Analog first",
+    for text in ("Starting the recorder", "Using our own recorder",
                  "Recording stopped, restarting", "Closing the recording", "Recording failed, restart the goggles",
-                 "Recording stopped by the goggles", "Recording stopped: no card",
-                 "Closing the last recording first"):
+                 "Recording stopped: no card"):
         assert f'"{text}"' in dvr and len(text) <= 40, text
     causes = re.findall(r'"error:([a-z ]+)"', _source("n3_djirec.h"))
     assert {"no card", "storage full", "stopped", "recorder lost"} <= set(causes)

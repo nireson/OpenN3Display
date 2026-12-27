@@ -3655,6 +3655,10 @@ Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz
 
 The live picture did not stutter while DJI's recorder ran, and DJI's album played all three well. Our own player on the goggles stuttered with two clips (speed 0.974 and 0.875). It lists MP4 only, so DJI's MOV was not there.
 
-**The owner's decisions:** DJI's recorder is the default for everyone, also after an upgrade. Our MP4 recorder stays as a choice and as the automatic backup. Our clip player and the AVI recorder are gone, with their code. DJI's album plays the clips.
+**The owner's decisions:** DJI's recorder is the default for everyone, also after an upgrade. Our MP4 recorder stays as the automatic backup. Our clip player and the AVI recorder are gone, with their code. DJI's album plays the clips.
 
-`[OFFLINE]` That build passed the tests on the PC. **It was not on goggles yet.** The new setting is `rec_mode` in `analog.conf`. The older `dvr_mode=` is not read, which is what moves everyone to DJI's recorder.
+`[OFFLINE]` That build passed the tests on the PC. **It was not on goggles yet.** The older `dvr_mode=` in `analog.conf` is not read, which is what moves everyone to DJI's recorder.
+
+**Later the same day the owner removed the setting** (`rec_mode`, the Recording rows of both menus, `--format` of `analog-dvr`): every recording starts with DJI's recorder, and our MP4 with the HUD follows by itself when that fails. It now also follows when DJI's side ends the recording four times, or refuses a card or its room although both are there; those two only gave a message before `[OFFLINE]`.
+
+**Why our own player stuttered `[LIVE]`, read from its log:** it gave the hardware decoder 0.9 s to open. With `dji_media_server` on it was not open by then, 2 of 2 times, and the slow software decoder took over. With the service off it opened in 183 to 504 ms, 4 of 4.

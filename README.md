@@ -95,12 +95,12 @@ The [setup guide](docs/SETUP.md) explains every step.
 ### Goggles menu and HUD
 
 - **A simple HUD in the Barlow font**, drawn at the display's full 1920×1080 with its own icons. Bottom right: signal bars with dB and a trend arrow, the goggles' battery in percent, and the recording time. Bottom left: a drawing of the goggles with the antennas in use lit, live, then the antenna mode, frequency and bandwidth; the texts hide after 6 s and come back when the menu opens, the channel or antenna changes, or the signal gets weak. A weak signal turns the bars and dB amber; without a signal the corner reads **No signal** and a card asks whether the drone is on and on the right frequency. In 4:3 both corners stack in the black side bars.
-- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters** and **Receiver** (antenna, auto level, bandwidth, NTSC V-sign), and has **Recording**, **Colour** and **Status**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
+- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters** and **Receiver** (antenna, auto level, bandwidth, NTSC V-sign), and has **Colour** and **Status**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
 - **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away.
 
 ### Recording (DVR)
 
-- **Recording to the SD card** in 1080p with DJI's own recorder, the default. The clip shows the whole screen, with the status line and the menu. **Settings > Recording** also has our own recorder: *MP4 clean* (the picture alone) and *MP4 + HUD*. It takes over by itself if DJI's recorder fails. Without a card nothing is recorded.
+- **Recording to the SD card** in 1080p with DJI's own recorder. The clip shows the whole screen, with the status line and the menu. If DJI's recorder fails, our own takes over by itself and saves an MP4. There is nothing to set. Without a card nothing is recorded.
 - **Watching clips:** in DJI's album after you leave Analog, or on the PC: the app copies the last one.
 
 <details>
@@ -117,7 +117,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
 - **Recording:** DJI's recorder writes 1080p H.264 (MOV) at about 21 Mbit/s. In one clip on one pair of goggles about 2 % of the pictures were missing (2026-12-27). Our own recorder writes H.264 (MP4) at 12 Mbit/s and survives a crash with at most about 3 s lost, but it missed 6 % of the pictures, and 21 % with the menu open all the time. Both need an SD card and a session started from the goggles' own menu. Ours keeps 256 MiB free.
 - **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
-- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards. With **Recording** on *DJI*, `dji.media_server` stays on, because DJI's recorder is a part of it. That holds only for a session started from the goggles' own menu; one started from the PC cannot record at all, because the system keeps it off the SD card. Going back to *DJI* from one of the MP4 choices works from the next start of Analog on.
+- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards. In a session started from the goggles' own menu, `dji.media_server` stays on, because DJI's recorder is a part of it. One started from the PC cannot record at all, because the system keeps it off the SD card.
 
 Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
 

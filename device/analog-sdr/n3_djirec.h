@@ -22,7 +22,7 @@
 
 /* ---- DJI's interface. The service aborts on a wrong size, so the layout is pinned. ---- */
 enum { DR_OFF, DR_IDLE, DR_STARTING, DR_RECORDING, DR_STOPPING }; /* status of a recorder */
-enum { DR_E_BINDER = -1001, DR_E_ABSENT = -1004, DR_E_BUSY = -1005, DR_E_SPACE = -1006, DR_E_CARD = -1008 };
+enum { DR_E_BINDER = -1001, DR_E_ABSENT = -1004, DR_E_BUSY = -1005 };
 typedef struct {
     uint32_t mask, id, dev_index, file_type, status, reserved0;
     int64_t total_ms, clip_ms; /* all files of this recording, the current one */
@@ -319,7 +319,7 @@ static int dr_begin(void) {
         usleep(DR_STEP_US);
     if (rc) {
         fprintf(stderr, "DJI recorder: start refused: %d\n", rc);
-        return rc == DR_E_CARD ? DR_NO_CARD : rc == DR_E_SPACE ? DR_FULL : DR_FAILED;
+        return DR_FAILED; /* also when it does not like the card or the room, which are there: ours can still try */
     }
     /* Also after the user's stop: a stop between the two would be refused and the recording would begin. */
     for (from = now_us(); now_us() - from < DR_BEGIN_US && !dr.died; usleep(DR_STEP_US))
@@ -395,7 +395,7 @@ static int dr_record(void) {
     if (!access(NO_DJIREC_PATH, F_OK) || dr_is_su())
         return dr_finish(3, "error:not allowed");
     if (!dr_service_runs())
-        return dr_finish(3, "error:" DJIREC_OFF);
+        return dr_finish(3, "error:service off");
     if (dr_connect(DR_IDLE, &p))
         return dr.stop ? dr_finish(0, "stopped") : dr_finish(3, "error:no answer");
     if (dr_mark_take(1) <= 0)
@@ -410,7 +410,8 @@ static int dr_record(void) {
         return dr_finish(3, "error:no mark");
     }
     const char *state = NULL;
-    for (int stops = 0; !dr.stop && !state;) {
+    int gave_up = 0; /* DJI's side ended every file: our own recorder follows */
+    for (int stops = 0; !dr.stop && !state && !gave_up;) {
         const unsigned before = dr.starts;
         rec.path[0] = 0; /* the new file can have the name of the last one: another card, or that clip was deleted */
         rec.closed_ms = 0;
@@ -447,12 +448,14 @@ static int dr_record(void) {
         if (!dr.stop) {
             fprintf(stderr, "DJI recorder: stopped by itself, error %d\n", atomic_exchange(&dr.error, 0));
             if (++stops > DR_RESTARTS)
-                state = "error:stopped";
+                gave_up = 1;
             else
                 dr_say(0, "starting");
         }
     }
     dr_mark_drop();
+    if (gave_up)
+        return dr_finish(1, "error:stopped");
     return dr_finish(0, state ? state : rec.files ? "saved" : "stopped");
 }
 static void *dr_thread(void *arg) {

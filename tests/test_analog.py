@@ -179,18 +179,17 @@ def test_mixed_dvr_media_and_safe_pull(tmp_path):
     ok, dest, _ = ctl.pull_dvr_clip(local_dir=tmp_path)
     assert ok and dest != original and original.read_bytes() == b"keep"
     result.stdout = f"DISP=1\nrecording=1\ndvr_frames=522\ndvr_file={first}\nrecording=0\n"
-    assert ctl.set_dvr("start", "mp4-osd")[0]
-    assert "start mp4-osd" in ctl.dev.shell.call_args.args[0]
-    assert ctl.set_dvr("start", "dji")[0] and "echo 'start dji' >" in ctl.dev.shell.call_args.args[0]
+    assert ctl.set_dvr("start")[0]
+    assert "echo 'start' >" in ctl.dev.shell.call_args.args[0]
     assert not ctl.set_dvr("stop")[0]
-    assert not ctl.set_dvr("start", "bad;exit")[0]
+    assert not ctl.set_dvr("bad;exit")[0]
     st = ctl.query_analog_status(persist_armed=False)
     assert st["recording"] and st["dvr_file"] == first and st["dvr_frames"] == 522
     result.stdout = result.stdout.replace("DISP=1", "DISP=0")
     assert not ctl.query_analog_status(persist_armed=False)["recording"]
 
 
-def test_cli_dvr_format_and_clip(monkeypatch, tmp_path):
+def test_cli_dvr_start_and_clip(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
     from openn3display import cli
 
@@ -198,10 +197,8 @@ def test_cli_dvr_format_and_clip(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "AnalogController", ctor)
     monkeypatch.setattr(cli, "load_settings", MagicMock())
     ctor.return_value.set_dvr.return_value = (True, "OK")
-    assert cli.main(["analog-dvr", "start", "--format", "mp4-osd"]) == 0
-    ctor.return_value.set_dvr.assert_called_once_with("start", "mp4-osd")
-    assert cli.main(["analog-dvr", "start", "--format", "dji"]) == 0
-    ctor.return_value.set_dvr.assert_called_with("start", "dji")
+    assert cli.main(["analog-dvr", "start"]) == 0
+    ctor.return_value.set_dvr.assert_called_once_with("start")
     clip = "/data/local/tmp/odji/dvr/N3_0003.MP4"
     ctor.return_value.pull_dvr_clip.return_value = (True, tmp_path, "OK")
     assert cli.main(["analog-dvr", "pull", "--clip", clip, "--out-dir", str(tmp_path)]) == 0
