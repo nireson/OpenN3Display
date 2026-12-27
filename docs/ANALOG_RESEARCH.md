@@ -1166,7 +1166,7 @@ analog-n3 describes the same zero-IF mistake ("single-line dashed tears") for a 
 
 - The jumps sit at 0.002 ms and 0.305 ms of each millisecond, about 30 % of the ticks at each. The largest were 0.84 of the radius.
 - A jump is complete within a few samples. About half of it then ramps away in roughly 0.14 ms and the rest stays.
-- So the words at `0x731d1b24` do not control these jumps on our unit. What does is not known.
+- So the words at `0x731d1b24` do not control these jumps on our unit. What does was found later: §53.
 
 ### 27.7 What would fix it (PC simulation on the same captures)
 
@@ -3595,3 +3595,23 @@ Every picture of the three clips was checked by a script (12,441 pictures), and 
 **Open:** a smaller rest after a jump. It needs raw I/Q with the dashes in it, in DUAL, where they are most frequent.
 
 **The build:** `s2_sdr_daemon` `8b575a8c`, `n3_analog_disp` `98622c5e`; hooks and launcher as in §51. All 89 test files, 1,728 passed, 4 skipped (they need Linux). With these files the replay ran once more on goggles: speed 1.002, 1,043 of 1,043 pictures, and the radio started at 20 MHz on four antennas `[LIVE]`.
+
+## 53. The radio's quick DC correction, the likely cause of the short dashes (2026-12-26)
+
+**Not proven on the owner's goggles yet.** The change below is built and tested on the PC only.
+
+L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one that sets a new value every millisecond. The quick one leaves its correction out for the first 32 samples of each millisecond. At 15.36 MSPS that is 2.08 us, and the raw offset stays in the signal for that long. After it the new value is a small step.
+
+- This has the length and the clock of the short dashes in the clips (§52.4). It also fits the ones that `n3_iq_dc.h` leaves over: it works in blocks of 64 samples and cannot follow a pulse of 32.
+- §27.6 found that the switch in the calibration tables (`0x731d1b24`) does nothing here. On the N3 the program does not take it from there.
+- The word that does: L1C `0x710152c8`, stock `735df36e` = `bfi r3, lr, #29, #1`, which copies the switch into bit 29 of the receiver's descriptor. `735df36f` = `bfc r3, #29, #1` always clears that bit `[OFFLINE]` (both decoded with `objdump`).
+- Not measured by us yet: how large the offset is in those 32 samples, and how much of it the change takes away.
+
+**What the code does.** `n3_lk_load` and the shell path in `s2_rf_switch.sh` read the word before the radio starts, change it only when it is stock, and read it back. It is radio RAM, gone at the next radio reset. Opt-out for comparisons: an empty file `/data/local/tmp/odji/no_quick_dc_off`, made before Analog starts.
+
+**Open, needs goggles and a transmitter:**
+
+1. The log must say `quick DC correction off`. We have no copy of L1C, so the stock word is first checked there.
+2. The same bright still scene with and without the opt-out file, DUAL and QUAD, 10 and 20 MHz: dashes per picture.
+3. §27.6 saw jumps at two times of the millisecond, 0.3 ms apart. Whether both go is not known.
+4. Range: without the quick correction the slow one alone must hold the offset, also right after a gain step and when warm.

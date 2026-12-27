@@ -374,3 +374,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] A recording from the menu without the cable: `lost=` under 2 % of `submitted=` (it was 19 to 21 %), and the live picture as before (`behind_rows=0`, `rtdrop=0`), also with the menu open.
    - [ ] A cold start and an update from v0.6.3 with a saved `rf_bw=4`: both run `QUAD4R` at 20 MHz.
    - [ ] **Range:** 20 against 10 MHz with QUAD at the same weak spot.
+16. **Quick DC correction off** (ANALOG_RESEARCH §53), the likely cause of the short dashes. Off by default since 2026-12-26; the file `no_quick_dc_off` in `/data/local/tmp/odji/`, made before a start, leaves it on.
+   - [ ] `rf-switch.log` says `quick DC correction off` (this checks the stock word for the first time).
+   - [ ] The same bright still scene with and without the file, DUAL and QUAD, 10 and 20 MHz: dashes per picture.
+   - [ ] The start still succeeds, `holes` and `fps` as before, also after gain steps and at a weak spot.

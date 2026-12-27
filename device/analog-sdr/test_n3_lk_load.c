@@ -188,6 +188,7 @@ static void reset(void)
     *cell(0x73029d94u) = 0x09122217u; *cell(0x73029db0u) = 0x7320d040u;
     *cell(LK_SEIZE) = LK_SEIZE_STOCK; *cell(LK_SEIZE + 4u) = 0x0fc5f0b5u;
     *cell(LK_QUAD_TRAMP) = LK_QUAD_STOCK; *cell(LK_QUAD_TRAMP + 4u) = 0xf2c04cfdu; *cell(LK_QUAD_TRAMP + 8u) = 0x47600c02u;
+    *cell(LK_QUICK_DC) = LK_QUICK_DC_STOCK;
     *cell(0x70003bc4u) = 0xbf30ff2bu; *cell(0x70003bc8u) = 0x0000e7fdu;
     *cell(0x6110bcc8u) = 0x01010101u; *cell(0x6110bcccu) = 0x44010101u; *cell(0x6110bcd0u) = 0x55550101u;
     memset(&J, 0, sizeof(J));
@@ -222,6 +223,7 @@ static void check_patched(void)
     for (uint32_t i = 0; i < LK_QUAD_WORDS; i++) CHECK(rd(LK_QUAD_STUB + 4u * i) == LK_QUAD_BODY[i]);
     CHECK(rd(LK_QUAD_FLAG) == 0u);   /* 4R stays off until the AP hook asks for it */
     CHECK(rd(0x7305b41cu) == 0xf2484760u && rd(0x7305b420u) == 0xf2c70c41u && rd(0x7305b424u) == 0x47603c06u);
+    CHECK(rd(0x710152c8u) == 0x735df36fu);
     CHECK(rd(0x70003bc4u) == 0xf06aff2bu && rd(0x70003bc8u) == 0x0000bc9bu);
     /* Only the seven table bytes changed; their neighbours kept their value. */
     CHECK(rd(0x6110bcc8u) == 0x06065701u && rd(0x6110bcccu) == 0x44060606u && rd(0x6110bcd0u) == 0x55550606u);
@@ -312,6 +314,14 @@ static void test_prechecks(void)
     CHECK(strstr(D.log, "4R request word") != NULL);
     reset(); J.no_quad4r = 1;
     CHECK(run() == LK_OK && rd(LK_QUAD_TRAMP) == LK_QUAD_STOCK && rd(0x73068040u) == 0u);
+    /* Quick DC correction: another word there is left alone, and so is the stock word with the opt-out. A word that
+     * does not read back ends this loader: the radio must not start with half known code. */
+    reset(); *cell(LK_QUICK_DC) = 5u;
+    CHECK(run() == LK_OK && D.booted && rd(LK_QUICK_DC) == 5u && strstr(D.log, "quick DC correction left on"));
+    reset(); J.no_quick_dc_off = 1;
+    CHECK(run() == LK_OK && D.booted && rd(LK_QUICK_DC) == LK_QUICK_DC_STOCK && !strstr(D.log, "quick DC correction off"));
+    reset(); D.flip = LK_QUICK_DC;
+    CHECK(run() == LK_E_READBACK && !D.booted);
     reset(); *cell(0x70003bc8u) = 5u;
     CHECK(run() == LK_OK && rd(0x70003bc4u) == 0xbf30ff2bu && rd(0x7006e500u) == 0u && strstr(D.log, "AP fallback"));
     reset(); J.cp_hook.len = 0;
