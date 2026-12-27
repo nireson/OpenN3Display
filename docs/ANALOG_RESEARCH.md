@@ -3722,4 +3722,12 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **DUAL is worse than QUAD** at 20 MHz in one of two starts, and has no picture at 10 MHz, both after QUAD and as the first choice of a start. Right after the second time QUAD locked at once, so the transmitter was on. The radio lost no data. The snow shows slowly rolling light and dark bands, so the signal is there and the line sync is not found.
 - **Likely cause** `[ASSUMPTION]`: the 10 MHz filter cuts the sync pulses at the edge of the channel (§42.4 has the same effect with a transmitter that sits low).
 - **Against v0.6.3**, the same place at -64 dB, 10 MHz, 25 s each, one start per version from the PC without DJI's UI: 0599478 DUAL 22 %, QUAD 51 %; v0.6.3 DUAL 0 %, QUAD 0 %, no picture at any time. So DUAL is not worse than in the release. In that start v0.6.3's QUAD had fallen back to one antenna (`ring rate still wrong after 2 retunes`), so it is no fair test of its QUAD.
+
+### 54.6 From a weak signal to right in front of the goggles: no white-out (2026-12-27)
+
+`[LIVE]` Issue 59 describes a picture that fills with white when a drone comes back from a weak corner. Repeated without flying: QUAD at 20 MHz, 0599478, the transmitter at the far spot (-55 to -67 dB, sync 62 to 99 %), then carried to the goggles.
+
+- The level went from -62 to -26 dB between two readings about a second apart, before the camera moved, and to -20 dB when the transmitter was carried over. The receiver took its gain down from step 12 to 1.
+- 280 pictures, two about every second for 137 s: at most 8 % of a picture near full white, all of it windows and lamps; sync 100 % from the jump to the end, no field lost.
+- **Limits:** a flash shorter than about a second can fall between the pictures. v0.6.3 was not tried the same way, so this does not show that the reporter's fault was there before and is gone now. One transmitter.
 - One place, one transmitter, one unit.
