@@ -3687,3 +3687,14 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **The open menu costs pictures `[LIVE]`:** while it is open, whole pictures are drawn (13 to 15 ms each, that core 63 to 69 % busy) instead of rows ahead of the scan, and DJI's recorder loses up to a quarter of the pictures. The live picture then showed 55 to 60 a second. With the menu closed (0069) no loss was seen.
 - **DJI's own recording in O4 after Analog** worked: 0073, 21 s, 30 a second.
 - **Not tested:** a recording without a card, the backup taking over.
+
+### 54.3 Flights with this build, and why DJI's recorder then made 30 pictures a second (2026-12-27)
+
+`[LIVE]` 0599478, the owner flew indoors, four clips (0074 QUAD and 0075 DUAL at 20 MHz, 0076 QUAD and 0077 DUAL at 10 MHz), signal -20 to about -45 dB.
+
+- **Live picture:** about 60 shown a second, sync 100 % in every report, no late rows. No white-out in the clips, also in front of bright windows.
+- **Short dashes** (a dark run in one line that is gone in the next pictures): 4 in the 5,431 pictures of these clips, none of them a dash of the radio when looked at. The clips of 2026-12-26, without the fix, have 23 in 12,441; three of those pictures were looked at, and two show plain dashes on the walls. The recorders and rates differ, so this is a comparison by eye with a count, not a measured ratio.
+- **Not seen:** a really weak signal, so 20 against 10 MHz there stays open.
+- **All four clips have 30 pictures a second.** The speed is right (0074 was left alone because its times were right already).
+- **Cause, from DJI's log:** at 11:20:04.595 the owner's O4 air unit linked, in standby, with 30 pictures a second. `dji_media_server` then set its screen source to "drop frame type 1", which leaves out every second picture, and the rate to 60. The write-back rate went from 60.0 to 30.0 at that moment and stayed there, through every later UI start and Analog session, until the log was read at 11:41. After a power-on without a drone it was 60.0.
+- **Who is hit:** whoever had an O4 drone linked at 30 pictures a second and then starts Analog without a restart of the goggles. Other rates of the drone were not seen. **No fix is built.** Restarting the goggles is expected to help, since the service forgets the setting `[ASSUMPTION]`.
