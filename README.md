@@ -52,7 +52,7 @@ It only receives: transmitting is blocked in software. **PC Display Streaming** 
 ### Analog FPV in 3 steps
 
 1. **Download** `OpenN3Display-Portable-Windows-x64.zip` from [Releases](https://github.com/nitinbngowda/OpenN3Display/releases) and unzip it anywhere. Python, FFmpeg and ADB are not needed, and the app updates itself with signed releases.
-2. **Connect** the goggles (firmware `01.00.0900`, battery at 40 % or more) with USB-C, open `OpenN3Display.exe`, then on the **Analog** page click **Install Analog**. Restart the goggles when asked.
+2. **Connect** the goggles (firmware `01.00.0900`, battery at 40 % or more) with USB-C, open `OpenN3Display.exe`, then on the **Analog** page click **Install Analog**. Restart the goggles when asked, with the cable out.
 3. **Unplug and fly.** On the goggles, open **Settings > Analog**, press OK for the tile menu, and pick your channel or use **Find channel**.
 
 <details>
@@ -193,7 +193,7 @@ The radio path is Analog, the PC path is streaming. Only one of them runs at a t
 
 1. Click **Update app** in the bar at the top of the app. No bar? Click **Check for updates** on the **Device** page. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
 2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
-3. Restart the goggles when asked. The app checks that Analog came back.
+3. Restart the goggles when asked: unplug the cable, switch them off and on, plug the cable back in. The app checks that Analog came back.
 
 PC streaming needs no update step: its receiver is copied again at each start.
 

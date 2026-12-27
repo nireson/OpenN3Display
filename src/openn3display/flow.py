@@ -410,7 +410,8 @@ def _restart_view(m: Model) -> View:
         "Restart your goggles",
         "Recording to the SD card only works after this restart. It also checks that Analog starts by itself.",
         step=3,
-        numbers=("Switch the goggles off, then on again.", "Leave the USB cable plugged in."),
+        # With the cable in, "off" is a restart into charging mode, which can cost the goggles Analog.
+        numbers=("Unplug the USB cable.", "Switch the goggles off, then on again.", "Plug the cable back in."),
         rows=(
             Row(
                 "warn" if m.restart_slow else "now",

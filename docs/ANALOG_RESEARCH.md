@@ -906,6 +906,15 @@ Live on boot 316 (power cycle by hand, supervisor as `start_dji_system`, starts 
 - d2 restored the stock radio twice in a row. `stop_daemons` sends `set-mode digital`, so the daemon can start a restore that the launcher then repeats. The radio switch lock keeps them apart and `dji_glasses` was already stopped, so it costs about 4 s. Not changed here.
 - Not tried on hardware: the fallback after 60 s, the 5D joystick by hand in d1 (the guard acknowledgement was checked, no button was pressed), and the app's Stop button (the CLI calls the same function).
 
+### 22.8 The trigger is cleared twice (2026-12-27)
+
+- **Seen:** after a fresh 0.7.0 install the goggles were switched off and on at once with the USB cable in. They came up without ADB and without the Analog menu, and the app kept waiting. `[LIVE]`
+- **What the logs show:** boot 410 ended with `reboot,sysmode`. Boot 411, by all signs the charging-mode start, ended within about 10 s of that: its `kmsg.log` is empty and nothing of `persist.sh` reached the flash. Boot 412 logged `load cmd size failed, not saved upgrade test cmd`. A stored charging-mode start (boot 407) reached `load_cmd` 5.0 s after the kernel start, normal ones after about 8.6 s. `[LIVE]`
+- **Cause, read from the binary:** `load_saved_cmd` deletes the tag and the block, then starts the command with `system("... &")`. When `upgrade_test` exits it deletes both again. The second delete removes what `persist.sh` has just written. In the stored `persist.log` files every start with the v0.6.2 script wrote the trigger twice, one or two seconds apart. A start that ended in between lost it.
+- **Fix:** `persist.sh` looks every 0.1 s for the first 3 s, then every second as before, and syncs only the two trigger files. The install screen asks to unplug the cable before the restart, because without the cable there is no charging-mode start.
+- **Checked:** the model of a start in `test_device_and_mod.py` with the second delete fails with the old script and passes with the new one `[OFFLINE]`. The same part of the script, run on the goggles in a scratch folder with a made-up delete, had the trigger back within 0.2 s in three of three runs.
+- **Not checked:** a real quick off and on with the cable in and the new script. A gap of about 0.2 s stays; **Repair** in the app brings Analog back.
+
 ## 23. Sibling findings: DSP toolkit and analog-n3 (2026-12-15)
 
 Reading and PC-side tests only. Nothing in this section has been built into OpenN3Display or run on our goggles.
