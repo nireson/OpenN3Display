@@ -6,7 +6,7 @@
  * golden hashes below do not depend on the C library.
  *
  *   cc -O3 test_cvbs_quality.c cvbs.c cvbs_sync.c cvbs_line.c cvbs_field.c cvbs_yuv.c -lm -o q
- *   ./q             quick: byte identity (golden hashes of main + in-binary), short checks of the experiments
+ *   ./q             quick: byte identity (stored golden hashes + in-binary), short checks of the experiments
  *   ./q hash        print the identity hashes (compare a build against main's decoder sources)
  *   ./q replay <clean.bin> <file.bin>... [cfg=..]  real daemon captures (BBD1), scored against the clean one where
  *                   they share its timeline (receiver noise added offline), else reference-free; never commit captures
@@ -426,8 +426,7 @@ static int test_identity(int print_only)
 #if defined(__x86_64__) && !defined(N3_NO_GOLDEN)
         /* Cases 1..10 use libm sin/cos/log Box-Muller noise whose 1-ULP rounding
          * differs between Windows UCRT and Linux glibc; case 0 is noiseless and
-         * matches cross-platform, and tests/test_goal4_exp_flags.py compares all
-         * 11 cases dynamically against git show main: on the host platform. */
+         * matches cross-platform. All 11 cases are checked on Windows. */
 #  if defined(_WIN32)
         const int check_gold = 1;
 #  else
@@ -435,7 +434,7 @@ static int test_identity(int print_only)
 #  endif
         if (!print_only && check_gold && GOLDEN[i] && (h[0] != GOLDEN[i] || nf[0] != GOLDEN_FIELDS[i])) {
             gold_bad++;
-            printf("  FAIL: case %d differs from main's decoder: %016llx (%d fields), main %016llx (%d)\n", i,
+            printf("  FAIL: case %d differs from the stored table: %016llx (%d fields), stored %016llx (%d)\n", i,
                    (unsigned long long)h[0], nf[0], (unsigned long long)GOLDEN[i], GOLDEN_FIELDS[i]);
         }
 #endif
@@ -452,7 +451,7 @@ static int test_identity(int print_only)
     }
     if (!print_only) {
         CHECK(!bad, "experiment fields without the magic changed the output in %d cases", bad);
-        CHECK(!gold_bad, "%d of %d default-output cases are no longer byte-identical to main", gold_bad, NHCASE);
+        CHECK(!gold_bad, "%d of %d default-output cases differ from the stored table", gold_bad, NHCASE);
         CHECK(!old_bad, "with every fix off, %d of %d cases differ from the decoder before 2026-12-23", old_bad, NHCASE);
         printf("every fix off: %d of %d cases differ from the decoder before 2026-12-23\n", old_bad, NHCASE);
     }

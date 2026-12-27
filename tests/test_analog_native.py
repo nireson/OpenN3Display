@@ -216,7 +216,7 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     if suite == "cvbs":
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
-    elif suite == "cvbs_quality":  # default output byte-identical to main (golden hashes); weak_adapt / chroma_smooth
+    elif suite == "cvbs_quality":  # default output matches the stored tables (golden hashes); weak_adapt / chroma_smooth
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs_quality", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
     elif suite == "lk_load":

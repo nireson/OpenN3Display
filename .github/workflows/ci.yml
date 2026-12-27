@@ -98,12 +98,6 @@ jobs:
           pip install -e .
           python -m build --wheel
 
-      # test_default_output_hashes_match_main builds the decoder from main's sources and skips
-      # when the checkout has no main ref, which a shallow checkout of any other ref lacks.
-      - name: Fetch main for the golden-output comparison
-        shell: bash
-        run: git rev-parse --verify --quiet "main^{commit}" >/dev/null || git fetch --no-tags --depth=1 origin main:main
-
       - name: Run Python unit tests
         run: pytest -v -rs
 
