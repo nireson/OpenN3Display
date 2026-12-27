@@ -7,9 +7,9 @@
 #include <string.h>
 
 typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
-/* MORE holds the three groups PICTURE, FILTERS and RECEIVER. */
+/* MORE holds the groups PICTURE and FILTERS, and what the receiver runs with. */
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
-               MP_RECEIVER, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
+               MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
                SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
@@ -47,21 +47,21 @@ typedef struct {
 #define MENU_RF_BW_DEFAULT 5
 /* What a tile does: a setting (menu_setting_t), or one of these. */
 enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
-       TILE_FILTERS, TILE_RECEIVER, TILE_BACK, TILE_STAY, TILE_YES, TILE_NONE = 0xFF };
+       TILE_FILTERS, TILE_BACK, TILE_STAY, TILE_YES, TILE_NONE = 0xFF };
 /* The pages of tiles: rows of one or two. */
 #define MENU_MAX_ROWS 5
 typedef uint8_t menu_row_t[2];
 static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
-                                          { SET_ASPECT, TILE_NONE },
+                                          { SET_ASPECT, SET_STATUS_LINE },
                                           { TILE_MORE, TILE_LEAVE } };
-static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { TILE_RECEIVER, TILE_NONE },
-                                          { SET_SATURATION, SET_STATUS_LINE }, { TILE_BACK, TILE_NONE } };
+/* Bandwidth has a row to itself: its long texts need the width. */
+static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { SET_ANTENNA, TILE_NONE },
+                                          { SET_RF_BW, TILE_NONE }, { TILE_BACK, TILE_NONE } };
 static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
-                                             { SET_BW, SET_STANDARD }, { TILE_BACK, TILE_NONE } };
+                                             { SET_SATURATION, SET_AUTOLEVEL }, { SET_BW, SET_STANDARD },
+                                             { TILE_BACK, SET_VSIGN } };
 static const menu_row_t k_page_filters[] = { { SET_DESPIKE, SET_MONO_COMB }, { SET_CHROMA_SMOOTH, SET_WEAK_ADAPT },
                                              { TILE_BACK, TILE_NONE } };
-static const menu_row_t k_page_receiver[] = { { SET_ANTENNA, SET_AUTOLEVEL }, { SET_RF_BW, TILE_NONE },
-                                              { TILE_BACK, SET_VSIGN } };
 static const menu_row_t k_page_ask[] = { { TILE_STAY, TILE_YES } };
 static const menu_row_t k_page_nostick[] = { { TILE_RECORD, TILE_NONE } };
 
@@ -73,7 +73,6 @@ static const menu_row_t *menu_page_rows(menu_page_t page, int *rows)
     case MP_MORE: return MENU_PAGE(k_page_more);
     case MP_PICTURE: return MENU_PAGE(k_page_picture);
     case MP_FILTERS: return MENU_PAGE(k_page_filters);
-    case MP_RECEIVER: return MENU_PAGE(k_page_receiver);
     case MP_ASK_SCAN: case MP_ASK_LEAVE: return MENU_PAGE(k_page_ask);
     case MP_NOSTICK: return MENU_PAGE(k_page_nostick);
     default: *rows = 0; return NULL;
@@ -111,7 +110,6 @@ static menu_page_t menu_parent(menu_page_t page, int *tile)
     case MP_ASK_LEAVE: *tile = TILE_LEAVE; return MP_MAIN;
     case MP_PICTURE: *tile = TILE_PICTURE; return MP_MORE;
     case MP_FILTERS: *tile = TILE_FILTERS; return MP_MORE;
-    case MP_RECEIVER: *tile = TILE_RECEIVER; return MP_MORE;
     default: *tile = TILE_NONE; return MP_CLOSED;
     }
 }
@@ -358,7 +356,6 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
     case TILE_LEAVE: menu_open(m, MP_ASK_LEAVE); break;
     case TILE_PICTURE: menu_open(m, MP_PICTURE); break;
     case TILE_FILTERS: menu_open(m, MP_FILTERS); break;
-    case TILE_RECEIVER: menu_open(m, MP_RECEIVER); break;
     case TILE_BACK: case TILE_STAY: return menu_back(m);
     case TILE_YES:
         a.act = m->page == MP_ASK_SCAN ? ACT_SCAN : ACT_LEAVE;

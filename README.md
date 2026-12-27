@@ -81,8 +81,8 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 ### Receiver
 
-- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Receiver > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too (new since v0.6.3).
-- **10 or 20 MHz bandwidth**, chosen under **Settings > Receiver > Bandwidth** in the goggles menu. 20 MHz is the default (new since v0.6.3, also after an update) and runs on the antennas you selected. A change takes effect at the next start (the tile shows "10 MHz next start" until then).
+- **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too (new since v0.6.3).
+- **10 or 20 MHz bandwidth**, chosen under **Settings > Bandwidth** in the goggles menu. 20 MHz is the default (new since v0.6.3, also after an update) and runs on the antennas you selected. A change takes effect at the next start (the tile shows "10 MHz next start" until then).
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
 - **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
 
@@ -90,12 +90,12 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 - **Motion-adaptive deinterlacing** by default, so there is no stale field on motion.
 - **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. The four filters are under **Settings > Filters**: **Streak filter**, **Mono comb** and **Weak-signal adapt** are on by default, **Chroma smooth** can be turned on.
-- **Picture controls** under **Settings > Picture**: brightness, contrast, sharpness, gamma, black and white, and video system. **Shape** switches between 16:9 and 4:3.
+- **Picture controls** under **Settings > Picture**: brightness, contrast, sharpness, gamma, color, auto level, black and white, video system, and NTSC V-sign. **Shape** switches between 16:9 and 4:3.
 
 ### Goggles menu and HUD
 
 - **A simple HUD in the Barlow font**, drawn at the display's full 1920×1080 with its own icons. Bottom right: signal bars with dB and a trend arrow, the goggles' battery in percent, and the recording time. Bottom left: a drawing of the goggles with the antennas in use lit, live, then the antenna mode, frequency and bandwidth; the texts hide after 6 s and come back when the menu opens, the channel or antenna changes, or the signal gets weak. A weak signal turns the bars and dB amber; without a signal the corner reads **No signal** and a card asks whether the drone is on and on the right frequency. In 4:3 both corners stack in the black side bars.
-- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Settings** and **Analog** (to leave). **Settings** opens **Picture**, **Filters** and **Receiver** (antenna, auto level, bandwidth, NTSC V-sign), and has **Colour** and **Status**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
+- **A menu of tiles** at the top left. The first page has **Channel**, **Record**, **Find channel**, **Shape**, **Status** (the corners on or off), **Settings** and **Analog** (to leave). **Settings** opens **Picture** and **Filters**, and has **Antenna** and **Bandwidth**; a helper line under these tiles says what the selected one does. **Channel** opens a grid of all 40 channels, where a dot marks the ones that stood out in the last search.
 - **Controls:** OK opens the tile menu, the joystick moves between tiles, OK on a setting steps to its next value, Back goes up one page, and holding Back for 1.2 s leaves Analog. A push of the joystick while the menu is closed opens the channel grid straight away.
 
 ### Recording (DVR)
@@ -109,7 +109,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 <br>
 
 - **Radio:** the Sparrow2 changes are in RAM only and disappear at power-off. At 10 MHz (15.36 MSPS) the radio's CP core combines all four antennas coherently (maximum-ratio combining) and streams 8-bit I/Q to the goggles. There, a NEON thread on the A55 cores runs an FM detector that follows the radio's changing DC offset (`sdr/n3_iq_dc.h`). DUAL, AUTO, ANT2 and ANT3 stay selectable and use the same detector. The older 9-tap 6 MHz IF filter with click blanker remains as a fallback.
-- **20 MHz:** the default, and no longer experimental. **Settings > Receiver > Bandwidth** on the goggles goes back to 10 MHz. Which of the two reaches further is not measured. It runs on the selected antennas (Quad: all four, live at 60 fps on 2026-12-24 with an option file that is no longer needed): 30.72 MSPS is averaged in pairs down to 15.36 MSPS and decoded by the detector with DC tracking.
+- **20 MHz:** the default, and no longer experimental. **Settings > Bandwidth** on the goggles goes back to 10 MHz. Which of the two reaches further is not measured. It runs on the selected antennas (Quad: all four, live at 60 fps on 2026-12-24 with an option file that is no longer needed): 30.72 MSPS is averaged in pairs down to 15.36 MSPS and decoded by the detector with DC tracking.
 - **Latency:** in v0.6.3 the I/Q demodulator moved to its own core, which brought the goggles to 59.8–60.2 fps with 8.3–12.4 ms capture-to-display time and 40–50 ms glass-to-glass (240 fps camera). Details in the [changelog](CHANGELOG.md).
 - **Rows ahead of the scan** (new since v0.6.3): each row of the picture is drawn just before the LCD reads it, instead of waiting for the whole picture. The LCD stays at its 60 Hz. There is nothing to switch on. Run on one pair of goggles with one NTSC camera, never with PAL. How it works, and what is not tested: [ANALOG_LCD_TIMING.md](docs/ANALOG_LCD_TIMING.md).
 - **Dashed lines:** a DC tracker in the radio hook removes most of them. It is on by default since 16 December 2026. To turn it off, create `/data/local/tmp/odji/no_dcfit` on the goggles. Not tested yet: PAL, a start after a power-on, and an O4 link afterwards ([§33.7](docs/ANALOG_RESEARCH.md#337-the-tracker-ships-and-is-on-by-default-2026-12-16)).

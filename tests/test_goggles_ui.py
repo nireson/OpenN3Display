@@ -290,7 +290,13 @@ def test_picture_tile_counts_the_video_system() -> None:
     """Review, 2026-12-20: NTSC or PAL picked on the Picture page still read "As it comes"."""
     now = _function(_source("n3_analog_disp.c"), "ui_now")
     adjusted = now[now.index(".picture_adjusted ="):]
-    assert "ic->std_mode" in adjusted[:adjusted.index(",\n")]
+    adjusted = adjusted[:adjusted.index(",\n")]
+    # Colour, Auto level and NTSC V-sign are on that page since 2026-12-27; their defaults are not a change.
+    for part in ("ic->std_mode", "ic->saturation != 100", "ic->auto_level", "!ic->vsign_pos"):
+        assert part in adjusted, part
+    start = _source("n3_analog_disp.c")
+    for default in ("ic->saturation = 100;", "ic->auto_level = 0;", "ic->vsign_pos = 1;"):
+        assert default in start, default
 
 
 def test_drawing_header_has_no_unused_constants() -> None:

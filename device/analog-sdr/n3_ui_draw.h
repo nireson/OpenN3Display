@@ -398,7 +398,6 @@ static const char *ui_help(int tile, const char *value)
     switch (tile) {
     case TILE_PICTURE: return "Brightness, contrast and more";
     case TILE_FILTERS: return "Clean up a noisy picture";
-    case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
     case TILE_BACK: return "Back to More";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
@@ -466,7 +465,7 @@ static const char *const ui_tile_labels[] = {
     [SET_WEAK_ADAPT] = "Weak-signal adapt",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
     [TILE_FIND] = "Find channel", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
-    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
+    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",
 };
 
 /* A tile of a page by what it does. Icons on the first page only. */
@@ -496,7 +495,6 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
         snprintf(text, sizeof text, "%d of 4 on", v->filters_on);
         value = v->filters_on >= 4 ? "All on" : text;
         break;
-    case TILE_RECEIVER: value = v->value[SET_ANTENNA]; break;
     case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
     default: break;
     }
@@ -518,7 +516,7 @@ static void ui_help_tile(ui_list *l, int y, const char *s)
     ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, UI_KEY);
 }
 
-/* The first page, More and the three groups. */
+/* The first page, More and its two groups. */
 static void ui_tile_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
@@ -834,7 +832,7 @@ static void ui_draw(ui_list *l, const ui_view *v)
             ui_info_tile(l, title, v->mhz ? line : "Is your drone on?", NULL);
         }
         break;
-    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
+    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
     case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
     case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
