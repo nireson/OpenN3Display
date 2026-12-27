@@ -3697,7 +3697,7 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **Not seen:** a really weak signal, so 20 against 10 MHz there stays open.
 - **All four clips have 30 pictures a second.** The speed is right (0074 was left alone because its times were right already).
 - **Cause, from DJI's log:** at 11:20:04.595 the owner's O4 air unit linked, in standby, with 30 pictures a second. `dji_media_server` then set its screen source to "drop frame type 1", which leaves out every second picture, and the rate to 60. The write-back rate went from 60.0 to 30.0 at that moment and stayed there, through every later UI start and Analog session, until the log was read at 11:41. After a power-on without a drone it was 60.0.
-- **Who is hit:** whoever had an O4 drone linked at 30 pictures a second and then starts Analog without a restart of the goggles. Other rates of the drone were not seen. **No fix is built** (owner's decision, 2026-12-27: a known limit for the release text). Restarting the goggles is expected to help, since the service forgets the setting `[ASSUMPTION]`.
+- **Who is hit:** whoever had an O4 drone linked at 30 pictures a second and then starts Analog without a restart of the goggles. Other rates of the drone were not seen. **No fix is built** (owner's decision, 2026-12-27: a known limit for the release text). Restarting the goggles helps `[LIVE]`: after a power-on without a drone DJI_0078 has 59.6 pictures a second (§54.6).
 
 ### 54.4 After an O4 drone the LCD runs at 59.94 Hz, and rows ahead of the scan stayed off (2026-12-27)
 
@@ -3729,5 +3729,7 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 
 - The level went from -62 to -26 dB between two readings about a second apart, before the camera moved, and to -20 dB when the transmitter was carried over. The receiver took its gain down from step 12 to 1.
 - 280 pictures, two about every second for 137 s: at most 8 % of a picture near full white, all of it windows and lamps; sync 100 % from the jump to the end, no field lost.
-- **Limits:** a flash shorter than about a second can fall between the pictures. v0.6.3 was not tried the same way, so this does not show that the reporter's fault was there before and is gone now. One transmitter.
+- **Again as a video:** started from the goggles' menu without the cable, QUAD at 10 MHz, DJI's recorder, 138 s with 8,241 pictures (59.6 a second), from -20 dB to about -60 dB (-64 at the lowest) and back to -20 dB within about 20 s. Every picture was measured: at most 21 % at full white, a bright wall next to the goggles; none over 30 %, none flat. The largest changes from one picture to the next were looked at: windows, sun and the camera's exposure.
+- **The same session, after a restart of the goggles without a drone:** the LCD ran at 60 Hz, 9,553 pictures were drawn ahead of the scan, none with late rows, none overtaken by the LCD; whole pictures only at the start and in 17 reports of the menu.
+- **Limits:** in the first run a flash shorter than about a second can fall between the pictures, in the video it cannot. v0.6.3 was not tried the same way, so this does not show that the reporter's fault was there before and is gone now. One transmitter.
 - One place, one transmitter, one unit.

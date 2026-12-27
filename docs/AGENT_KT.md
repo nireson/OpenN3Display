@@ -351,7 +351,8 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [x] (2026-12-26) **The thread's start and stop:** menu, another channel and back, transmitter off for 7 s and 69 s: the picture always came back, no stop (ANALOG_RESEARCH §50).
    - [ ] The same with a recording, in a session from the menu **without the USB cable** (it hands the SD card to the PC), and with a picture that breaks up.
    - [x] (2026-12-27, LCD59_2, started from the PC) **LCD at 59.94 Hz** (after an O4 drone was linked in the same power-on; ANALOG_RESEARCH §54.4): the log says `the LCD runs at 59.94 Hz`, then `rows=ahead` with `rows_late=0`.
-   - [ ] The same from the goggles' menu, and after a restart without a drone: 60 Hz, `rows=ahead`.
+   - [x] (2026-12-27, from the goggles' menu, 0599478) After a restart without a drone: 60 Hz, `rows=ahead`, 0 late in 9,553 pictures.
+   - [ ] 59.94 Hz from the goggles' menu with the fix installed.
    - [x] (2026-12-27) **DUAL at 10 MHz on about -64 dB** has no or hardly any picture (§54.5); v0.6.3 has none either.
    - [x] (2026-12-26) **Rows overtaken by the LCD:** one refresh in 4 sessions (76 to 534 rows). A write to the log on `/data` held the push up; since then the log goes through a pipe (`n3_log_pipe.h`, ANALOG_RESEARCH §51). On goggles, with other writes to `/data`: longest push 1.95 ms before, 0.15 ms after.
    - [ ] **Is it gone?** Look at `behind_rows=` and `slow_us=` in every later session. One of the four was different (`close=0`, the decoder's rows late while DJI's UI attached), its cause is open. When no more is seen, take the bench file `log_direct` out.
