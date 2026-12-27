@@ -3708,6 +3708,7 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **Effect:** pictures were complete and none was lost, but each waited for the next refresh as before the change of 2026-12-26. Whoever used an O4 drone before Analog got no benefit from it, without any message.
 - **Fix:** the renderer knows both of DJI's timings and takes the one that the VSYNCs show (`scan_lcds`, `scan_lcd_follow()`). It writes nothing to the LCD. `[OFFLINE]` Eight more cases in the simulator (NTSC in four phases, 60 Hz camera, PAL, slow strips, real pictures) and the thread at both rates.
 - `[LIVE]` With the fix (LCD59_2, files only in `/data` for that run, QUAD at 10 MHz, -61 dB, the LCD still at 59.94 Hz): `the LCD runs at 59.94 Hz`, then rows ahead in 49 of 51 reports, the first two being the start. 2,400 pictures in 40 s, none with late rows, none shown twice, the clock never lost, core 65 %. From the end of a field to the VSYNC that shows it -1.8 ms, against 6 to 15 ms in the sessions of §54.5 without the fix. One start, 40 s measured; the installed build does not have the fix yet.
+- `[LIVE]` The same from the goggles' own menu with the fix installed (FINAL2, QUAD at 20 MHz, the O4 drone linked earlier in the same power-on): rows ahead in every report after the start until our menu was opened, 3,135 pictures, none with late rows, 60 a second, sync 100 %.
 
 ### 54.5 A very weak signal: 10 against 20 MHz, QUAD against DUAL (2026-12-27)
 
