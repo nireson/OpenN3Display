@@ -4,7 +4,7 @@
 How Analog keeps its delay short, why, the limits, and what was measured. One Goggles N3 (`e3t_zv300`, firmware `01.00.0900`),
 NTSC cameras, 20 to 26 December 2026, unless a line says otherwise. **Live PAL video was never tested.**
 
-**There is no Low Latency Mode, and nothing changes the LCD's timing.** The LCD runs at DJI's 60 Hz from start to end, and each row is drawn just before the LCD reads it. `[LIVE]` on 2026-12-26, one unit and one NTSC
+**There is no Low Latency Mode, and nothing of ours changes the LCD's timing.** The LCD runs as DJI set it, at 60 or 59.94 Hz ([the two](#lcd-facts-for-further-work)), and each row is drawn just before the LCD reads it. `[LIVE]` on 2026-12-26, one unit and one NTSC
 camera: near, at -59 dB, and on a film of a turning camera (ANALOG_RESEARCH §49). A picture that breaks up, the menu, clips and recording are still open. The build without the code that changed the LCD's timing passed near on the same day, 5 minutes (§50); weak signal and film were with the build before it.
 
 What came before it was never in a release: the LCD set to the camera's 59.94 Hz, with the modes Standard and Ultra, early rows and `fast_lock`. It was taken out on 2026-12-26 ([why](#removed-the-lcd-in-step-with-the-camera)). The full text about it is in the history of this file, commit `c073040`.
@@ -31,14 +31,15 @@ drawn in it, and each block of 16 rows is drawn when the receiver has decoded it
 
 - **Which picture** (`n3_scan.h`): at most one new one a refresh, always the oldest newer one. It goes out only if all its rows will be in time, judged by how the fields before it came in
   (`need_us`). Otherwise the last picture is shown for one more refresh.
-- **Two clocks:** an NTSC camera is 0.1 % slower than the LCD, so one picture is shown twice about every 17 s. PAL has 50 fields and 60 refreshes: 10 a second are shown twice, as at any 60 Hz.
+- **Two clocks:** an NTSC camera is 0.1 % slower than the LCD at 60 Hz, so one picture is shown twice about every 17 s. At 59.94 Hz it hardly slides, so the wait stays what it was at the start, short or up to a refresh. PAL has 50 fields and 60 refreshes: 10 a second are shown twice, as at any 60 Hz.
 - **Late rows:** 0.9 ms before the LCD gets to a row that is still not decoded, it is taken from the last complete picture, for that refresh. After that pictures go out with up to 4 ms more reserve,
   which wears off again; a field that breaks off does not count for that. If the drawing itself was held up and the LCD has passed it, it goes on 64 rows ahead of the scan. The rows
   between show an older picture for that refresh. If over 25 % of the pictures have late rows in three reports in a row, whole pictures for 30 s.
 - **If `VIDEO0` keeps every surface** for 250 ms, the renderer ends with `VIDEO0 frame recycle timeout`, as with whole pictures, and the launcher brings DJI's picture back.
 - **Who draws** (`n3_scan_out.h`): a thread of its own on core 3, one FIFO priority above the main loop. The main loop starts it after a whole picture and stops it for the menu, a clip,
   a message card, a channel search, no signal or a lost VSYNC clock.
-- **At a start** whole pictures come first: the VSYNC's clock needs 256 refreshes, about 4.3 s. If the VSYNCs do not come at 60 Hz, it stays with whole pictures.
+- **At a start** whole pictures come first: the VSYNC's clock needs 256 refreshes, about 4.3 s. Their mean period also
+  tells which of DJI's two timings runs, and so when each row is read. At any other rate it stays with whole pictures. Until 2026-12-27 it did that at 59.94 Hz too (ANALOG_RESEARCH §54.4).
 - NTSC fields come in eight strips of 30 lines for this, PAL ones in four, as before.
 
 `[MODEL]`, from the simulator (`test_n3_scan_out.c`: made-up camera, receiver, VSYNC stamps, `VIDEO0` and LCD; the drawing code is the real one). From the antenna to the LCD's row 540, for the middle of a field:
@@ -49,6 +50,7 @@ drawn in it, and each block of 16 rows is drawn when the receiver has decoded it
 | 60.00 fields a second | 11.1 ms | | |
 | 262 lines | 17.7 ms | 26.0 ms | |
 | PAL | 21.0 ms | 29.4 ms | 10 shown twice a second |
+| NTSC, the LCD at 59.94 Hz | 9 to 20 ms, by the phase at the start | 24 ms | none twice |
 
 Not in there: the camera and the LCD's response. The same limits as for the film of the scan hold: one unit, only rows 60 to 947 were filmed. The simulator calls the drawing part without its thread. Starting and stopping the thread
 again and again (menu, clip, no signal) ran on a PC only (`test_n3_scan_thread.c`) `[OFFLINE]`; on the goggles it started once in each of four sessions.
@@ -227,10 +229,12 @@ All `[LIVE]` on the bench.
 
 ## LCD facts for further work
 
-From `/proc/display`, the device tree and static reading of the stock libraries on this firmware. The code uses only the vertical numbers and the refresh time of the first point (`n3_scan.h`: `SCAN_PERIOD_US`, `SCAN_LINE_US`, `SCAN_FIRST`).
+From `/proc/display`, the device tree and static reading of the stock libraries on this firmware. The code uses only the refresh time, the lines, and the lines before row 0 of the first two points (`n3_scan.h`: `scan_lcds`).
 
 - `VOP0` drives the panel: 148.5 MHz, 1920 x 1080 active; horizontal front/back/sync 190/88/2 and vertical 12/31/2, total
   2200 x 1125. The change to 59.94 Hz altered only the front porches, to 135 and 42 `[LIVE]`.
+- **DJI has a second timing for the same panel** `[LIVE]` 2026-12-27, from `/proc/display/timing`: 59.940277 Hz, the same 148.5 MHz, horizontal 204/88/2, vertical 20/17/2, total 2214 x 1119. It ran after an O4 drone had linked
+  and stayed in every session of that power-on. After a power-on without a drone it was 60 Hz.
 - `ioctl 0xc4204423` sets and `0xc4204424` reads a detailed timing: 0x420 bytes, 13 timing words at +0x18. It works
   on a running port and restores the numbers, not the profile name.
 - The pixel clock's PLL also is a possible parent of the eMMC and DSU clocks: do not change it.

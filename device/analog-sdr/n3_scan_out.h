@@ -349,7 +349,7 @@ static struct {
     double late_sum, late_most;  /* its stamps since the last report */
     unsigned late_n;
 } scan_ctl = { .lock = PTHREAD_MUTEX_INITIALIZER }; /* changed: scan_thread_start() */
-static int scan_there, scan_ready; /* the thread runs; the VSYNC's clock is known, and it is DJI's 60 Hz */
+static int scan_there, scan_ready; /* the thread runs; the VSYNC's clock is known, and it is one of DJI's (scan_lcds) */
 
 static void scan_follow(scan_out *o)
 {
@@ -358,9 +358,10 @@ static void scan_follow(scan_out *o)
     if (n - seen > 8u) seen = n - 8u;
     static int said;
     for (; seen != n; seen++) scan_stamp(&o->clock, (double)__atomic_load_n(&vsync_at[seen % 16u], __ATOMIC_RELAXED));
-    const int stock = scan_stock(&o->clock);
-    if (!stock && !said++) fprintf(stderr, "n3_analog_disp: the LCD is not at 60 Hz: whole pictures\n");
-    __atomic_store_n(&scan_ready, stock == 1 && (double)now_us() - o->clock.at < 4 * SCAN_PERIOD_US, __ATOMIC_RELEASE);
+    if (scan_lcd_of(&o->clock) == SCAN_LCDS && !said++) fprintf(stderr, "n3_analog_disp: the LCD's rate is not one of DJI's: whole pictures\n");
+    const int was = scan_lcd, ready = scan_lcd_follow(&o->clock, !scan_ctl.running); /* only this thread writes the two */
+    if (scan_lcd != was) fprintf(stderr, "n3_analog_disp: the LCD runs at %.2f Hz\n", 1e6 / SCAN_PERIOD_US);
+    __atomic_store_n(&scan_ready, ready && (double)now_us() - o->clock.at < 4 * SCAN_PERIOD_US, __ATOMIC_RELEASE);
 }
 
 static void scan_share(scan_out *o)

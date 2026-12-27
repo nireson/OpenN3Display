@@ -796,7 +796,7 @@ static void field_pushed(uint64_t pushed, uint64_t ended)
 /* The VSYNCs, stamped on the HAL's thread, for the rows ahead of the scan and for missed= on the state: line (n3_miss). */
 static uint64_t vsync_at[16];
 static uint32_t vsync_n;
-static n3_miss miss = { .period = SCAN_PERIOD_US };
+static n3_miss miss;
 
 /* The HAL's callback thread starts with the core and priority of the renderer (3, FIFO 20) and waits while that
  * draws: with the menu open every VSYNC was stamped 2.7-5.3 ms late. Above it: 0.1 ms at most. 21 is the thread
@@ -820,10 +820,9 @@ static void miss_follow(int keep)
 {
     static uint32_t seen;
     const uint32_t n = __atomic_load_n(&vsync_n, __ATOMIC_ACQUIRE);
-    if (!keep) {
-        n3_miss_restart(&miss, miss.period);
-        seen = n;
-    }
+    const double period = SCAN_PERIOD_US;
+    if (!keep || miss.period != period) n3_miss_restart(&miss, period);
+    if (!keep) seen = n;
     if (n - seen > 8u) seen = n - 8u;
     for (; seen != n; seen++) n3_miss_vsync(&miss, __atomic_load_n(&vsync_at[seen % 16u], __ATOMIC_RELAXED));
 }
@@ -1963,7 +1962,7 @@ int main(int argc, char **argv)
     }
 
     const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;
-    fprintf(stderr, "n3_analog_disp: the LCD stays at 60 Hz, %s\n", rows_ahead ? "rows ahead of its scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")");
+    fprintf(stderr, "n3_analog_disp: the LCD stays as DJI set it, %s\n", rows_ahead ? "rows ahead of its scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")");
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {

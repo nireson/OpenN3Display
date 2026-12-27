@@ -10,6 +10,13 @@
 #define N3_SCAN_PLAN_H
 #include "../n3_scan.h" /* the LCD's timing and the VSYNC's clock */
 
+/* This tool draws for the panel's own 60 Hz only: 1 it runs so, 0 no, -1 not known yet. */
+static inline int scan_stock(const scan_clock *c)
+{
+    const int is = scan_lcd_of(c);
+    return is < 0 ? -1 : is == 0;
+}
+
 #define SCAN_BLOCKS 8
 #define SCAN_ROWS 48             /* of a block, */
 #define SCAN_CHUNK 4             /* written so many at a time */

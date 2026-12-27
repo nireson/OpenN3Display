@@ -22,7 +22,7 @@ DISP, DAEMON, RULES, OUT = _text("n3_analog_disp.c"), _text("s2_sdr_daemon_n3.c"
 CASES = _text("test_n3_scan_out.c").count("    PLAY((setup)")
 
 
-def _build(tmp_path: Path, rules: str = RULES, out: str = OUT, test: str = "test_n3_scan_out.c") -> Path:
+def _build(tmp_path: Path, rules: str = RULES, out: str = OUT, test: str = "test_n3_scan_out.c", *flags: str) -> Path:
     gcc = shutil.which("gcc") or shutil.which("cc")
     if not gcc:
         pytest.skip("Host C compiler unavailable")
@@ -30,7 +30,7 @@ def _build(tmp_path: Path, rules: str = RULES, out: str = OUT, test: str = "test
     (tmp_path / "n3_scan_out.h").write_text(out, encoding="utf-8")
     (tmp_path / "t.c").write_text(_text(test), encoding="utf-8")
     exe = tmp_path / "t.exe"
-    subprocess.run([gcc, "-std=gnu11", "-O2", "-Wall", "-Wno-unused-function", "-I", str(tmp_path), "-I", str(ROOT), str(tmp_path / "t.c"),
+    subprocess.run([gcc, "-std=gnu11", "-O2", "-Wall", "-Wno-unused-function", *flags, "-I", str(tmp_path), "-I", str(ROOT), str(tmp_path / "t.c"),
                     "-lm", "-lpthread", "-o", str(exe)], check=True, timeout=120)
     return exe
 
@@ -46,14 +46,16 @@ def _play(exe: Path, cases: range | list[int]) -> str:
 
 def test_every_camera_against_the_lcd(tmp_path: Path) -> None:
     """0: the clock and the rules alone; the last one: VIDEO0 keeps every surface, and the program has to end as next_surface() does."""
-    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 25
+    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 33
     exe = _build(tmp_path)
     assert _play(exe, range(CASES)) == ""
     assert "VIDEO0 frame recycle timeout" in _play(exe, [CASES])
 
 
-def test_the_thread_starts_and_stops(tmp_path: Path) -> None:
-    done = subprocess.run([str(_build(tmp_path, test="test_n3_scan_thread.c"))], timeout=100, capture_output=True, text=True)
+@pytest.mark.parametrize("lcd_us", [16667, 16683])
+def test_the_thread_starts_and_stops(tmp_path: Path, lcd_us: int) -> None:
+    """At both of DJI's timings: until 2026-12-27 no picture went out this way at 59.94 Hz, where an O4 drone leaves the LCD."""
+    done = subprocess.run([str(_build(tmp_path, RULES, OUT, "test_n3_scan_thread.c", f"-DLCD_US={lcd_us}"))], timeout=100, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -77,6 +79,9 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
     ("    if (scan_newer(active, shown)) return active;\n", "", 0, "rules"),
     ("(k && !fits && ++c->odd < 8)", "(0)", 9, "NTSC, late stamps"),                                                     # late stamps move the clock
     ("dt > -SCAN_PERIOD_US / 2 && dt <", "dt > 0 && dt <", 9, "NTSC, late stamps"),                                      # and one after a very late one
+    ("16683.273 / 1119, 19 }", "16683.273 / 1119, 80 }", 32, "59.94: late stamps, slow strips"),                         # where the rows are, at 59.94 Hz
+    ("i < SCAN_LCDS && (period <", "i < 1 && (period <", 0, "clock"),
+    ("is < SCAN_LCDS && idle)", "is < SCAN_LCDS)", 0, "clock"),                                                         # while a picture is out
     ("off >= -1000;", "off >= -3000;", 0, "clock"),
     ("        if (scan_leave_out(&o->again, scan_slack_before(&o->feed, gen, v))) {", "        if (0) {", 5, "camera at 60.002"),
     ("a->good < SCAN_AGAIN && a->fair < SCAN_AGAIN_FEW", "a->good < SCAN_AGAIN", 18, "60.00, another phase"),
@@ -88,7 +93,7 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
     ("                scan_took(&o->count, SCAN_IN_DRAW, (double)now_us() - now); /* it stood still until both fields were gone */\n", "", 24, "NTSC, a block hangs"),
     ("        cubic_cache_reset(&o->cache);\n        scan_take_ui(o);\n", "        scan_take_ui(o);\n", 1, "pictures"),
     ("if (to > y + SCAN_BLOCK) to = y + SCAN_BLOCK;", "if (to > y + SCAN_BLOCK) to = y + 2 * SCAN_BLOCK, y += 2;", 1, "pictures"),
-], ids=["spare", "slack", "need", "one_a_refresh", "latch", "order", "stamps", "on_time_again", "never_early", "catch_up", "catch_up_slowly", "not_begun", "on_time_between", "jump",
+], ids=["spare", "slack", "need", "one_a_refresh", "latch", "order", "stamps", "on_time_again", "rows_at_59", "no_59", "in_a_picture", "never_early", "catch_up", "catch_up_slowly", "not_begun", "on_time_between", "jump",
         "too_slow", "fades", "hang", "cache", "rows"])
 def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str, case: int, name: str) -> None:
     assert RULES.count(good) + OUT.count(good) == 1, good

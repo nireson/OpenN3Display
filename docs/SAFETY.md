@@ -19,7 +19,7 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 
 ### LCD timing
 
-**Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs at DJI's 60 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
+**Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
 an unreleased build did, and about 1 change in 100 left the panel's link failing, which hangs the goggles after some three minutes ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)).
 
 ## Atomic `/vendor` Push Protocol & Built-In Safety Guards

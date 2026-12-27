@@ -57,8 +57,12 @@ typedef struct {
     int no_recycle;          /* VIDEO0 gives nothing back after so many refreshes */
     double wild;             /* rows so allowed that show a field from before the last one, per second */
     double stop_every;       /* us: the main loop takes over (a menu) for a moment */
+    int lcd;             /* which of scan_lcds; the renderer has to find out */
 } setup;
 static setup S;
+/* The LCD as it is, whatever the renderer takes it for. */
+#define LCD_US (scan_lcds[S.lcd].period)
+static double lcd_at(int row) { return (scan_lcds[S.lcd].first + row) * scan_lcds[S.lcd].line; }
 
 static double T;             /* the time, us */
 static sdr_shm3_t mem;
@@ -145,14 +149,14 @@ static void refresh_over(void)
     else if (R.last && newest - R.last > 1) R.skipped += (int)(newest - R.last - 1);
     if (newest < R.last) FAIL("refresh %d goes back from field %u to %u", refresh, R.last, newest);
     R.last = newest;
-    const double born = end_of((int)seen[540]) - lines() / 2 * (S.pal ? 64.0 : 63.556), age = V + scan_at(540) - born;
+    const double born = end_of((int)seen[540]) - lines() / 2 * (S.pal ? 64.0 : 63.556), age = V + lcd_at(540) - born;
     R.sum += age;
     if (age > R.most) R.most = age;
 }
 static void vsync(void)
 {
     int best = -1;
-    V += SCAN_PERIOD_US;
+    V += LCD_US;
     refresh++;
     for (int i = 0; i < NBUFS; i++) /* latest wins; one that comes too late waits for the next VSYNC */
         if (submitted[i] && pushed[i] < V - 1100 && (best < 0 || submitted[i] > submitted[best])) best = i;
@@ -167,7 +171,7 @@ static void vsync(void)
 static void go(double until)
 {
     for (;;) {
-        const double row = on >= 0 && row_no < DISP_H ? V + scan_at(row_no) - 480 : 1e18, next = V + SCAN_PERIOD_US;
+        const double row = on >= 0 && row_no < DISP_H ? V + lcd_at(row_no) - 480 : 1e18, next = V + LCD_US;
         double at = row < next ? row : next;
         if (strip_at < at) at = strip_at;
         if (stamp_at < at) at = stamp_at;
@@ -201,7 +205,7 @@ static void rows_drawn(const cubic_geometry *g, cubic_rows *c, const uint8_t *sr
     int k = 0, s = 0;
     while (dst != surface[k]) k++;
     while (src != (const uint8_t *)mem.pixels[s]) s++;
-    if (k == on && T > V + scan_at(DISP_H) && !S.too_slow) FAIL("draws on a surface that was shown");
+    if (k == on && T > V + lcd_at(DISP_H) && !S.too_slow) FAIL("draws on a surface that was shown");
     if (S.real) cubic_render_rows(g, c, src, pitch, dst, stride, y0, y1, fn, ov);
     const uint32_t gen = mem.slot[s].gen;
     const double began = T;
@@ -270,7 +274,7 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
         if (stamps_new) { stamps_new = 0; if (T > seen_stamp) scan_stamp(&scan.clock, T); seen_stamp = T; }
         if (!running) {
             go(T + 1000);
-            if (scan_stock(&scan.clock) == 1 && mem.slot[mem.active_slot].gen > 20 && T > 1e6 + 5e6) {
+            if (scan_lcd_follow(&scan.clock, 1) && mem.slot[mem.active_slot].gen > 20 && T > 1e6 + 5e6) {
                 ui_clear(&scan_ui.list);
                 ui_area(&scan_ui.list, 12, 321, 616, 34);
                 ui_text(&scan_ui.list, 12, 351, UI_STATUS, "-42 dB", UI_WHITE);
@@ -283,7 +287,7 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
             continue;
         }
         if (from > 0 && T > from) { memset(&R, 0, sizeof R); scan.count = before = (scan_counts){0}; from = 0; report_at = T; }
-        if (scan_stock(&scan.clock) != 1) FAIL("the VSYNC's clock is lost");
+        if (!scan_lcd_follow(&scan.clock, 0) || scan_lcd != S.lcd) FAIL("the VSYNC's clock is lost");
         if (report_at > 0 && T > report_at + 2e6) {
             gave_up += scan_report(&rest, scan.count.pictures - before.pictures, scan.count.late - before.late, (uint64_t)T);
             before = scan.count;
@@ -317,7 +321,7 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
             go(T + 30 + 50 * noise());
         }
     }
-    const double secs = R.refreshes * SCAN_PERIOD_US / 1e6;
+    const double secs = R.refreshes * LCD_US / 1e6;
     printf("%-34s mean %.1f most %.1f ms, repeats %.2f/s, left out %.2f/s, mixed %.3f/s (late %u behind %u wild %.1f/s) held %u close %u need %.0f extra %.0f clock lost %u\n",
            name, R.sum / R.refreshes / 1000, R.most / 1000, R.repeats / secs, R.skipped / secs, R.mixed / secs, scan.count.late,
            scan.count.behind, R.wild / secs, scan.count.held, scan.count.close, scan.feed.need, scan.feed.extra, scan.clock.lost);
@@ -338,29 +342,37 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
 static void clocks(void)
 {
     name = "clock";
-    for (int k = 0; k < 4; k++) {
-        const double period = (double[]){ SCAN_PERIOD_US, SCAN_PERIOD_US * 1.0001, SCAN_PERIOD_US * 0.9999, 16683.35 }[k];
-        scan_clock c = {0};
-        double worst = 0;
-        CHECK(scan_stock(&c) == -1);
-        CHECK(scan_next(&c, 5e6, 0) == 0);
-        for (int i = 1; i < 6000; i++) {
-            const double v = 1e6 + i * period;
-            scan_stamp(&c, v + 90 * noise() + (noise() < 0.05 ? 14000 * noise() : 0)); /* late stamps, as seen with the radio on */
-            const double off = fabs(remainder(c.at - v, period)); /* a stamp that is very late counts for the next VSYNC */
-            if (i > 300 && off > worst) worst = off;
+    for (int k = 0; k < 9; k++) {
+        const int is = k / 3; /* 60, 59.94, and neither, each with a clock that is a little off */
+        const double period = (double[]){ scan_lcds[0].period, scan_lcds[1].period, 16600 }[is] * (1 + (k % 3 - 1) * 1e-4);
+        for (scan_lcd = 0; scan_lcd < SCAN_LCDS; ) {
+            const int took_it_for = scan_lcd;
+            scan_clock c = {0};
+            double worst = 0;
+            CHECK(scan_lcd_of(&c) == -1 && !scan_lcd_follow(&c, 1) && scan_lcd == took_it_for);
+            CHECK(scan_next(&c, 5e6, 0) == 0);
+            for (int i = 1; i < 6000; i++) {
+                const double v = 1e6 + i * period;
+                scan_stamp(&c, v + 90 * noise() + (noise() < 0.05 ? 14000 * noise() : 0)); /* late stamps, as seen with the radio on */
+                if (i == 300 && is != took_it_for) CHECK(!scan_lcd_follow(&c, 0) && scan_lcd == took_it_for); /* a picture is out */
+                if (i >= 300) CHECK(scan_lcd_follow(&c, 1) == (is < SCAN_LCDS));
+                const double off = fabs(remainder(c.at - v, period)); /* a stamp that is very late counts for the next VSYNC */
+                if (i > 360 && off > worst) worst = off;
+            }
+            if (is < SCAN_LCDS) {
+                CHECK(scan_lcd == is && worst < 150 && c.lost == 0);
+                for (int i = 6000; i < 6040; i++) scan_stamp(&c, 1e6 + i * period + 50 + (i & 1 ? 12000 : 0)); /* every second one is on time */
+                CHECK(c.lost == 0 && scan_lcd_of(&c) == is);
+                const double v = scan_next(&c, c.at + 100, 0);
+                CHECK(fabs(v - c.at - SCAN_PERIOD_US) < 1);
+                CHECK(fabs(scan_next(&c, c.at + SCAN_PERIOD_US - 1000, 0) - c.at - 2 * SCAN_PERIOD_US) < 1); /* too close to reach */
+                CHECK(fabs(scan_next(&c, c.at + 100, v) - c.at - 2 * SCAN_PERIOD_US) < 1);                   /* that one has its picture */
+                CHECK(scan_next(&c, c.at + 7 * SCAN_PERIOD_US, 0) == 0);                                     /* no VSYNCs any more */
+            } else CHECK(scan_lcd == took_it_for);
+            scan_lcd = took_it_for + 1;
         }
-        CHECK(scan_stock(&c) == (k < 3));
-        if (k < 3) CHECK(worst < 150);
-        if (k < 3) CHECK(c.lost == 0);
-        for (int i = 6000; i < 6040; i++) scan_stamp(&c, 1e6 + i * period + 50 + (i & 1 ? 12000 : 0)); /* every second one is on time */
-        CHECK(c.lost == (k == 3 ? c.lost : 0) && (k == 3 || scan_stock(&c) == 1));
-        const double v = scan_next(&c, c.at + 100, 0);
-        CHECK(fabs(v - c.at - SCAN_PERIOD_US) < 1);
-        CHECK(fabs(scan_next(&c, c.at + SCAN_PERIOD_US - 1000, 0) - c.at - 2 * SCAN_PERIOD_US) < 1); /* too close to reach */
-        CHECK(fabs(scan_next(&c, c.at + 100, v) - c.at - 2 * SCAN_PERIOD_US) < 1);                   /* that one has its picture */
-        CHECK(scan_next(&c, c.at + 7 * SCAN_PERIOD_US, 0) == 0);                                     /* no VSYNCs any more */
     }
+    scan_lcd = 0;
 }
 
 static void jumps(void)
@@ -408,7 +420,7 @@ int main(int argc, char **argv)
         rules();
     }
     int n = 0;
-#define LAST 25 /* this one ends the program */
+#define LAST 33 /* this one ends the program */
 #define PLAY(...) do { if (++n == which || (which < 0 && n < LAST)) play(__VA_ARGS__); } while (0)
     PLAY((setup){ "pictures", ntsc, .seconds = 7.5, .row_us = 9.5, .real = 1 }, 99, 27, 27, 0);
     PLAY((setup){ "NTSC", ntsc, .seconds = 45, .row_us = 9.5 }, 99.8, 17.5, 26.5, 0);
@@ -434,6 +446,15 @@ int main(int argc, char **argv)
     PLAY((setup){ "60.00, another phase", SCAN_PERIOD_US, .seconds = 30, .row_us = 9.5, .phase = 14000 }, 99.6, 20, 30, 0);
     PLAY((setup){ "60.00, the next field not begun", SCAN_PERIOD_US, .seconds = 30, .row_us = 9.5, .phase = 4200 }, 99.6, 11, 25, 0);
     PLAY((setup){ "NTSC, a block hangs", ntsc, .seconds = 60, .row_us = 9.5, .hang = 60000, .wild = 1e9 }, 90, 40, 300, 9);
+    /* DJI's other timing, as a power-on that had an O4 drone keeps it. An NTSC camera hardly slides past it: any phase can last. */
+    PLAY((setup){ "59.94: pictures", ntsc, .seconds = 9, .row_us = 9.5, .real = 1, .lcd = 1 }, 99, 27, 27, 0);
+    PLAY((setup){ "59.94: NTSC", ntsc, .seconds = 45, .row_us = 9.5, .lcd = 1 }, 99.6, 30, 30, 0);
+    PLAY((setup){ "59.94: NTSC, another phase", ntsc, .seconds = 30, .row_us = 9.5, .lcd = 1, .phase = 4200 }, 99.6, 30, 30, 0);
+    PLAY((setup){ "59.94: NTSC, another phase", ntsc, .seconds = 30, .row_us = 9.5, .lcd = 1, .phase = 8000 }, 99.6, 30, 30, 0);
+    PLAY((setup){ "59.94: NTSC, another phase", ntsc, .seconds = 30, .row_us = 9.5, .lcd = 1, .phase = 12000 }, 99.6, 30, 30, 0);
+    PLAY((setup){ "59.94: camera at 60.00", 16666.667, .seconds = 45, .row_us = 9.5, .lcd = 1 }, 99.6, 20, 30, 0);
+    PLAY((setup){ "59.94: PAL", 20000, 1, .seconds = 45, .row_us = 9.5, .lcd = 1 }, 83, 24, 37, 0);
+    PLAY((setup){ "59.94: late stamps, slow strips", ntsc, .seconds = 60, .row_us = 9.5, .lcd = 1, .stamp_late = 14000, .slow_strip = 4000 }, 98, 30, 45, 0.5);
     PLAY((setup){ "VIDEO0 gives nothing back", ntsc, .seconds = 15, .row_us = 9.5, .no_recycle = 600 }, 0, 99, 999, 99);
     return 0;
 }

@@ -77,12 +77,15 @@ static uint64_t thread_us(void) { return now_us(); }
 #define SCAN_FIFO 21
 #include "n3_scan_out.h"
 
+#ifndef LCD_US
+#define LCD_US 16667
+#endif
 static void *display(void *arg)
 {
     (void)arg;
     uint64_t v = now_us();
     while (!__atomic_load_n(&over, __ATOMIC_ACQUIRE)) {
-        until(v += 16667);
+        until(v += LCD_US);
         const uint32_t n = __atomic_load_n(&vsync_n, __ATOMIC_RELAXED), l = __atomic_load_n(&last, __ATOMIC_ACQUIRE);
         __atomic_store_n(&vsync_at[n % 16u], v + (n % 20u ? 50 : 5000), __ATOMIC_RELAXED);
         __atomic_store_n(&vsync_n, n + 1u, __ATOMIC_RELEASE);
@@ -152,6 +155,7 @@ int main(void)
     scan_thread_start();
     if (!scan_there) FAIL("no thread");
     while (!__atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE)) usleep(1000);
+    if (scan_lcd != (LCD_US > 16675)) FAIL("the wrong LCD timing");
     for (const uint64_t end = now_us() + 6000000u; now_us() < end; starts++) {
         /* one whole picture, as the main loop sends it */
         const int k = (int)(seq % NBUFS);

@@ -2,18 +2,27 @@
 /* Rows ahead of the scan: which picture goes to VIDEO0 for which refresh, and by when each of its rows has to be there. No drawing,
  * files, threads or system clock (n3_scan_out.h has those), so that test_n3_scan_out.c can run it against a made-up camera and LCD.
  *
- * The LCD keeps DJI's 60 Hz. A picture goes out with its first strip decoded, and every other row is drawn before the LCD gets to it.
+ * The LCD keeps what DJI set, 60 or 59.94 Hz. A picture goes out with its first strip decoded, and every other row is drawn before the LCD gets to it.
  * Camera and LCD have two clocks, so the time between them slides through a whole refresh and begins anew: with NTSC one picture is
- * shown twice every 17 s. Nothing here belongs to one camera or one pair of goggles: the time a field takes is learned from the fields.
+ * shown twice every 17 s at 60 Hz. Nothing here belongs to one camera or one pair of goggles: the time a field takes is learned from the fields.
  *
  * Seen on film, 2026-12-26 (docs/ANALOG_LCD_TIMING.md): a row written 0.5 ms before scan_at() is shown, one written at it is not. */
 #ifndef N3_SCAN_H
 #define N3_SCAN_H
 #include <stdint.h>
 
-#define SCAN_PERIOD_US 16666.667 /* DJI's timing: 148.5 MHz, 2200 x 1125. The LCD is never touched */
-#define SCAN_LINE_US (SCAN_PERIOD_US / 1125)
-#define SCAN_FIRST 33            /* lines from the VSYNC to row 0: sync 2, back porch 31 */
+/* What DJI sets on this LCD, always at 148.5 MHz (/proc/display/timing, 2026-12-27). We never touch it. first: lines from the VSYNC to
+ * row 0, sync and back porch. */
+static const struct { double period, line; int first; } scan_lcds[] = {
+    { 16666.667, 16666.667 / 1125, 33 }, /* 2200 x 1125, 60.00 Hz: the panel's own, from power-on */
+    { 16683.273, 16683.273 / 1119, 19 }, /* 2214 x 1119, 59.94 Hz: seen after an O4 drone linked, then in every session of that power-on */
+};
+enum { SCAN_LCDS = sizeof scan_lcds / sizeof scan_lcds[0] };
+static int scan_lcd;             /* which of them runs; scan_lcd_follow() finds out */
+#define SCAN_LCD scan_lcds[__atomic_load_n(&scan_lcd, __ATOMIC_RELAXED)]
+#define SCAN_PERIOD_US (SCAN_LCD.period)
+#define SCAN_LINE_US (SCAN_LCD.line)
+#define SCAN_FIRST (SCAN_LCD.first)
 
 /* When the LCD draws a row, us after its VSYNC. */
 static inline double scan_at(int row) { return (SCAN_FIRST + row) * SCAN_LINE_US; }
@@ -66,12 +75,23 @@ static inline void scan_stamp(scan_clock *c, double t)
     }
 }
 
-/* The LCD runs at DJI's 60 Hz: 1 yes, 0 no, -1 not known yet. 59.94 Hz would be 16.7 us off. */
-static inline int scan_stock(const scan_clock *c)
+/* Which of scan_lcds the stamps are from; SCAN_LCDS: none of them, -1: not known yet. The two are 16.6 us apart. */
+static inline int scan_lcd_of(const scan_clock *c)
 {
     if (c->n < 256) return -1;
     const double period = (c->at - c->first) / (c->n - c->from);
-    return period > SCAN_PERIOD_US - 3 && period < SCAN_PERIOD_US + 3;
+    int i = 0;
+    while (i < SCAN_LCDS && (period < scan_lcds[i].period - 3 || period > scan_lcds[i].period + 3)) i++;
+    return i;
+}
+
+/* 1: the clock is that of the LCD as it runs. If that is the other one of DJI's, go on with it, but only while no picture is out (idle):
+ * its rows were timed with the old one. The clock ran at most 0.3 ms early with the wrong period, and that is gone in a second. */
+static inline int scan_lcd_follow(scan_clock *c, int idle)
+{
+    const int is = scan_lcd_of(c);
+    if (is >= 0 && is < SCAN_LCDS && idle) __atomic_store_n(&scan_lcd, is, __ATOMIC_RELAXED);
+    return is == scan_lcd;
 }
 
 /* ---- The rules of the renderer ---- */

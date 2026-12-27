@@ -3692,9 +3692,33 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 
 `[LIVE]` 0599478, the owner flew indoors, four clips (0074 QUAD and 0075 DUAL at 20 MHz, 0076 QUAD and 0077 DUAL at 10 MHz), signal -20 to about -45 dB.
 
-- **Live picture:** about 60 shown a second, sync 100 % in every report, no late rows. No white-out in the clips, also in front of bright windows.
+- **Live picture:** about 60 shown a second, sync 100 % in every report. **Rows ahead of the scan did not run in these flights** (§54.4), so they say nothing about it. No white-out in the clips, also in front of bright windows.
 - **Short dashes** (a dark run in one line that is gone in the next pictures): 4 in the 5,431 pictures of these clips, none of them a dash of the radio when looked at. The clips of 2026-12-26, without the fix, have 23 in 12,441; three of those pictures were looked at, and two show plain dashes on the walls. The recorders and rates differ, so this is a comparison by eye with a count, not a measured ratio.
 - **Not seen:** a really weak signal, so 20 against 10 MHz there stays open.
 - **All four clips have 30 pictures a second.** The speed is right (0074 was left alone because its times were right already).
 - **Cause, from DJI's log:** at 11:20:04.595 the owner's O4 air unit linked, in standby, with 30 pictures a second. `dji_media_server` then set its screen source to "drop frame type 1", which leaves out every second picture, and the rate to 60. The write-back rate went from 60.0 to 30.0 at that moment and stayed there, through every later UI start and Analog session, until the log was read at 11:41. After a power-on without a drone it was 60.0.
 - **Who is hit:** whoever had an O4 drone linked at 30 pictures a second and then starts Analog without a restart of the goggles. Other rates of the drone were not seen. **No fix is built** (owner's decision, 2026-12-27: a known limit for the release text). Restarting the goggles is expected to help, since the service forgets the setting `[ASSUMPTION]`.
+
+### 54.4 After an O4 drone the LCD runs at 59.94 Hz, and rows ahead of the scan stayed off (2026-12-27)
+
+`[LIVE]` Found in the logs of the flights of §54.3, which first were read as fine: every report says `rows=no_clock`, and at the start `the LCD is not at 60 Hz: whole pictures`.
+
+- **Since when:** up to 11:19 every session ran rows ahead. At 11:20:04 the owner's O4 air unit linked. From 11:21 on DJI's log gives the LCD 59 instead of 60 pictures a second, and no session after that ran rows ahead. From the VSYNC counts: 59.999 Hz before, 59.940 Hz after.
+- **What DJI does:** `/proc/display/timing` shows a second timing of the same panel, 2214 x 1119 at the same 148.5 MHz, so 59.940 Hz (ANALOG_LCD_TIMING, "LCD facts"). It stayed for every Analog session until the end of the day's tests.
+- **Effect:** pictures were complete and none was lost, but each waited for the next refresh as before the change of 2026-12-26. Whoever used an O4 drone before Analog got no benefit from it, without any message.
+- **Fix:** the renderer knows both of DJI's timings and takes the one that the VSYNCs show (`scan_lcds`, `scan_lcd_follow()`). It writes nothing to the LCD. `[OFFLINE]` Eight more cases in the simulator (NTSC in four phases, 60 Hz camera, PAL, slow strips, real pictures) and the thread at both rates.
+- `[LIVE]` With the fix (LCD59_2, files only in `/data` for that run, QUAD at 10 MHz, -61 dB, the LCD still at 59.94 Hz): `the LCD runs at 59.94 Hz`, then rows ahead in 49 of 51 reports, the first two being the start. 2,400 pictures in 40 s, none with late rows, none shown twice, the clock never lost, core 65 %. From the end of a field to the VSYNC that shows it -1.8 ms, against 6 to 15 ms in the sessions of §54.5 without the fix. One start, 40 s measured; the installed build does not have the fix yet.
+
+### 54.5 A very weak signal: 10 against 20 MHz, QUAD against DUAL (2026-12-27)
+
+`[LIVE]` 0599478, transmitter and goggles not moved, four starts in the order 10, 20, 20, 10 MHz, 30 s for each antenna setting, order turned round in the last two. Level about -64 dB by the status line. Sync as the mean of 30 readings:
+
+| | 10 MHz | 20 MHz |
+| --- | --- | --- |
+| QUAD | 80 %, 93 % (first 19 s; then the transmitter went silent) | 79 %, 76 % |
+| DUAL | **no picture, 0 % in both starts** | 79 %, 46 % |
+
+- **QUAD gives a picture that can be flown at both widths**, about 60 shown a second, nothing lost. Sync moves between 0 and 100 % within each run, so the difference between 10 and 20 MHz is within the scatter. 20 MHz as the default costs nothing that can be seen here.
+- **DUAL is worse than QUAD** at 20 MHz in one of two starts, and has no picture at 10 MHz, both after QUAD and as the first choice of a start. Right after the second time QUAD locked at once, so the transmitter was on. The radio lost no data. The snow shows slowly rolling light and dark bands, so the signal is there and the line sync is not found.
+- **Likely cause** `[ASSUMPTION]`: the 10 MHz filter cuts the sync pulses at the edge of the channel (§42.4 has the same effect with a transmitter that sits low). Whether v0.6.3 locks in DUAL at this level was not compared.
+- One place, one transmitter, one unit.
