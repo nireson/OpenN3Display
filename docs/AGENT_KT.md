@@ -387,5 +387,5 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] Two recordings, each on an empty card or with the newest clip deleted between them: both are saved and named, also when DJI uses the same number again.
    - [ ] An O4 recording afterwards: normal.
 18. **Joystick direction** (issues 58 and 75; `menu_key_of()` in `n3_menu.h`; ANALOG_RESEARCH §5). DJI sends the codes turned by 180 degrees and turns them back in its own menu. Ours does the same now, for every N3, without a setting.
-   - [ ] DJI's menu: up goes up. Channel page in Analog: up, down, left and right all go where they are pushed.
-   - [ ] If one N3 differs from DJI's menu, note both directions and the codes in `analog_disp.log`; only then add a setting.
+   - [x] (2026-12-27, the owner's N3, session from the menu) DJI's menu: up goes up. Channel page in Analog: up, down, left and right all go where they are pushed. Before this build ours was reversed on this N3 too.
+   - [ ] No second N3 was tested. If one differs from DJI's menu, note both directions and the codes in `analog_disp.log`; only then add a setting.
