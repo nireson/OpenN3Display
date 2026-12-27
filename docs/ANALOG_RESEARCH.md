@@ -3720,5 +3720,6 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 
 - **QUAD gives a picture that can be flown at both widths**, about 60 shown a second, nothing lost. Sync moves between 0 and 100 % within each run, so the difference between 10 and 20 MHz is within the scatter. 20 MHz as the default costs nothing that can be seen here.
 - **DUAL is worse than QUAD** at 20 MHz in one of two starts, and has no picture at 10 MHz, both after QUAD and as the first choice of a start. Right after the second time QUAD locked at once, so the transmitter was on. The radio lost no data. The snow shows slowly rolling light and dark bands, so the signal is there and the line sync is not found.
-- **Likely cause** `[ASSUMPTION]`: the 10 MHz filter cuts the sync pulses at the edge of the channel (§42.4 has the same effect with a transmitter that sits low). Whether v0.6.3 locks in DUAL at this level was not compared.
+- **Likely cause** `[ASSUMPTION]`: the 10 MHz filter cuts the sync pulses at the edge of the channel (§42.4 has the same effect with a transmitter that sits low).
+- **Against v0.6.3**, the same place at -64 dB, 10 MHz, 25 s each, one start per version from the PC without DJI's UI: 0599478 DUAL 22 %, QUAD 51 %; v0.6.3 DUAL 0 %, QUAD 0 %, no picture at any time. So DUAL is not worse than in the release. In that start v0.6.3's QUAD had fallen back to one antenna (`ring rate still wrong after 2 retunes`), so it is no fair test of its QUAD.
 - One place, one transmitter, one unit.
