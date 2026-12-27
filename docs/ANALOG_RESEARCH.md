@@ -3676,4 +3676,14 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 
 - **Fault:** 0068 kept DJI's times and plays 17 % too slowly (7.1 s for 6.1 s). `n3_mov_fix.h` took more than 10 % lost pictures for the length of another clip. With the menu open DJI's recorder loses many pictures, and a recording is started and stopped in the menu, so every short clip can pass that limit.
 - **Fix `[OFFLINE]`:** the limit is now the length DJI's own times give, which is always longer than the recording. The repaired copy of 0068 has 6.09 s and the same pictures; the other three stay byte for byte the same.
-- **Not tested:** a clip of about 3 s, a recording without a card, the backup taking over, a recording in O4 afterwards.
+- **The fix on the goggles `[LIVE]`** (0599478 in `/vendor`, the same day, one session from the menu after a power-on, QUAD at 20 MHz, -20 dB). All three clips passed the old limit, so the build before would have left them slow. All three have the length the recorder reported, and the owner found them right in DJI's album:
+
+| Clip | Real length | Pictures | Lost |
+| --- | ---: | ---: | ---: |
+| 0070 | 6.16 s | 284 | 23 % |
+| 0071 | 2.73 s | 120 | 27 % |
+| 0072 | 3.27 s | 163 | 17 % |
+
+- **The open menu costs pictures `[LIVE]`:** while it is open, whole pictures are drawn (13 to 15 ms each, that core 63 to 69 % busy) instead of rows ahead of the scan, and DJI's recorder loses up to a quarter of the pictures. The live picture then showed 55 to 60 a second. With the menu closed (0069) no loss was seen.
+- **DJI's own recording in O4 after Analog** worked: 0073, 21 s, 30 a second.
+- **Not tested:** a recording without a card, the backup taking over.
