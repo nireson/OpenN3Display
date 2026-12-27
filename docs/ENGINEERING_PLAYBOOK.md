@@ -200,7 +200,7 @@ Keep the table in the task notes or PR, with one line on why the others lost. Th
 |---|---|---|---|---|
 | **D1** | **v0.6.3**: aligned QUAD4R refused at start | An alignment log line plus green tests is enough | See A1, A2 and C1 | A default mode needs a locked-picture run on the release binaries, or it does not become the default |
 | **D2** | **v0.6.0**: QUAD made default after one close-range run; soak without VTX (`hsync=0%`) | 60 s without errors is a soak | Lines in all modes within hours. v0.6.1 followed the same day | New defaults need 10 minutes with a **locked picture**, every selectable mode, plus a mode change in each direction |
-| **D3** | **v0.6.0 to v0.6.1**: `chroma_smooth=1` stayed saved after the default went back to off | Changing a default changes it for everyone | Saved settings win. `ANALOG_CONF_VERSION` had to be bumped | Test every default change as an **upgrade** with an old `analog.conf`. The saved slow `Quality` preset was the same trap |
+| **D3** | **v0.6.0 to v0.6.1**: `chroma_smooth=1` stayed saved after the default went back to off | Changing a default changes it for everyone | Saved settings win. `ANALOG_CONF_VERSION` had to be bumped (then; since 2026-12-27 a bump deletes all saved settings, so do not repeat it) | Test every default change as an **upgrade** with an old `analog.conf`. The saved slow `Quality` preset was the same trap |
 | **D4** | **v0.6.2**: "all four modes at 60 fps" | A short bench matrix represents use | A user reported stutter, noise and delay. We then measured 43–55 fps, `lat_us` 26–40 ms and `rtdrop=13` in the default mode | Report p95 and worst case over minutes, with recorder, menu and HUD in use, not one good window |
 | **D5** | **v0.4.0**: app would not open at 125–149 % display scaling (#10, #11) | It opens here, so it opens | A rounding error cut an icon one pixel outside its sheet | Open the window at the nine scalings from 100 to 300 % |
 | **D6** | **v0.4.0**: stuck on "Starting the receiver" | Radio setup succeeds or the daemon exits | One failed setup set `cur_mode=0` and the daemon idled forever | Every wait needs a limit, a message and a way out. Test the first-failure path |
@@ -419,7 +419,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 **D. Version and update**
 - [ ] `__version__`, `pyproject.toml`, changelog and tag agree. `WHATS_NEW` in `flow.py` has an entry for this version. Hook sizes and defaults in `CLAUDE.md` and `AGENT_KT.md` are current.
-- [ ] A changed default has a config version bump or a tested migration.
+- [ ] A changed default has a test with an `analog.conf` of the previous version. **Do not raise `ANALOG_CONF_VERSION` for it:** since 2026-12-27 a higher number deletes everyone's saved settings and channel (`conf_start_fresh()`, [ANALOG_RESEARCH.md](ANALOG_RESEARCH.md) §54.7).
 - [ ] After publishing: download the assets again, check the ZIPs against `SHA256SUMS.txt` and the `.sig` against the public key in the app.
 - [ ] Update from the previous version **inside the app** (**Check for updates**): signature accepted, folder swapped, new window opens, rollback copy kept.
 
