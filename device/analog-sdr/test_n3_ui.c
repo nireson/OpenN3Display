@@ -145,7 +145,7 @@ static void menu_directions(void)
     static const struct { unsigned code; int band, ch; } push[] = {
         { 108, -1, 0 }, { 103, 1, 0 }, { 106, 0, -1 }, { 105, 0, 1 }, /* up, down, left, right */
     };
-    menu_key_t key;
+    menu_key_t key = MK_BACK; /* no push gives this one; some compilers warn without it */
     for (unsigned i = 0; i < 4; i++) {
         n3_menu m = at_page(MP_CHANNEL);
         m.band = 2;
