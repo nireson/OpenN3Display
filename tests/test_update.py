@@ -482,6 +482,11 @@ def test_layout_is_told_apart(tmp_path: Path) -> None:
     one = update.detect_layout(frozen=True, executable=str(exe), meipass=str(tmp_path / "Temp" / "_MEI123"))
     assert (one.kind, one.target, one.asset) == ("single", exe.resolve(), update.ASSET_SINGLE)
     assert one.new.name == "OpenN3Display.exe.new"
+    # A single .exe right in the user's folder, or in the drive's root, has its temporary folder somewhere below it.
+    for folder in (tmp_path, Path(tmp_path.anchor)):
+        low = update.detect_layout(frozen=True, executable=str(folder / "OpenN3Display.exe"),
+                                   meipass=str(tmp_path / "AppData" / "Local" / "Temp" / "_MEI123"))
+        assert (low.kind, low.target) == ("single", (folder / "OpenN3Display.exe").resolve())
 
 
 def test_a_copy_left_in_prev_offers_to_move_back(tmp_path: Path) -> None:
