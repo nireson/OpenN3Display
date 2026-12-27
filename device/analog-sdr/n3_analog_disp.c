@@ -1796,19 +1796,6 @@ static void run_action(input_ctl_t *ic, menu_action a)
     }
 }
 
-static int menu_key_of(unsigned code, menu_key_t *key)
-{
-    switch (code) {
-    case KEY_UP: *key = MK_UP; return 1;
-    case KEY_DOWN: *key = MK_DOWN; return 1;
-    case KEY_LEFT: *key = MK_LEFT; return 1;
-    case KEY_RIGHT: *key = MK_RIGHT; return 1;
-    case KEY_ENTER: case KEY_OK: *key = MK_OK; return 1;
-    case KEY_BACK: case KEY_ESC: *key = MK_BACK; return 1;
-    default: return 0;
-    }
-}
-
 static void input_poll(input_ctl_t *ic)
 {
     if (!guard_alive() || access(PATH_DISP_STOP, F_OK) == 0) {

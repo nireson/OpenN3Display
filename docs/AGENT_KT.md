@@ -371,7 +371,7 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] **From a menu session** (domain `dji_services`), after the next `/vendor` install: first `--vdec-check` in that domain, then a clip from the SD card: `decoder=hw`. The build before this one stopped there at its own memory limit, which is gone.
    - [ ] Pull the card out during a clip.
 15. **Defaults and recorder of 2026-12-26** (ANALOG_RESEARCH §52).
-   - [ ] A recording from the menu without the cable: `lost=` under 2 % of `submitted=` (it was 19 to 21 %), and the live picture as before (`behind_rows=0`, `rtdrop=0`), also with the menu open.
+   - [ ] A recording from the menu without the cable: `lost=` under 2 % of `submitted=` (it was 19 to 21 %), and the live picture as before (`behind_rows=0`, `rtdrop=0`), also with the menu open. With the menu open pull request 74 still lost 21 % of the clip: note that number, it is not a failure of this item.
    - [ ] A cold start and an update from v0.6.3 with a saved `rf_bw=4`: both run `QUAD4R` at 20 MHz.
    - [ ] **Range:** 20 against 10 MHz with QUAD at the same weak spot.
 16. **Quick DC correction off** (ANALOG_RESEARCH §53), the likely cause of the short dashes. Off by default since 2026-12-26; the file `no_quick_dc_off` in `/data/local/tmp/odji/`, made before a start, leaves it on.
@@ -386,3 +386,6 @@ Merged on `dev` after v0.6.2 and tested on the PC only (ANALOG_RESEARCH §39.7).
    - [ ] Kill `dji_media_server` during Analog: `stays paused until Analog ends` in `menu_supervisor.log`, the picture stays, the service runs again afterwards.
    - [ ] Two recordings, each on an empty card or with the newest clip deleted between them: both are saved and named, also when DJI uses the same number again.
    - [ ] An O4 recording afterwards: normal.
+18. **Joystick direction** (issues 58 and 75; `menu_key_of()` in `n3_menu.h`; ANALOG_RESEARCH §5). DJI sends the codes turned by 180 degrees and turns them back in its own menu. Ours does the same now, for every N3, without a setting.
+   - [ ] DJI's menu: up goes up. Channel page in Analog: up, down, left and right all go where they are pushed.
+   - [ ] If one N3 differs from DJI's menu, note both directions and the codes in `analog_disp.log`; only then add a setting.

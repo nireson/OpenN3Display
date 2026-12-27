@@ -272,6 +272,21 @@ static menu_action menu_back(n3_menu *m)
     return (menu_action){ ACT_NONE, SET_COUNT, 0, 0, 0 };
 }
 
+/* Linux key code to menu key, 0 for any other. dji_glasses sends the joystick turned by 180 degrees, and
+ * DJI's own menu turns it back with a table for the model (zv300_gui_input.json), so this does too. */
+static int menu_key_of(unsigned code, menu_key_t *key)
+{
+    switch (code) {
+    case 103: *key = MK_DOWN; return 1;           /* KEY_UP */
+    case 108: *key = MK_UP; return 1;             /* KEY_DOWN */
+    case 105: *key = MK_RIGHT; return 1;          /* KEY_LEFT */
+    case 106: *key = MK_LEFT; return 1;           /* KEY_RIGHT */
+    case 28: case 352: *key = MK_OK; return 1;    /* KEY_ENTER, KEY_OK */
+    case 158: case 1: *key = MK_BACK; return 1;   /* KEY_BACK, KEY_ESC */
+    default: return 0;
+    }
+}
+
 static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
 {
     menu_action a = { ACT_NONE, SET_COUNT, 0, 0, 0 };

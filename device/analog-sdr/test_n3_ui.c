@@ -109,6 +109,26 @@ static n3_menu at_page(menu_page_t page)
 static menu_act_t act(n3_menu *m, menu_key_t k, uint64_t now) { return menu_key(m, k, now).act; }
 static int tile(const n3_menu *m) { return menu_tile(m->page, m->row, m->col); }
 
+/* The codes a push sends on the goggles (issue 75), and where the cursor of the channel page must go. */
+static void menu_directions(void)
+{
+    static const struct { unsigned code; int band, ch; } push[] = {
+        { 108, -1, 0 }, { 103, 1, 0 }, { 106, 0, -1 }, { 105, 0, 1 }, /* up, down, left, right */
+    };
+    menu_key_t key;
+    for (unsigned i = 0; i < 4; i++) {
+        n3_menu m = at_page(MP_CHANNEL);
+        m.band = 2;
+        m.ch = 3;
+        CHECK(menu_key_of(push[i].code, &key));
+        menu_key(&m, key, 11 * S);
+        CHECK(m.band == 2 + push[i].band && m.ch == 3 + push[i].ch);
+    }
+    CHECK(menu_key_of(28, &key) && key == MK_OK);
+    CHECK(menu_key_of(158, &key) && key == MK_BACK);
+    CHECK(!menu_key_of(116, &key)); /* power */
+}
+
 static void menu_opening(void)
 {
     n3_menu m = ready();
@@ -408,6 +428,7 @@ static void menu_channel(void)
 
 static void suite_menu(void)
 {
+    menu_directions();
     menu_opening();
     menu_no_stick();
     menu_tiles();

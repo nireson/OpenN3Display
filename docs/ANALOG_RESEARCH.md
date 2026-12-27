@@ -139,7 +139,8 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
        1. A `Selector5(..., type=3)` row only renders the label, current value, and `>` arrow; its child submenu (`AddSubMenu(..., __vmt_DuThemedControlsLevel3Menu, ...)`) **must** contain a `RadioGroup5(..., title=NULL, type=7, ds, &ref)` child item to render the selectable options list.
        2. Cloned `MxBindableMenuItemSelectorDataSource` VMTs must set `dst_vmt[2] = g_vmt_selds` (so `EwCastObject` succeeds), **and** restore `*(void **)(obj + 0x00) = dst_vmt` and `*(void **)(obj + 0x18) = dst_vmt` *after* `EwNewObjectIndirect(dst_vmt, NULL)` because `MxBindableMenuItemSelectorDataSource__Init` overwrites both VMT pointers back to the base class!
    - **Hardware Input Discovery (`gpio_keys` vs `omc_keys`):**
-     - On N3, `event0` (`gpio_keys`) carries the 2 hardware GPIO buttons (`KEY_ENTER=28` = 5D Center, `KEY_BACK=158` = Back), while `event3` (`omc_keys`, `103/108/105/106`) is bridged by `dji_glasses` from the OMC MCU.
+     - On N3, `event0` (`gpio_keys`) carries the 2 hardware GPIO buttons (`KEY_ENTER=28` = 5D Center, `KEY_BACK=158` = Back), while `event3` (`omc_keys`, `103/108/105/106`) is made by `dji_glasses` from the joystick's analog voltage.
+     - **The joystick's codes are turned by 180 degrees** (issues 58 and 75): up sends 108, down 103, left 106, right 105. The same fixed table of voltages is used on every N3 `[OFFLINE]`. DJI's menu turns them back with `/system/etc/gui/zv300_gui_input.json`, which is picked by the model alone. In DJI's log of one N3, 105 (`KEY_LEFT`) seeks forward as "Key Right" `[LIVE]`. Our menu took the codes as they are up to v0.6.3; `menu_key_of()` in `n3_menu.h` turns them back now. The reporter of issue 75 tested the same swap on goggles. **Not proven:** this build on goggles, and left/right for issue 58, which cannot be seen on the tile pages because they wrap.
      - Therefore, `n3_analog_disp` implements a zero-overhead **2-Button On-Screen Analog Settings Menu** (`Tap OK` = open/change/select, `Tap Back` = next row, `Hold Back 1.2s` = exit to O4) alongside full 4-way key support whenever `event3` is active.
    - **Cold-Boot Standalone SELinux Architecture (`n3_menu_supervisor.sh` + `/vendor/odji_*`):**
      - `dji_glasses` must run in `u:r:dji_services:s0` (to receive 5D joystick events and bind `@/duss/mb/0x1c00`), and under N3 Enforcing SELinux both `u:r:dji_services:s0` and cold-boot `u:r:start_dji_system:s0` can only execute `vendor_file`-labeled binaries (and cannot `mkdir` subdirectories in `/vendor`).
@@ -3558,7 +3559,7 @@ It is the normal way now; `no_hw_replay` is the bench file for the software one,
 
 ### 52.2 The recorder lost a fifth of the pictures
 
-`[LIVE]` 19.2, 19.6 and 21.1 % of the pictures of the three clips, all because the queue of 8 was full, and nearly every picture had only half its lines. The time stamps are right. A picture took 9.3 ms of CPU and 16 to 17 ms of time: the recorder (nice 8) waited for other programs. NatasFX found the same in [pull request 74](https://github.com/nitinbngowda/OpenN3Display/pull/74) and measured 16 to 19 % lost at nice 8, 3.5 % at 0 and 0.1 % at -4, with the same live picture. Taken over from there:
+`[LIVE]` 19.2, 19.6 and 21.1 % of the pictures of the three clips, all because the queue of 8 was full, and nearly every picture had only half its lines. The time stamps are right. A picture took 9.3 ms of CPU and 16 to 17 ms of time: the recorder (nice 8) waited for other programs. NatasFX found the same in [pull request 74](https://github.com/nitinbngowda/OpenN3Display/pull/74) and measured 16 to 19 % lost at nice 8, 3.5 % at 0 and 0.1 % at -4, with the same live picture. With the menu open that build still lost 21 % in QUAD, and a clip on the SD card 1.85 %. Taken over from there:
 
 - **nice -4**: ahead of DJI's programs, behind the live picture (its helpers have -10, decoder and drawing are real time).
 - **Half the lines stay** once the recorder fell behind for 15 pictures in a row (one long stall is not that), for as long as the pictures keep their size. It went back after 10 s before, which would now lose pictures and change the sharpness every 10 s.
@@ -3592,7 +3593,7 @@ Every picture of the three clips was checked by a script (12,441 pictures), and 
 - The recorder stored half the lines, so each dash looks twice as high in a clip as in the live picture.
 - No black picture, none repeated, no line torn sideways, no loss of colour.
 
-**Open:** a smaller rest after a jump. It needs raw I/Q with the dashes in it, in DUAL, where they are most frequent.
+**Open:** a smaller rest after a jump. It needed raw I/Q with the dashes in it, in DUAL, where they are most frequent. That was recorded the next day: §53.
 
 **The build:** `s2_sdr_daemon` `8b575a8c`, `n3_analog_disp` `98622c5e`; hooks and launcher as in §51. All 89 test files, 1,728 passed, 4 skipped (they need Linux). With these files the replay ran once more on goggles: speed 1.002, 1,043 of 1,043 pictures, and the radio started at 20 MHz on four antennas `[LIVE]`.
 

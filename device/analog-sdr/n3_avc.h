@@ -561,7 +561,8 @@ static int avc_run(int synth, int wide, int osd) {
         return 1;
     /* Ahead of DJI's programs, behind the live picture (its helpers have nice -10, the decoder and the rows ahead of the
      * scan are real time). With nice 8 three clips from the menu lost 19 to 21 % of their pictures (goggles, 2026-12-26).
-     * NatasFX measured 16 to 19 % there, 3.5 % with 0 and 0.1 % with -4, and the same live picture (pull request 74). */
+     * NatasFX measured 16 to 19 % there, 3.5 % with 0 and 0.1 % with -4, and the same live picture; with
+     * the menu open still 21 % (pull request 74). */
     if (setpriority(PRIO_PROCESS, 0, -4))
         fprintf(stderr, "AVC: priority not raised, errno=%d\n", errno); /* slower, but it records */
     /* Scaling one 1080p frame on this thread alone kept up with 41 of 59.94 fps
