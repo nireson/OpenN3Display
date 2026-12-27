@@ -3596,22 +3596,40 @@ Every picture of the three clips was checked by a script (12,441 pictures), and 
 
 **The build:** `s2_sdr_daemon` `8b575a8c`, `n3_analog_disp` `98622c5e`; hooks and launcher as in §51. All 89 test files, 1,728 passed, 4 skipped (they need Linux). With these files the replay ran once more on goggles: speed 1.002, 1,043 of 1,043 pictures, and the radio started at 20 MHz on four antennas `[LIVE]`.
 
-## 53. The radio's quick DC correction, the likely cause of the short dashes (2026-12-26)
+## 53. The radio's quick DC correction, a cause of the short dashes (2026-12-26, on goggles 2026-12-27)
 
-**Not proven on the owner's goggles yet.** The change below is built and tested on the PC only.
+**Not proven:** 10 MHz, a weak signal, range, a flight. On goggles at 20 MHz with a strong signal the disturbance is gone (table below) `[LIVE]`.
 
 L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one that sets a new value every millisecond. The quick one leaves its correction out for the first 32 samples of each millisecond. At 15.36 MSPS that is 2.08 us, and the raw offset stays in the signal for that long. After it the new value is a small step.
 
 - This has the length and the clock of the short dashes in the clips (§52.4). It also fits the ones that `n3_iq_dc.h` leaves over: it works in blocks of 64 samples and cannot follow a pulse of 32.
 - §27.6 found that the switch in the calibration tables (`0x731d1b24`) does nothing here. On the N3 the program does not take it from there.
 - The word that does: L1C `0x710152c8`, stock `735df36e` = `bfi r3, lr, #29, #1`, which copies the switch into bit 29 of the receiver's descriptor. `735df36f` = `bfc r3, #29, #1` always clears that bit `[OFFLINE]` (both decoded with `objdump`).
-- Not measured by us yet: how large the offset is in those 32 samples, and how much of it the change takes away.
 
 **What the code does.** `n3_lk_load` and the shell path in `s2_rf_switch.sh` read the word before the radio starts, change it only when it is stock, and read it back. It is radio RAM, gone at the next radio reset. Opt-out for comparisons: an empty file `/data/local/tmp/odji/no_quick_dc_off`, made before Analog starts.
 
-**Open, needs goggles and a transmitter:**
+**On goggles** (one N3, one camera, A1 at -20 dB, still scene, 20 MHz) `[LIVE]`. The start log says `quick DC correction off`, so the stock word was there. Raw FM of 272 ms, each block of 16 samples compared with two lines before and averaged over all milliseconds, in units of the noise (about 3 is chance):
 
-1. The log must say `quick DC correction off`. We have no copy of L1C, so the stock word is first checked there.
-2. The same bright still scene with and without the opt-out file, DUAL and QUAD, 10 and 20 MHz: dashes per picture.
-3. §27.6 saw jumps at two times of the millisecond, 0.3 ms apart. Whether both go is not known.
-4. Range: without the quick correction the slow one alone must hold the offset, also right after a gain step and when warm.
+| | Correction on, as before | Off |
+| --- | ---: | ---: |
+| Highest place of the ms, QUAD, three dumps | 27, 26, 19 | 2.7, 2.6, 3.0 |
+| The same, DUAL | 9, 10, 10 | 2.6, 2.9, 2.7 |
+| Series of 64 pictures with visible dashes on the radio's clock | 8 of 20 | 0 of 14 |
+
+- It is one place of the millisecond, 32 samples long. The second place 0.3 ms away that a fold of pictures shows can come from the fold itself: one field is 16 ms and 10,494 samples, so two fields folded with separate starts show one place twice. §27.6 and §52.4 should be read with that in mind.
+- The dashes come and go. One start with the correction on had none that could be seen, so a count of a still scene proves little.
+- 10 MHz: nothing stood out with it on (at most 4.0) or off (at most 3.0).
+
+**Open:** 10 MHz with visible dashes, a flight, and range: without the quick correction the slow one alone must hold the offset, also right after a gain step and when warm.
+
+## 54. DJI's own recorder during Analog (2026-12-27, one test)
+
+**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording, playback in DJI's album. Nothing of this is built in.
+
+Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
+
+- **Live picture:** 60.0 shown a second with the service on, 59.9 while recording, no late rows, no lost data. Decoding 10.6 ms instead of 10.0, cores 61/56/24/47 % instead of 58/52/24/46.
+- **Clip:** 1080p H.264, 18.3 Mbit/s, all lines. 3,585 pictures, 35 lost (1.0 %), 3 repeated, 2 torn. A lost picture shows as one in which both fields are new; two lost in a row cannot be told.
+- **Speed:** it plays about 20 % too slowly. The recorder is set to 50 a second, and the test client cannot change that. The 152 jumps in the clip's times are not lost pictures.
+- Our own recorder lost 19 to 21 % and stored half the lines on the same goggles (§52), before its priority was raised.
+- DJI's `test_record_script.sh` formats the SD card. Never run it.
