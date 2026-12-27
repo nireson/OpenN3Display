@@ -7,7 +7,7 @@ All notable changes to **OpenN3Display** are documented in this file.
 Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
 
 - **The Analog settings start fresh once.** The first update from v0.6.3 or older drops the saved settings and the channel on the goggles. Later updates keep what users save. New defaults: 20 MHz (was 10), 4:3 (was 16:9), Auto level on and Chroma smooth on (both were off). Channel R5 and Quad stay the defaults. `[LIVE]` (§54.7)
-- **Analog: less delay.**
+- **Analog: lower latency.**
   - Rows ahead of the scan: each strip is drawn just before the LCD reads it, at DJI's 60 or 59.94 Hz. The LCD's timing is not changed. Whole pictures are still drawn while the menu is open. Under 30 ms glass-to-glass on average in our test (29.6 ms over 42 flashes, 95 % range of the average 27.7 to 31.4 ms, filmed at 120 pictures a second with one analog camera and one Goggles N3). Not comparable with the 40–50 ms of v0.6.3, which was another film and setup. `[LIVE]` (§49 to §51, §54.4, [ANALOG_LCD_TIMING.md](docs/ANALOG_LCD_TIMING.md))
   - NTSC pictures are decoded in shorter strips, and the last radio samples are handed over sooner (#57 by NatasFX). `[LIVE]`
   - Log files are written by a thread of their own, so slow storage can't hold up a picture. `[LIVE]` (§51)
