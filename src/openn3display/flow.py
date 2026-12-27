@@ -538,9 +538,13 @@ def version_strip(m: Model) -> Strip | None:
             (app_update_button(m),),
         )
     if g.pc_only:
+        text = "Add Persistent Root and the goggles menu to use it without one."
+        # No update card here: the next start replaces the files by itself.
+        if g.installed.data == "older" and version_key(g.installed.version) <= version_key(LAST_WITH_OLD_SETTINGS):
+            text = "The next start updates the goggles. Their Analog settings start fresh, this one time."
         return Strip(
             "Analog runs from this PC",
-            "Add Persistent Root and the goggles menu to use it without one.",
+            text,
             (("Set up on goggles", "review"), ("Uninstall", "uninstall")),
         )
     if g.action == "current":
@@ -813,7 +817,7 @@ def update_banner(m: Model) -> Banner | None:
         return None
     if m.app_updated and not (streaming or m.setup == "install" or m.uninstall == "run"):
         return Banner("done", f"Updated to {__version__}",
-                      "Your settings were kept. If the goggles need new files, the Analog page offers Update now.",
+                      "The app's settings were kept. If the goggles need new files, the Analog page offers Update now.",
                       (("Close", "app_update_later", "ghost"),))
     return None
 

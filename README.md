@@ -84,7 +84,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 - **Four antennas (QuadFusion).** By default the goggles combine all four antennas into one cleaner picture. Under **Settings > Antenna** in the goggles menu you can choose Dual, Auto, 2 or 3 instead. Dual, Auto, 2 and 3 use Quad's detector too (new since v0.6.3).
 - **10 or 20 MHz bandwidth**, chosen under **Settings > Bandwidth** in the goggles menu. 20 MHz is the default (new since v0.6.3, also after an update) and runs on the antennas you selected. A change takes effect at the next start (the tile shows "10 MHz next start" until then).
 - **All 40 channels** (bands A, B, E, F and R), from the app or with the joystick in flight.
-- **Find channel** (on the goggles, or **Scan channels** in the app) searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)).
+- **Find channel** on the goggles searches for your drone and switches to it. With one transmitter on A1, 10 of 10 searches ended on the right channel ([test](docs/ANALOG_RESEARCH.md#324-the-new-version-on-the-goggles)). **Scan channels** in the app only shows how strong the signal is on R1 to R8. You pick the channel.
 
 ### Picture
 
@@ -100,8 +100,9 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 ### Recording (DVR)
 
-- **Recording to the SD card** in 1080p with DJI's own recorder. The clip shows the whole screen, with the status line and the menu. If DJI's recorder fails, our own takes over by itself and saves an MP4. There is nothing to set. Without a card nothing is recorded.
-- **Watching clips:** in DJI's album after you leave Analog, or on the PC: the app copies the last one.
+- **Recording to the SD card** in 1080p with DJI's own recorder. The clip shows the whole screen, with the status line and the menu. If DJI's recorder fails, our own takes over by itself and saves an MP4. There is nothing to set. Without a card nothing is recorded. Start Analog from the goggles' own menu to record, without the USB cable.
+- **Stop the recording before you switch the goggles off.** DJI's recorder finishes the file only when you stop. If the power goes off first, the whole clip may be lost (not tested).
+- **Watching clips:** in DJI's album after you leave Analog, or on the PC: with the USB cable in, the SD card shows up as a drive, and the clips are in `DCIM\100MEDIA`.
 
 <details>
 <summary><b>Technical details of Analog</b></summary>

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from fake_app import headless_app
-from openn3display import app as app_mod
+from openn3display import app as app_mod, flow
 from openn3display.app import Reading
 from openn3display.config import StreamConfig
 from openn3display.flow import Live
@@ -266,6 +266,21 @@ def test_failed_start_is_shown_and_frees_the_buttons() -> None:
     assert app.m.notices["Analog"].text == "ERROR: no radio"
 
 
+@pytest.mark.parametrize(("ok", "data"), [(True, "same"), (False, "older")])
+def test_a_start_with_pc_only_files_ends_the_notice_about_the_reset(ok: bool, data: str) -> None:
+    """The start replaced the files and dropped the old settings, so the strip must not announce it again."""
+    app = headless_app()
+    app.m.goggles = goggles("older", "none", "off", version="0.3.3")
+    ctl = _analog(app, None)
+    ctl.start_analog.return_value = (ok, "no radio")
+    with stand_ins() as ins:
+        ins.analog_cls.return_value = ctl
+        app._on_analog_start()
+        wait(lambda: ctl.start_analog.called and app.m.analog_busy == "" and app._fsm.is_idle)
+    assert app.m.goggles.pc_only and app.m.goggles.installed.data == data
+    assert ("start fresh" in flow.version_strip(app.m).text) == (not ok)
+
+
 # ------------------------------------------------------------------ streaming
 
 def test_failed_check_is_kept_and_the_screen_is_not_restored() -> None:
@@ -388,7 +403,6 @@ def test_every_button_the_screens_offer_does_something(window: Any) -> None:
     import re
     from pathlib import Path
 
-    from openn3display import flow
     from openn3display.ui import pages
 
     source = Path(flow.__file__).read_text(encoding="utf-8") + Path(pages.__file__).read_text(encoding="utf-8")

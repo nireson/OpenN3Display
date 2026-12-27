@@ -99,6 +99,21 @@ def test_the_card_says_when_the_goggles_settings_start_fresh() -> None:
     assert "kept" not in flow._done_view(model(OLD)).sub  # true after every update
 
 
+def test_without_the_goggles_menu_the_strip_says_it() -> None:
+    """With the files for use with this PC only, the next start replaces them and there is no update card."""
+    with patch.object(flow, "LAST_WITH_OLD_SETTINGS", "0.3.3"):
+        for data, version, fresh in (("older", "", True), ("older", "0.3.3", True), ("older", "0.3.4", False),
+                                     ("same", "0.3.3", False)):
+            m = model(goggles(data, "none", "off", version=version))
+            strip = flow.version_strip(m)
+            assert flow.offer(m) is None and strip is not None
+            assert ("start fresh" in strip.text) == fresh, (data, version)
+            assert [a for _t, a in strip.buttons] == ["review", "uninstall"]
+    m = model(goggles())
+    m.app_updated = True
+    assert "The app's settings were kept" in flow.update_banner(m).text
+
+
 def test_same_version_offers_no_update() -> None:
     m = model(goggles())
     strip = flow.version_strip(m)

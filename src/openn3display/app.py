@@ -800,7 +800,14 @@ class OpenN3DisplayApp(tk.Tk):
     def _on_analog_start(self) -> None:
         band, ch = self._channel()
         self._on_close_scan()
-        self._analog_op("start", "Starting Analog", lambda c: c.start_analog(band=band, ch=ch), "Analog didn't start")
+
+        def after() -> None:
+            g = self.m.goggles
+            if g is not None and g.pc_only:  # the start brought these files up to date (refresh_bundle)
+                self.m.goggles = replace(g, installed=replace(g.installed, data="same", version=__version__))
+
+        self._analog_op("start", "Starting Analog", lambda c: c.start_analog(band=band, ch=ch), "Analog didn't start",
+                        after=after)
 
     def _on_analog_stop(self) -> None:
         self._analog_op("stop", "Stopping Analog", lambda c: c.stop_analog(), "Analog didn't stop cleanly")
@@ -845,7 +852,9 @@ class OpenN3DisplayApp(tk.Tk):
                 self._notify("Copied your last clip", f"{result[0]} is in your Videos folder, under OpenN3Display.",
                              ("Open folder", "open_clips"), page="Analog")
             else:
-                self._notify("No clips yet", "There are no recordings on the goggles.", page="Analog")
+                # Over USB the SD card belongs to the PC, so an empty list doesn't mean that there are no clips.
+                self._notify("No clips found", "The app can't always read the SD card over USB. If the card shows up "
+                             "as a drive on this PC, look there in DCIM\\100MEDIA.", page="Analog")
 
         self._analog_op("copy", "Copying the last clip", copy, "The clip wasn't copied", after=after)
 
