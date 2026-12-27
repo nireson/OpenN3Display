@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from . import bundle as _bundle
+from . import bundle as _bundle, package_check
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
@@ -836,6 +836,8 @@ class AnalogController:
         has_scratch = "SCRATCH=1" in out
         has_persist, persist_detail = self.dev.check_persistent_root()
         if persist_detail.startswith(PERSIST_UNKNOWN):
+            if package_check.INCOMPLETE in persist_detail:
+                return False, f"Nothing was removed. {package_check.INCOMPLETE}"
             return False, (
                 "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
                 f"Check the USB driver on the Device page, then try again. ({persist_detail})"
