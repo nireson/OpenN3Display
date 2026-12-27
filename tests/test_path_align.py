@@ -38,7 +38,7 @@ def test_hook_arms_only_on_the_16_byte_format() -> None:
 
 def test_hook_moves_before_the_switch_and_puts_back_before_dji() -> None:
     hook = (ROOT / "s2_ap_hook.c").read_text(encoding="utf-8")
-    tune = _func(hook, "static uint32_t tune_5g_sync(")
+    tune = _func(hook, "static HOOK_SLOW uint32_t tune_5g_sync(")
     n3 = tune[tune.index("#else"):]
     # The radio takes the path modes when it prepares the new channel.
     assert n3.index("path_align_apply(&g_path_align);") < n3.index("REG32(L1C_SCAN_SLOT0) = w0;")

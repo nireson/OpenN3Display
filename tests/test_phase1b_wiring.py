@@ -40,9 +40,9 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
     for field, source in (("despike", "g_despike"), ("mono_comb", "g_mono_comb"), ("contrast", "g_contrast"),
                           ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness")):
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
-    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC in Low Latency Mode: 6), 8 strips only with the
+    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC: 6), 8 strips only with the
     # exp_strips8 bench file since the parfor row-threshold fix (ANALOG_RESEARCH §40.2, tests/test_parfor_plan.py)
-    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
+    assert re.search(r"c\.n_strips\s*= g_strips8 \|\| \(g_rows_ahead && fast\) \? CVBS_STRIPS_MAX : fast \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
@@ -138,11 +138,12 @@ def test_l2_pipelines_the_sync_path_and_falls_back() -> None:
     assert read.count("spec_submit(fd, next)") == 3
 
 
-PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "par3", "ren_us",
+PERF_FIELDS = ["mode", "fp16", "std", "il", "clr", "di", "ant", "fps", "dec_us", "steps", "par", "par3", "bal", "ren_us",
                "di_us",
                "arr2buf_us", "q_us", "late", "conc%", "err", "clk", "burst%", "L", "reacq", "slips", "holes", "ovr",
-               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "freezes", "freeze_max_ms",
-               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb"]   # bw5v2 only while the opt-in 20 MHz rules are sent
+               "dup", "txw", "m7lag_us", "pf", "cp", "dcfit", "bw5v2", "usb_ms", "rtdrop", "rtd", "cpu%", "freezes", "freeze_max_ms",
+               "restarts", "poll_ms", "majflt", "l2", "iqdrop", "iqpk_kb", "gi", "pk", "fix",
+               "iqdc", "iqdcst", "iqdcfit"]   # bw5v2 only with the opt-in 20 MHz rules, iqdc* not with no_iq_dc at 10 MHz
 
 
 def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
@@ -154,9 +155,22 @@ def test_perf_line_keeps_its_fields_and_adds_di_us() -> None:
     assert "g_di_us_acc = 0ULL;" in worker[worker.index("log_write(1, pb,"):]
 
 
+def test_fix_off_restarts_the_gain_when_its_rules_change() -> None:
+    """The old gain rules accept every level the new ones rest at: without a restart set-fix-off 16 shows nothing."""
+    handler = DAEMON[DAEMON.index('starts_with(line, "set-fix-off ")'):DAEMON.index('starts_with(line, "set-contrast ")')]
+    guard = ("if (((fix_was ^ g_fix_off) & FIX_OFF_GAIN) && g_rf_gain_mode == 0 && cur_mode == 1 && fd >= 0) {")
+    assert handler.index("const u32 fix_was = g_fix_off;") < handler.index("g_fix_off = (u32)clamp_int(") < handler.index(guard)
+    body = handler[handler.index(guard):]
+    assert body.index("apply_rf_gain_idx(fd, FIX_OFF_GAIN_START);") < body.index("n3_agc_reset_streaks(&g_agc);")
+
+
 def test_di_us_times_every_native_render() -> None:
     timed = _function(DAEMON, "render_native_timed")
-    assert "cvbs_render_native_rows(g_cv, dst, (int)SHM3_MAX_W, r0, r1);" in timed and "g_di_us_acc +=" in timed
+    slice_ = _function(DAEMON, "native_slice")
+    assert "cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);" in slice_
+    # NTSC: over the decode threads; otherwise all rows here, in one call. Timed either way.
+    assert "if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);" in timed
+    assert timed.index("else                     native_slice(0, r1 - r0, 0, &j);") < timed.index("g_di_us_acc +=")
     assert DAEMON.count("cvbs_render_native_rows(") == 1            # only there
     assert DAEMON.count("render_native_timed(") == 4                # its definition and the three callers
     assert "render_native_timed(" in _function(DAEMON, "video_stage_rows")
@@ -237,7 +251,7 @@ def test_push_and_recycle_are_counted() -> None:
 
 
 def test_new_settings_defaults_and_conf_version_stays() -> None:
-    assert "#define ANALOG_CONF_VERSION 3" in DISP
+    assert "#define ANALOG_CONF_VERSION 4" in (ROOT / "n3_conf.h").read_text(encoding="utf-8")
     init = _function(DISP, "input_init")
     assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
     assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
@@ -250,6 +264,7 @@ def test_new_settings_defaults_and_conf_version_stays() -> None:
 # A host build of the renderer's own conf code (copied out of n3_analog_disp.c, unchanged), with doubles for
 # what it calls. n3_analog_disp.c itself needs the goggles' libraries.
 HARNESS = r"""
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -269,20 +284,24 @@ static int test_rename(const char *from, const char *to)
 #define ferror(f) test_ferror(f)
 #define fclose(f) test_fclose(f)
 #define rename(a, b) test_rename(a, b)
+#ifdef _WIN32
+#include <fcntl.h>
+#define O_NOFOLLOW 0
+#define O_CLOEXEC _O_BINARY
+#endif
+#include "n3_conf.h"
 #define ANALOG_CONF_PATH "analog.conf"
-#define ANALOG_CONF_VERSION 3
+#define CHOICE_CONF_PATH "choice.conf"
 @DEFINES@
 enum { ANT_MODES = 5, ANT_DUAL = 3, ANT_QUAD = 4 };
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' };
 static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "QUAD" };
 static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n",
                                              "set-antenna dual\n", "set-antenna quad\n" };
-static int dvr_mode;
 typedef struct {
-    int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
+    int band_idx, ch_idx, std_mode, fast_bw, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
     int chroma_smooth, weak_adapt, rf_bw;
-    struct { int low_latency; } menu;
     const char *cmd_path;
 } input_ctl_t;
 static char sent[4096];
@@ -296,12 +315,17 @@ static int failures;
 #define CHECK(x) do { if (!(x)) { failures++; printf("line %d: %s\n", __LINE__, #x); } } while (0)
 static input_ctl_t fresh(void)
 {
-    input_ctl_t ic = { .ch_idx = 0, .preset = 1, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = 1,
-                       .saturation = 100, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
+    input_ctl_t ic = { .ch_idx = 0, .ant_mode = ANT_DUAL, .vsign_pos = 1, .aspect_16_9 = CONF_ASPECT169_DEFAULT,
+                       .auto_level = MENU_AUTO_LEVEL_DEFAULT, .saturation = 100, .despike = MENU_DESPIKE_DEFAULT, .mono_comb = MENU_MONO_COMB_DEFAULT,
                        .chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT, .weak_adapt = MENU_WEAK_ADAPT_DEFAULT,
                        .rf_bw = MENU_RF_BW_DEFAULT, .cmd_path = "analog.cmd" };
     sent[0] = 0;
     return ic;
+}
+/* Every setting; the bytes between the last one and the pointer are not set. */
+static int same(const input_ctl_t *a, const input_ctl_t *b)
+{
+    return !memcmp(a, b, offsetof(input_ctl_t, rf_bw) + sizeof a->rf_bw);
 }
 static void put(const char *text)
 {
@@ -311,52 +335,87 @@ static void put(const char *text)
     fputs(text, f);
     fclose(f);
 }
-/* The receiver's defaults: levels neutral, despike/mono_comb/weak_adapt on, chroma_smooth off. */
+/* The defaults: levels neutral, all four filters on. */
 static int neutral(const input_ctl_t *ic)
 {
     return !ic->brightness && !ic->contrast && !ic->gamma && !ic->sharpness && ic->despike == 1 &&
-           ic->mono_comb == 1 && ic->chroma_smooth == 0 && ic->weak_adapt == 1;
+           ic->mono_comb == 1 && ic->chroma_smooth == 1 && ic->weak_adapt == 1;
 }
 static int sent_tuning(void)
 {
     static const char *const cmds[] = { "set-brightness", "set-contrast", "set-gamma", "set-sharpness",
-                                        "set-despike", "set-mono-comb", "set-chroma-smooth", "set-weak-adapt",
+                                        "set-despike", "set-mono-comb", "set-weak-adapt",
                                         "set-bw" };
     for (unsigned i = 0; i < sizeof cmds / sizeof cmds[0]; i++) if (strstr(sent, cmds[i])) return 1;
     return 0;
 }
 int main(void)
 {
-    /* A conf saved before Phase 1B: levels neutral, both filters on, and nothing new is sent. */
-    input_ctl_t ic = fresh();
-    put("conf_v=2\nband=F\nch=4\nstd=1\nfast_bw=0\npreset=1\nauto_level=1\nvsign=1\naspect169=0\nosd=1\n"
-        "saturation=90\ndvr_mode=2\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.band_idx == 1 && ic.ch_idx == 3 && ic.std_mode == 1 && ic.auto_level == 1 && ic.saturation == 90);
-    CHECK(neutral(&ic) && !sent_tuning());
-    CHECK(strstr(sent, "set-sat 90\n") && strstr(sent, "set-auto-level 1\n") && strstr(sent, "renderer-yuv 1\n"));
-    /* conf_v=1 and no conf at all: the same */
+    /* What v0.5.0, v0.6.0, v0.6.1, v0.6.2 and v0.6.3 wrote, every setting off its default then, and a file without a version:
+     * all of it is dropped, with the channel, and this version's defaults are sent. Then the same from the file left behind. */
+    input_ctl_t ic, defaults = fresh();
+    char want[sizeof sent];
+    put(NULL);
+    load_and_apply_analog_conf(&defaults, 0, 0);
+    strcpy(want, sent);
+    CHECK(neutral(&defaults) && !sent_tuning() && defaults.auto_level == 1 && defaults.aspect_16_9 == 0 && defaults.rf_bw == 5);
+    CHECK(defaults.saturation == 100 && defaults.show_osd == fresh().show_osd && defaults.std_mode == 0 && defaults.fast_bw == 0);
+    CHECK(!strcmp(want, "renderer-yuv 1\nset-standard 0\nset-vmode quality\nset-preset 1\nset-auto-level 1\nset-antenna dual\n"
+                        "set-ntsc-vflip 1\nset-aspect 4:3\nset-sat 100\nset-chroma-smooth 1\n"));
+    static const char *const versions[] = { "", "conf_v=1\n", "conf_v=2\n", "conf_v=3\n" };
+    static const char *const extra[] = { "", "chroma_smooth=0\nweak_adapt=0\nrf_bw=4\n", "chroma_smooth=1\nweak_adapt=1\nrf_bw=5\nlow_latency=1\n" };
+    for (unsigned i = 0; i < 12; i++) {
+        char conf[512];
+        snprintf(conf, sizeof conf, "%sband=F\nch=4\nstd=2\nfast_bw=1\npreset=0\nauto_level=0\nvsign=0\naspect169=1\nosd=0\nsaturation=60\n"
+                 "dvr_mode=2\nbrightness=5\ncontrast=-10\ngamma=15\nsharpness=2\ndespike=0\nmono_comb=0\n%s", versions[i % 4], extra[i / 4]);
+        put(conf);
+        FILE *f = fopen(CHOICE_CONF_PATH, "w");
+        fputs("1 3\n", f);
+        fclose(f);
+        for (int again = 0; again < 2; again++) {
+            ic = fresh();
+            load_and_apply_analog_conf(&ic, 0, 0);
+            CHECK(same(&ic, &defaults) && !strcmp(sent, want));
+            CHECK(access(CHOICE_CONF_PATH, F_OK) != 0);
+        }
+    }
+    /* The new file can't be written (a full /data): the defaults all the same, and the next start tries again. */
+    put("conf_v=3\nband=F\nch=4\nbrightness=5\nrf_bw=4\n");
+    fail_rename = 1;
     ic = fresh();
-    put("conf_v=1\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(neutral(&ic) && !sent_tuning() && ic.preset == 1);
+    CHECK(same(&ic, &defaults) && !strcmp(sent, want));
+    fail_rename = 0;
+    ic = fresh();
+    load_and_apply_analog_conf(&ic, 0, 0);
+    CHECK(same(&ic, &defaults) && conf_get_int(ANALOG_CONF_PATH, "conf_v", 0) == 4);
+    /* A channel given at the start stays through a reset. */
+    ic = fresh();
+    ic.band_idx = 4; ic.ch_idx = 0;
+    put("conf_v=3\nband=F\nch=4\n");
+    load_and_apply_analog_conf(&ic, 1, 1);
+    CHECK(ic.band_idx == 4 && ic.ch_idx == 0);
+    /* What is saved from now on stays, all of it, over any number of starts. */
+    ic = defaults;
+    ic.band_idx = 1; ic.ch_idx = 3; ic.std_mode = 2; ic.fast_bw = 1; ic.auto_level = 0; ic.vsign_pos = 0; ic.aspect_16_9 = 1;
+    ic.show_osd = !ic.show_osd; ic.saturation = 60; ic.brightness = 5; ic.contrast = -10; ic.gamma = 15; ic.sharpness = 2;
+    ic.despike = ic.mono_comb = ic.chroma_smooth = ic.weak_adapt = 0; ic.rf_bw = 4;
+    save_analog_conf(&ic);
+    for (int again = 0; again < 3; again++) {
+        input_ctl_t kept = fresh();
+        load_and_apply_analog_conf(&kept, 0, 0);
+        CHECK(same(&kept, &ic));
+        CHECK(strstr(sent, "set-auto-level 0\n") && strstr(sent, "set-aspect 16:9\n") && !strstr(sent, "set-chroma-smooth"));
+        save_analog_conf(&kept);
+    }
     /* A saved QUALITY (the older decoder: 36 fps, lat_us ~40 ms) is never restored at start. */
     ic = fresh();
-    put("conf_v=3\npreset=0\n");
+    put("conf_v=4\npreset=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.preset == 1 && strstr(sent, "set-preset 1\n"));
-    ic = fresh();
-    ic.preset = 0;   /* whatever the caller had: a saved HYBRID is HYBRID */
-    put("conf_v=3\npreset=1\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.preset == 1);
-    ic = fresh();
-    put(NULL);
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(neutral(&ic) && !sent_tuning() && strstr(sent, "set-sat 100\n"));
+    CHECK(strstr(sent, "set-preset 1\n") && !strstr(sent, "set-preset 0"));
     /* Saved choices are loaded and sent; a saved filter off is a choice too. */
     ic = fresh();
-    put("conf_v=2\nbrightness=5\ncontrast=-10\ngamma=20\nsharpness=2\ndespike=0\nmono_comb=0\n");
+    put("conf_v=4\nbrightness=5\ncontrast=-10\ngamma=20\nsharpness=2\ndespike=0\nmono_comb=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(ic.brightness == 5 && ic.contrast == -10 && ic.gamma == 20 && ic.sharpness == 2);
     CHECK(ic.despike == 0 && ic.mono_comb == 0);
@@ -364,78 +423,72 @@ int main(void)
                        "set-mono-comb 0\n") != NULL);
     /* Defaults are not sent, others are: one filter left on, the other off. */
     ic = fresh();
-    put("conf_v=2\nbrightness=0\ncontrast=15\ngamma=0\nsharpness=0\ndespike=1\nmono_comb=0\n");
+    put("conf_v=4\nbrightness=0\ncontrast=15\ngamma=0\nsharpness=0\ndespike=1\nmono_comb=0\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(ic.despike == 1 && ic.mono_comb == 0);
     CHECK(strstr(sent, "set-contrast 15\n") && !strstr(sent, "set-brightness") && !strstr(sent, "set-despike"));
     CHECK(strstr(sent, "set-mono-comb 0\n") != NULL);
-    /* The weak-signal filters: conf_v=2 chroma_smooth=1 migrates to off (v0.6.0 default); conf_v=3 keeps choice. */
-    ic = fresh();
-    put("conf_v=2\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 1 && ic.rf_bw == 5);
-    CHECK(!strstr(sent, "set-chroma-smooth") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
-    ic = fresh();
-    put("conf_v=3\nchroma_smooth=1\nweak_adapt=1\nrf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 1 && ic.weak_adapt == 1 && ic.rf_bw == 5);
-    CHECK(strstr(sent, "set-chroma-smooth 1\n") && !strstr(sent, "set-weak-adapt") && !strstr(sent, "set-bw"));
-    ic = fresh();
-    put("conf_v=3\nchroma_smooth=0\nweak_adapt=0\nrf_bw=4\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.chroma_smooth == 0 && ic.weak_adapt == 0 && ic.rf_bw == 4);
-    CHECK(strstr(sent, "set-weak-adapt 0\n") && !strstr(sent, "set-chroma-smooth"));
-    /* rf_bw is a choice only in a conf_v >= 2 conf (older ones saved the bandwidth of the moment), and only 4 or 5. */
-    ic = fresh();
-    put("rf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4 && !sent_tuning());
-    ic = fresh();
-    put("conf_v=1\nrf_bw=5\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4);
-    ic = fresh();
-    put("conf_v=2\nrf_bw=7\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.rf_bw == 4);
+    /* The weak-signal filters: each saved value counts; Chroma smooth is sent when on, the receiver starts without it. */
+    for (int on = 0; on < 2; on++) {
+        ic = fresh();
+        put(on ? "conf_v=4\nchroma_smooth=1\nweak_adapt=1\n" : "conf_v=4\nchroma_smooth=0\nweak_adapt=0\n");
+        load_and_apply_analog_conf(&ic, 0, 0);
+        CHECK(ic.chroma_smooth == on && ic.weak_adapt == on && !strstr(sent, "set-bw"));
+        CHECK((strstr(sent, "set-chroma-smooth 1\n") != NULL) == on && (strstr(sent, "set-weak-adapt 0\n") == NULL) == on);
+    }
+    /* 10 MHz is a choice only from conf_v=4 on: up to v0.6.3 it was the default and saved as such. Everything else is 20. */
+    static const struct { const char *conf; int bw; } widths[] = {
+        { NULL, 5 }, { "rf_bw=4\n", 5 }, { "conf_v=1\nrf_bw=5\n", 5 }, { "conf_v=2\nrf_bw=4\n", 5 }, { "conf_v=3\nrf_bw=4\n", 5 },
+        { "conf_v=4\nrf_bw=4\n", 4 }, { "conf_v=4\nrf_bw=5\n", 5 }, { "conf_v=4\nrf_bw=7\n", 5 }, { "conf_v=4\n", 5 } };
+    for (unsigned i = 0; i < sizeof widths / sizeof widths[0]; i++) {
+        ic = fresh();
+        put(widths[i].conf);
+        load_and_apply_analog_conf(&ic, 0, 0);
+        CHECK(ic.rf_bw == widths[i].bw && !sent_tuning() && !strstr(sent, "set-bw"));
+    }
     /* Values off the menu's grid or out of range are ignored. */
     ic = fresh();
-    put("conf_v=2\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
+    put("conf_v=4\nbrightness=25\ncontrast=3\ngamma=-25\nsharpness=7\n");
     load_and_apply_analog_conf(&ic, 0, 0);
     CHECK(neutral(&ic) && !sent_tuning());
     /* Saved and read back. */
     ic = fresh();
     ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
-    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 5;
+    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 4;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
     CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
-    CHECK(back.rf_bw == 5 && !strstr(sent, "set-bw"));
+    CHECK(back.rf_bw == 4 && !strstr(sent, "set-bw"));
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
     if (f) fclose(f);
-    CHECK(strncmp(text, "conf_v=3\n", 9) == 0);
-    /* Low Latency: Off for a conf without the key (v0.6.3 and older), each mode saved and read back, a value from a
-     * later version is Standard. The receiver only hears on or off. */
-    ic = fresh();
-    put("conf_v=3\nrf_bw=4\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.menu.low_latency == LOW_LATENCY_OFF && strstr(sent, "set-low-latency 0\n"));
-    for (int mode = 0; mode < LOW_LATENCY_MODES; mode++) {
+    CHECK(strncmp(text, "conf_v=4\n", 9) == 0);
+    CHECK(!strstr(text, "low_latency") && !strstr(text, "preset") && !strstr(text, "dvr_mode")); /* settings there are no more */
+    /* low_latency= of an earlier version, whatever it says, changes nothing: the same settings, the same commands, and it
+     * is not saved again. The saved Chroma smooth and filters stay, which the old mode had turned off. */
+    static const char *const said_before[] = { "", "low_latency=0\n", "low_latency=1\n", "low_latency=2\n",
+                                               "low_latency=9\n", "low_latency=\n", "low_latency=x\n" };
+    input_ctl_t first = fresh();
+    for (unsigned i = 0; i < sizeof said_before / sizeof said_before[0]; i++) {
+        char conf[256];
+        snprintf(conf, sizeof conf, "conf_v=4\n%schroma_smooth=1\ndespike=0\nmono_comb=0\nweak_adapt=0\nosd=1\n", said_before[i]);
         ic = fresh();
-        ic.menu.low_latency = mode;
+        put(conf);
+        load_and_apply_analog_conf(&ic, 0, 0);
+        if (!i) { first = ic; strcpy(want, sent); }
+        CHECK(same(&ic, &first) && !strcmp(sent, want));
+        CHECK(ic.chroma_smooth == 1 && !ic.despike && !ic.mono_comb && !ic.weak_adapt && ic.show_osd);
+        CHECK(strstr(sent, "set-chroma-smooth 1\n") && !strstr(sent, "low-latency"));
         save_analog_conf(&ic);
-        back = fresh();
-        load_and_apply_analog_conf(&back, 0, 0);
-        CHECK(back.menu.low_latency == mode && strstr(sent, mode ? "set-low-latency 1\n" : "set-low-latency 0\n"));
+        f = fopen(ANALOG_CONF_PATH, "r");
+        memset(text, 0, sizeof text);
+        CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);
+        if (f) fclose(f);
+        CHECK(!strstr(text, "low_latency") && strstr(text, "chroma_smooth=1\n") && strstr(text, "despike=0\n"));
     }
-    ic = fresh();
-    put("conf_v=3\nlow_latency=9\n");
-    load_and_apply_analog_conf(&ic, 0, 0);
-    CHECK(ic.menu.low_latency == LOW_LATENCY_STANDARD);
     /* A failed write, close or rename leaves the last good analog.conf and no .tmp behind. */
     for (int how = 0; how < 3; how++) {
         put("conf_v=3\nbrightness=5\n");
@@ -482,9 +535,8 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
              "SATURATION_STEP")
     defines = "\n".join(re.search(rf"^#define {n} .*$", DISP, re.M)[0] for n in names)
     defines += "\n" + "\n".join(re.search(rf"^#define {n} .*$", MENU, re.M)[0]
-                                for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT",
+                                for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT", "MENU_AUTO_LEVEL_DEFAULT",
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
-    defines += "\n" + re.search(r"^enum \{ LOW_LATENCY_OFF.*$", MENU, re.M)[0]
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))
@@ -493,7 +545,7 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     src.write_text(HARNESS.replace("@DEFINES@", defines).replace("@FUNCTIONS@", functions), encoding="utf-8")
     exe = work / "conf_harness.exe"
     extra = os.environ.get("N3_TEST_CFLAGS", "").split()
-    subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", *extra, src, "-o", exe],
+    subprocess.run([compiler, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", *extra, "-I", ROOT, src, "-o", exe],
                    check=True, timeout=90)
     return exe
 

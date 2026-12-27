@@ -63,6 +63,10 @@ static int quad_path_align(int fd) { (void)fd; return pa_calls < 2 ? pa_rc[pa_ca
 #define ODJI_TUNE_QUAD4R (1u << 1)
 static unsigned quad4r;                      /* QUAD at 10 MHz: the daemon asks for 4 chains */
 static unsigned quad4r_wanted(void) { return quad4r; }
+/* 20 MHz with several antennas (test_bw20_antennas.py): not here */
+static int g_radio_new, g_bw5_say;
+static int bw5_multi_on(void) { return 0; }
+static int radio_runs_4r(int fd) { (void)fd; return 0; }
 struct odji_rsp { u32 magic, cmd, status, len; };
 static u32 g_rf_bw = 4u;
 static u64 t_ms = 1600;
@@ -496,9 +500,14 @@ def test_recovery_says_recovered_only_after_a_confirmed_tune() -> None:
 def test_other_tunes_are_ordinary_retunes() -> None:
     """Channel changes, fine tuning, set-nf and the DUAL heal tune a radio that is already up:
     no wait, both hops, as verified in AR section 20.3."""
-    assert DAEMON.count("g_first_tune = ") == 4             # set and cleared around the two first tunes
-    # the definition and 9 calls (incl. the QUAD switch and the 10 MHz QUAD ring-rate retune, quad_rate_action)
-    assert DAEMON.count("n3_tune_and_clock(") == 10
+    # set and cleared around the three first tunes: the start, the recovery, and at 20 MHz the one before a scan
+    assert DAEMON.count("g_first_tune = ") == 6
+    before_scan = _between(DAEMON, "static void bw5_tune_before_scan(int fd, u32 nf)\n{", "\n}")
+    assert re.search(r"if \(g_rf_bw != 5u \|\| !g_radio_new \|\| !nf\) return;\s*g_first_tune = first_tune_no\(\);"
+                     r"\s*\(void\)n3_tune_and_clock\(fd, nf\);\s*g_first_tune = 0u;", before_scan)
+    # the definition and 11 calls (incl. the QUAD switch, the 10 MHz QUAD ring-rate retune, quad_rate_action, the
+    # retune after a refused 20 MHz stream, bw5_ladder, and the tune before a scan)
+    assert DAEMON.count("n3_tune_and_clock(") == 12
     assert "static u32 first_tune_no(void) { return g_start_tries ? g_start_tries : 1u; }" in DAEMON
 
 

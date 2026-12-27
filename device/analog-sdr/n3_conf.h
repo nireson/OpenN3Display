@@ -10,10 +10,17 @@
 
 #define CONF_MAX 4096
 
+/* conf_v= in analog.conf. Files of up to v0.6.3 have 3 or less, and nothing in them counts (conf_start_fresh). From 4 on
+ * every saved value is the user's choice and stays. So keep this number when a default changes; raise it only to drop
+ * everybody's settings again. */
+#define ANALOG_CONF_VERSION 4
+#define CONF_ASPECT169_DEFAULT 0 /* aspect169= when nothing is saved: 4:3 */
+
 /* Bytes read, 0 when the file is missing or empty, -1 when it can't be read whole. */
 static int conf_read(const char *path, char buf[CONF_MAX + 1])
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    buf[0] = '\0';
     if (fd < 0) return access(path, F_OK) == 0 ? -1 : 0;
     int n = 0;
     for (;;) {
@@ -71,5 +78,19 @@ static int conf_set_int(const char *path, const char *key, int value)
     if (ok && rename(tmp, path) == 0) return 1;
     unlink(tmp);
     return 0;
+}
+
+/* Settings older than version, or none: everything starts from the defaults, once. The file then holds only its version,
+ * and the saved channel is gone. 1 if it did so. A file that can't be read whole stays. The channel goes first: after a
+ * power cut in between, the next start does the rest. */
+static int conf_start_fresh(const char *path, const char *choice, int version)
+{
+    char buf[CONF_MAX + 1];
+    if (conf_read(path, buf) < 0) return 0;
+    const char *at = conf_line(buf, "conf_v");
+    if (at && atoi(at + sizeof "conf_v") >= version) return 0;
+    unlink(choice);
+    unlink(path);
+    return conf_set_int(path, "conf_v", version);
 }
 #endif

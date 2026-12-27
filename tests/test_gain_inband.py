@@ -115,6 +115,7 @@ static int writes;
 static void g3_rfic_save_lut_once(void) { g_rfic_lut_saved = 1; }
 static void g3_rfic_scan_templates_once(void) { }
 static uint32_t live21, live25;
+#define HOOK_SLOW                 /* size options of the hook build */
 static void g3_rfic_apply_live_spi(uint32_t r21, uint32_t r25, uint32_t mask) { (void)mask; live21 = r21; live25 = r25; writes++; }
 """ + re.sub(r"__asm__ volatile[^;]*;", "", _function(HOOK, "n3_gain_sweep") + _function(HOOK, "n3_gain_inline")) + r"""
 static void show(void)

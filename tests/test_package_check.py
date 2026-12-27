@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from openn3display import device, flow, install, package_check, update
+from openn3display import device, flow, install, package_check, paths, update
 from openn3display.bundle import Installed
 from openn3display.compat import CompatibilityResult
 from openn3display.config import StreamConfig
@@ -111,6 +111,23 @@ def test_external_folder_cannot_stand_in_for_missing_portable_files(portable):
     root, layout = portable
     outside = root.rename(layout.target.parent / "unlisted")
     assert not package_check.complete(outside, layout)
+
+
+@pytest.mark.parametrize("where", ["setting", "environment"])
+def test_portable_uses_its_own_files_before_another_opendji_folder(portable, monkeypatch, tmp_path, where):
+    """A saved opendji_root made every step fail with "missing or damaged OpenDJI files"."""
+    root, layout = portable
+    other = tmp_path.resolve() / "OpenDJI"
+    (other / "tools" / "root").mkdir(parents=True)
+    (other / "tools" / "root" / "vendor_push.py").write_bytes(b"# another version")
+    monkeypatch.setattr(paths.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(paths.sys, "executable", str(layout.exe))
+    monkeypatch.delenv("OPENDJI_ROOT", raising=False)
+    if where == "environment":
+        monkeypatch.setenv("OPENDJI_ROOT", str(other))
+    found = paths.find_opendji_root(str(other) if where == "setting" else "")
+    assert found == str(root)
+    assert package_check.complete(found, layout)
 
 
 def test_corrupt_portable_stops_guided_update_before_backup(portable, monkeypatch):

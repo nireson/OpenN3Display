@@ -23,7 +23,7 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
      3. Choose **WinUSB** on the right, then click **Install Driver** or **Replace Driver**.
 3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are detected automatically. `n3_dxgi_nvenc.exe` negotiates NVENC API `12.2` to `13.1` with your driver, so Maxwell and Pascal cards (GTX 970, GTX 10xx) on older drivers work as well as current RTX cards.
 
-To update the app later, open the **Device** page and click **Check for updates**, then **Update app**. The download is verified before anything changes, and your settings are kept.
+When a new version is out, a bar at the top of the app says so. Click **Update app** there. To look for one yourself, click **Check for updates** on the **Device** page. The download is verified before anything changes, and your settings are kept.
 
 ---
 
@@ -31,9 +31,9 @@ To update the app later, open the **Device** page and click **Check for updates*
 
 1. Boot your Goggles N3 first (ensure **Settings → About → OTG Wired Connection** is **OFF**), then plug in the USB cable and launch `OpenN3Display.exe`.
 2. **Connect.** The app finds the goggles on USB by itself. If this PC has no driver for them, click **Install driver** and follow the steps on screen. Then click **Connect**, which turns ADB on until the next restart. The app now reads the firmware, the battery and the installed version.
-3. **Analog.** The **Analog** page lists what will happen. Click **Install**. The app backs up the goggles' vendor files, copies and checks the new files, adds **Settings > Analog**, and installs Persistent Root last. Restart the goggles when asked; the app checks that everything came back. The battery must be at 40 % or more.
+3. **Analog.** The **Analog** page lists what will happen. Click **Install**. The app backs up the goggles' vendor files, copies and checks the new files, adds **Settings > Analog**, and installs Persistent Root last. Restart the goggles when asked, with the USB cable out while you switch them off and on; the app checks that everything came back. The battery must be at 40 % or more.
    - **Use with this PC only** skips the menu and Persistent Root. Analog then starts only from the app.
-   - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first.
+   - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first. The first update from version 0.6.3 or older starts the channel and the Analog settings on the goggles from the new defaults, once. Recordings stay, and later updates keep what you save.
 4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.

@@ -144,19 +144,20 @@ def find_zadig() -> str:
 
 
 def find_opendji_root(preferred: str = "") -> str:
-    """Locate OpenDJI root containing `tools/root/vendor_push.py` (bundled portable folder first)."""
+    """Locate OpenDJI root containing `tools/root/vendor_push.py`.
+
+    The copy next to the .exe comes first: the Portable app accepts no other one (package_check.complete).
+    """
+    if getattr(sys, "frozen", False):
+        own = Path(sys.executable).resolve().parent / "opendji"
+        if (own / "tools" / "root" / "vendor_push.py").is_file():
+            return str(own)
     if preferred and (Path(preferred) / "tools" / "root" / "vendor_push.py").is_file():
         return str(Path(preferred))
     env_root = os.environ.get("OPENDJI_ROOT", "").strip()
     if env_root and (Path(env_root) / "tools" / "root" / "vendor_push.py").is_file():
         return str(Path(env_root))
-    candidates: list[Path] = []
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        candidates.append(exe_dir / "opendji")
-    candidates.append(resource_root() / "opendji")
-    candidates.append(resource_root().parent / "OpenDJI")
-    for cand in candidates:
+    for cand in (resource_root() / "opendji", resource_root().parent / "OpenDJI"):
         if (cand / "tools" / "root" / "vendor_push.py").is_file():
             return str(cand)
     return preferred or ""

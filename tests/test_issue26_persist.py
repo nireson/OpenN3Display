@@ -93,7 +93,7 @@ def test_foreground_rearm_and_count_come_before_every_subshell() -> None:
     s = PERSIST_SCRIPT
     first_job = s.index("\n(\n")
     assert s.index("echo $((EARLY + 1)) > /cache/upgrade_test/early_boots") < first_job
-    assert s.index('[ "$EARLY" -ge 3 ] || arm\nsync\n') < first_job
+    assert s.index('[ "$EARLY" -ge 3 ] || arm\n') < first_job
     assert s.index("arm() {") < first_job
     # The background job re-checks with the same function and never counts the boot again.
     job = s[first_job:s.index("# 2)")]

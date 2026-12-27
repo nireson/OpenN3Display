@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cvbs_int.h"
+#include "cvbs_math.h"
 #include "channel.h"
 #include "../video_lock.h"
 #if !defined(__aarch64__)
@@ -912,6 +913,43 @@ static void test_deint_kernels(void)
     }
 }
 
+/* --- weak_adapt: the woven row tested against the frame before (cvbs_adaptive_row_p) */
+static void test_deint_prev(void)
+{
+    static uint8_t A[YR], B[YR], A2[YR], B2[YR], pr[YR], p3[YR], ref[YR], out[YR];
+    static const int THR[] = { 6, 7, 12, 40 };
+    int bad = 0, bad_same = 0;
+    for (int t = 0; t < 600; t++) {
+        fill_rows(t % 6, A, B, A2, B2, pr);
+        for (int k = 0; k < 4; k++) {
+            for (int x = 0; x < YR; x++) p3[x] = (uint8_t)(t & 1 ? krand() : clampi(pr[x] + (x % CVBS_W) / 40 * 3 - 20, 0, 255));
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, p3, ref, THR[k]);
+            memset(out, 0x5a, YR);
+            cvbs_adaptive_row_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#ifdef HAVE_NEON_MODEL
+            memset(out, 0x5a, YR);
+            adaptive_row_neon_p(A, B, A2, B2, pr, p3, out, THR[k]);
+            bad += memcmp(ref, out, YR) != 0;
+#endif
+            /* the woven row unchanged since the frame before: exactly the test of the rows around alone */
+            cvbs_adaptive_row_t_ref(A, B, A2, B2, pr, ref, THR[k]);
+            cvbs_adaptive_row_p_ref(A, B, A2, B2, pr, pr, out, THR[k]);
+            bad_same += memcmp(ref, out, YR) != 0;
+        }
+    }
+    printf("ADAPTIVE with the woven row's own test: %d differ, %d differ on an unchanged row\n", bad, bad_same);
+    CHECK(!bad, "ADAPTIVE + previous frame: vector differs from the scalar reference in %d rows", bad);
+    CHECK(!bad_same, "ADAPTIVE + previous frame: an unchanged woven row changes the result in %d rows", bad_same);
+    /* a dark branch that crossed the other field only: rows around still, woven row changed -> interpolated */
+    memset(A, 150, YR); memset(pr, 150, YR); memset(p3, 150, YR);
+    memset(pr + 300, 40, 4);
+    cvbs_adaptive_row_ref(A, A, A, A, pr, out);
+    CHECK(out[301] == 40, "the shipped test weaves the ghost (%d)", out[301]);
+    cvbs_adaptive_row_p(A, A, A, A, pr, p3, out, 6);
+    CHECK(out[300] == 150 && out[303] == 150, "ghost of the other field left: %d %d", out[300], out[303]);
+}
+
 /* --- gamma table and its row kernel */
 static void test_gamma_lut(void)
 {
@@ -1438,9 +1476,106 @@ static void test_strips(void)
     g_tune_on = 0;
 }
 
+/* --- cheaper decoding, same bytes: the vector and integer forms against the plain ones, bit for bit */
+static int cmp_f(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+
+/* cvbs_measure as it was: float samples, a sorted median */
+static int measure_ref(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank)
+{
+    const double spu = d->spu;
+    const int64_t s0 = (int64_t)m_floor(pred - win) - 2;
+    const int n = (int)(2.0 * win + 9.0 * spu) + 6, r0 = (int)(1.2 * spu), r1 = (int)(3.4 * spu);
+    float x[LRAW], t[160];
+    for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    const float thr = d->tip + 0.5f * d->sync_h;
+    const double c = pred - (double)s0;
+    int lo = (int)(c - win), hi = (int)(c + win) + 1;
+    if (lo < 2) lo = 2;
+    if (hi > n - (int)(9.0 * spu)) hi = n - (int)(9.0 * spu);
+    double best = -1.0, bestd = 1e9;
+    float prev = (x[lo - 2] + 2.0f * x[lo - 1] + x[lo]) * 0.25f;
+    for (int i = lo; i <= hi; i++) {
+        const float cur = (x[i - 1] + 2.0f * x[i] + x[i + 1]) * 0.25f;
+        if (prev >= thr && cur < thr) {
+            const double e = (double)(i - 1) + (double)((prev - thr) / (prev - cur)), dd = m_fabs(e - c);
+            float m = 0.0f;
+            for (int k = i + r0; k < i + r1; k++) m += x[k];
+            if (dd < bestd && m / (float)(r1 - r0) < thr) { bestd = dd; best = e; }
+        }
+        prev = cur;
+    }
+    if (best < 0.0 || bestd > win) return 0;
+    int a = (int)(best + 1.0 * spu), b = (int)(best + 3.8 * spu), k = 0;
+    for (int i = a; i < b; i++) t[k++] = x[i];
+    qsort(t, (size_t)k, sizeof *t, cmp_f);
+    *tip = t[k / 2];
+    a = (int)(best + 5.0 * spu); b = (int)(best + 8.8 * spu); k = 0;
+    for (int i = a; i < b && i < n; i++) t[k++] = x[i];
+    if (k < 8) return 0;
+    qsort(t, (size_t)k, sizeof *t, cmp_f);
+    *blank = t[k / 2];
+    *edge = (double)s0 + best;
+    const float sh = *blank - *tip;
+    return sh > 0.55f * d->sync_h && sh < 1.6f * d->sync_h && fabsf(*blank - d->blank) < 0.6f * d->sync_h;
+}
+
+static void test_measure(void)
+{
+    static cvbs_t d;
+    int8_t x[LRAW], a[176];
+    int bad = 0, found = 0, kbad = 0;
+    for (int n = 1; n <= 160; n += 3)
+        for (int r = 0; r < 8; r++) {
+            float s[160];
+            for (int i = 0; i < 176; i++) a[i] = (int8_t)(r & 1 ? krand() - 128 : (r & 4 ? 126 : -120) + krand() % 9 - 4 - (r & 4 ? 2 : 0));
+            for (int i = 0; i < n; i++) s[i] = a[i];
+            qsort(s, (size_t)n, sizeof *s, cmp_f);
+            for (int k = 0; k < n; k += 1 + n / 7) kbad += cvbs_kth_s8(a, n, k) != (int)s[k];
+        }
+    CHECK(!kbad, "cvbs_kth_s8: %d values are not the k-th smallest", kbad);
+    d.spu = 15.36;
+    d.tip = -51.0f; d.blank = -29.0f; d.sync_h = 22.0f;
+    for (int t = 0; t < 4000; t++) {                        /* one H sync at 300 in noise, both polarities, over the ring wrap */
+        const int inv = t & 1, amp = 1 + t % 40, at = t % 5 ? 4096 : 300;
+        const cvbs_view_t v = { ring, 4095, 1 << 20, 0, 0, 0 };
+        d.cfg.invert = inv;
+        d.tip = -51.0f + (float)(t % 13) * 0.07f;           /* the edge level between two codes too */
+        for (int i = -200; i < 200; i++) {
+            const int c = clampi((i >= 0 && i < 72 ? -51 : -29) + krand() % amp - amp / 2, -128, 127);
+            ring[(at + i) & 4095] = (uint8_t)(inv ? (c == -128 ? 127 : -c) : c);
+        }
+        if (t % 7 == 0) ring[(at + 90) & 4095] = 0x80;      /* -128: its opposite is no int8 */
+        double e0 = 0, e1 = 0;
+        float t0 = 0, t1 = 0, b0 = 0, b1 = 0;
+        const double pred = at + 0.37 + t % 9 - 4, win = (t % 3 ? 1.0 : 3.0) * d.spu;
+        const int r0 = measure_ref(&d, &v, pred, win, &e0, &t0, &b0), r1 = cvbs_measure(&d, &v, pred, win, &e1, &t1, &b1, x);
+        bad += r0 != r1 || memcmp(&e0, &e1, sizeof e0) || memcmp(&t0, &t1, sizeof t0) || memcmp(&b0, &b1, sizeof b0);
+        found += r1;
+    }
+    CHECK(!bad && found > 2000, "cvbs_measure: %d of 4000 lines differ from the float form (%d found)", bad, found);
+}
+
+static void test_carrier_row(void)
+{
+    float c[PX_N], s[PX_N];
+    int bad = 0;
+    for (int t = 0; t < 400; t++) {
+        const double dth = t == 0 ? 0.0 : (t & 1 ? 1.0 : -1.0) * (t < 300 ? 1.0 + t * 0.0031 : t * 0.013);
+        cvbs_carrier_row(dth, c, s);
+        for (int j = 0; j < PX_N; j++) {
+            double sn, cs;
+            m_sincos(dth * (double)(j - PXO), &sn, &cs);
+            const float fc = (float)cs, fs = (float)sn;
+            bad += memcmp(&fc, &c[j], sizeof fc) || memcmp(&fs, &s[j], sizeof fs);
+        }
+    }
+    CHECK(!bad, "cvbs_carrier_row: %d values differ from m_sincos", bad);
+}
+
 /* --- cfg.rows_done: the last strip's rows, given out while three threads draw it, are the finished ones, and the field's
  * bytes do not change */
-static struct { const cvbs_t *d; int n_strips, on, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW]; } g_rd;
+static struct { const cvbs_t *d; int n_strips, on, smooth, rows, calls, back, fields, bad; uint8_t row[CVBS_H_MAX][CVBS_YUV_ROW];
+                int full, drawn, frames; uint32_t pic[2][2 * CVBS_H_MAX][CVBS_W]; } g_rd;   /* full: frames of the ADAPTIVE deinterlacer */
 typedef struct { cvbs_slice_fn fn; void *ctx; int i0, i1, sl; } rd_part_t;
 static void *rd_thread(void *p) { rd_part_t *t = p; t->fn(t->i0, t->i1, t->sl, t->ctx); return NULL; }
 static void rd_parfor(int n, cvbs_slice_fn fn, void *ctx)
@@ -1459,6 +1594,11 @@ static void rd_rows(int rows)
     for (int y = g_rd.rows; g_rd.d && y < rows; y++)
         memcpy(g_rd.row[y], (const uint8_t *)g_rd.d->fb + y * CVBS_YUV_ROW, CVBS_YUV_ROW);
     g_rd.rows = rows;
+    if (g_rd.full && g_rd.d) {                         /* as video_tail_rows() of the receiver draws them */
+        const int ready = cvbs_native_rows_ready(g_rd.d, rows), from = g_rd.drawn ? g_rd.drawn : 2 * (g_rd.d->rows - 24);
+        if (ready > from) cvbs_render_native_rows(g_rd.d, g_rd.pic[0][0], CVBS_W, from, ready);
+        if (ready > from) g_rd.drawn = ready;
+    }
 }
 static void rd_cfg(cvbs_cfg_t *c)
 {
@@ -1466,37 +1606,55 @@ static void rd_cfg(cvbs_cfg_t *c)
     c->n_strips = (uint8_t)g_rd.n_strips;
     c->parfor = rd_parfor;
     c->rows_done = g_rd.on ? rd_rows : NULL;
+    c->chroma_smooth = (uint8_t)g_rd.smooth;
 }
 static void rd_field(const cvbs_t *d, int idx, void *ctx)
 {
     hash_fields(d, idx, ctx);
-    const int from = g_rd.n_strips == CVBS_STRIPS_LOW && d->rows == 240 ? 216 : d->rows == 240 ? 192 : 216;
+    const int from = d->rows == 240 && g_rd.n_strips == 8 ? 210 : g_rd.n_strips == CVBS_STRIPS_LOW && d->rows == 240 ? 216 : d->rows == 240 ? 192 : 216;
     for (int y = from; g_rd.d && y < g_rd.rows; y++)
         g_rd.bad += d->row_ok[y] != 1 || memcmp(g_rd.row[y], (const uint8_t *)d->fb + y * CVBS_YUV_ROW, CVBS_YUV_ROW) != 0;
     g_rd.fields += g_rd.rows == d->rows;
+    if (g_rd.full && g_rd.drawn == 2 * d->rows) {
+        const int top = 2 * (d->rows - 24);
+        cvbs_render_native_rows(d, g_rd.pic[1][0], CVBS_W, top, 2 * d->rows);
+        g_rd.bad += memcmp(g_rd.pic[0][top], g_rd.pic[1][top], sizeof g_rd.pic[0][0] * 48) != 0;
+        g_rd.frames++;
+    }
+    g_rd.drawn = 0;
     g_rd.d = d;
     g_rd.rows = 0;
 }
 static void test_rows_done(void)
 {
-    static const struct { int pal, strips; double cnr, holes; } C[] = {
-        { 0, 6, 18, 0 }, { 0, 6, 20, 21 }, { 0, 4, 20, 0 }, { 1, 4, 20, 0 } };
+    static const struct { int pal, strips; double cnr, holes; int deint, smooth; } C[] = {
+        { 0, 6, 18, 0, CVBS_DEINT_BOB }, { 0, 6, 20, 21, CVBS_DEINT_BOB }, { 0, 4, 20, 0, CVBS_DEINT_BOB },
+        { 1, 4, 20, 0, CVBS_DEINT_BOB }, { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE },
+        { 0, 6, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 6, 20, 21, CVBS_DEINT_BOB, 1 }, { 1, 4, 20, 0, CVBS_DEINT_BOB, 1 },
+        { 0, 8, 18, 0, CVBS_DEINT_ADAPTIVE, 1 }, { 0, 8, 19, 21, CVBS_DEINT_BOB } };   /* rows ahead of the scan */
+    uint64_t plain = 0;
     bars = BARS;
     g_cfg_fix = rd_cfg;
     for (unsigned i = 0; i < sizeof C / sizeof *C; i++) {
         gen_t g = { std_of(C[i].pal), 15.36e6, C[i].cnr, 0.6, C[i].holes, 0 };
         fhash_t h[2] = { { 0, 0 }, { 0, 0 } };
         for (int on = 0; on < 2; on++) {
-            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_BOB, CVBS_MODE_COLOR);
+            tune_base(CVBS_PRESET_HYBRID, C[i].deint, CVBS_MODE_COLOR);
             memset(&g_rd, 0, sizeof g_rd);
+            g_rd.full = C[i].deint == CVBS_DEINT_ADAPTIVE;
             g_rd.n_strips = C[i].strips;
+            g_rd.smooth = C[i].smooth;
             g_rd.on = on;
             run(&g, (long)(0.25 * g.fs), rd_field, &h[on]);
         }
-        printf("rows_done %s, %d strips, %.0f dB: %d calls, %d of %d fields whole\n", C[i].pal ? "PAL" : "NTSC", C[i].strips,
-               C[i].cnr, g_rd.calls, g_rd.fields, h[1].fields);
+        printf("rows_done %s, %d strips, %.0f dB%s: %d calls, %d of %d fields whole\n", C[i].pal ? "PAL" : "NTSC", C[i].strips,
+               C[i].cnr, C[i].smooth ? ", chroma_smooth" : "", g_rd.calls, g_rd.fields, h[1].fields);
+        if (i && C[i].cnr == C[i - 1].cnr && C[i].smooth > C[i - 1].smooth)
+            CHECK(h[1].h != plain, "rows_done case %u: chroma_smooth did nothing", i);
+        plain = h[1].h;
         CHECK(h[0].fields > 7 && h[0].fields == h[1].fields && h[0].h == h[1].h, "rows_done changes the picture (case %u)", i);
         CHECK(!g_rd.bad && !g_rd.back, "rows_done case %u: %d rows changed after they were given, %d calls without a new row", i, g_rd.bad, g_rd.back);
+        CHECK(!g_rd.full || g_rd.frames > 7, "rows_done case %u: %d frames compared", i, g_rd.frames);
         CHECK(C[i].holes > 0 ? g_rd.fields > 0 && g_rd.fields < h[1].fields : g_rd.fields >= h[1].fields - 1, "rows_done case %u: %d of %d fields whole",
               i, g_rd.fields, h[1].fields);
     }
@@ -1572,9 +1730,12 @@ static void test_mode_swap(void)
 
 static void test_phase1a(void)
 {
+    test_measure();
+    test_carrier_row();
     test_cfg_sanitize();
     test_mode_swap();
     test_deint_kernels();
+    test_deint_prev();
     test_gamma_lut();
 #ifdef CVBS_CS_KERNELS
     test_cs_kernels();

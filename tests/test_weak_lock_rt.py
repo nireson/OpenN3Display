@@ -50,7 +50,19 @@ def test_decoder_threads_have_a_real_time_budget() -> None:
     for name in ("par_helper_loop", "demod_worker_main"):
         body = _body(src, name)
         loop = body.index("for (;;) {")
-        assert "n3_rt_budget_start(&rb" in body[:loop], name
+        start = {"par_helper_loop": "n3_rt_budget_start(&rb, now_us(), thread_cpu_us());",
+                 "demod_worker_main": "else          n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_DEC_DRAIN_PCT, N3_RT_DEC_FULL_US);"}
+        assert start[name] in body[:loop], name
         # First thing in the loop, so no `continue` can skip it.
         assert body[loop:].split("\n")[1].strip().startswith("rt_check("), name
     assert " rtdrop=" in src
+    # exp_old_rt: the limits of before for a comparison; off unless the file is there, read before the threads start
+    assert "if (g_old_rt) n3_rt_budget_start(&rb, now_us(), thread_cpu_us());" in _body(src, "demod_worker_main")
+    assert "static int g_old_rt        = 0;" in src and src.count("g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;") == 1
+    assert src.index("g_old_rt = path_exists(") < src.index("spawn_worker_thread(par_helper_0")
+    # per thread in [perf]: each one has its own slot
+    for name, slot in (("demod_worker_main", "N3_RT_DEC"), ("par_helper_loop", "N3_RT_HELP0 + id"), ("iq_demod_main", "N3_RT_IQ")):
+        body = _body(src, name)
+        assert f"rb.id = {slot};" in body[:body.index("for (;;) {")], name
+    check = _body(src, "rt_check")
+    assert "g_rt_cpu_us[b->id]" in check and "g_rt_drops_of[b->id]" in check

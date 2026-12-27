@@ -3,13 +3,15 @@
  *
  * Prints one line per stage and case: "<stage> <case> <fnv64> <extra>". tests/test_audit_golden.py compares the
  * lines with tools/audit/golden/expected_sdr.txt, made from main's sources (0c7eb48). An optimisation must leave
- * every line unchanged; a bug fix that moves one names it in docs/audit/2026-12-20-analog-audit.md.
+ * every line unchanged; a bug fix that moves one names it in docs/audit/2026-12-20-analog-audit.md. The picture fixes
+ * and gain rules of 2026-12-23 (ANALOG_RESEARCH.md section 43) run switched off here (old_way, old_rules): the table
+ * proves that switching them off gives the earlier output. test_cvbs_quality.c holds the hashes with them on.
  *
  * Stages: the composite decoder (field rows, native rows, 640x360 canvas, decoder counters) over standard x scene x
  * CNR x settings, plus gaps, holes, level drift, detune and the CP front-end model; the DC tracker (s2_dcf.h), ring
  * rate classes (s2_rate.h), ring snap (s2_ring_snap.h), scan slot (n3_scan_slot.h), gain map and template sweep
- * (n3_gain_map.h), gain parsing (sdr_gain.h), AGC step sequences (n3_agc_step.h) and MJPEG / AVI bytes
- * (dvr_mjpeg.h). Host x86 scalar paths only: the AArch64 NEON / fp16 paths need an Arm machine (the lane models of
+ * (n3_gain_map.h), gain parsing (sdr_gain.h) and AGC step sequences (n3_agc_step.h).
+ * Host x86 scalar paths only: the AArch64 NEON / fp16 paths need an Arm machine (the lane models of
  * test_neon_shim.h are checked against the scalar code in test_cvbs.c).
  *
  *   gcc -O3 -I device/pc-display/include -I device/analog-sdr -I device/analog-sdr/sdr \
@@ -18,6 +20,7 @@
  *   ./golden_sdr [quick|dec]  quick: the decoder at 2 CNRs and 8 settings (what the pytest runs); dec: decoder only */
 #include "cvbs/cvbs_math.h"
 #include <math.h>
+#include <stddef.h>
 static double q_sin(double x) { double s, c; m_sincos(x, &s, &c); return s; }
 static double q_cos(double x) { double s, c; m_sincos(x, &s, &c); return c; }
 static double q_log(double x) { return m_ln(x); }
@@ -43,7 +46,6 @@ static double q_pow(double b, double e) { return m_exp(e * m_ln(b)); }
 #include "n3_gain_map.h"
 #include "n3_agc_step.h"
 #include "sdr_gain.h"
-#include "dvr_mjpeg.h"
 
 #define FNV0 1469598103934665603ull
 static void out(const char *stage, const char *key, uint64_t h, long extra)
@@ -93,7 +95,14 @@ static void d_cfg(cvbs_cfg_t *c)
     c->sharpness = (uint8_t)g_dc->sharp;
     c->n_strips = (uint8_t)g_dc->strips;
     c->weak_adapt = (uint8_t)g_dc->weak;
+    c->sideband = 0;
+    c->old_way = CVBS_OLD_ALL;       /* the table is the decoder before the 2026-12-23 picture fixes: each can be switched off */
     c->chroma_smooth = (uint8_t)g_dc->chroma;
+    if (!g_dc->ext) {                /* old_way needs the magic: the same picture as without it, every other field neutral */
+        c->ext_magic = CVBS_CFG_EXT_MAGIC;
+        c->despike = c->mono_comb = c->sharpness = c->n_strips = c->weak_adapt = c->chroma_smooth = 0;
+        c->contrast = c->brightness = c->gamma = 0;
+    }
 }
 
 /* every output stage of each field, kept apart: field rows, native (deinterlaced) rows, canvas, counters */
@@ -315,8 +324,9 @@ static void int_rules(void)
     out("sdr_gain", "parse", h, 0);
     /* n3_agc_step.h: seeded pk / lock sequences through the step rule */
     for (int seq = 0; seq < 6; seq++) {
-        struct n3_agc a;
+        struct n3_agc a;                /* old_rules below: the table is from before the 2026-12-23 gain rules */
         memset(&a, 0, sizeof a);
+        a.old_rules = 1;
         int idx = seq * 2;
         unsigned long long now = 1000000ull, good = 0;
         h = FNV0;
@@ -332,65 +342,12 @@ static void int_rules(void)
             if (st) idx += st;
             if (idx < 0) idx = 0;
             if (idx > N3_AGC_IDX_MAX) idx = N3_AGC_IDX_MAX;
-            h = fnv(fnv(fnv(h, &st, 4), &idx, 4), &a, sizeof a);
+            h = fnv(fnv(fnv(h, &st, 4), &idx, 4), &a, offsetof(struct n3_agc, old_rules));
         }
         char key[16];
         snprintf(key, sizeof key, "seq%d", seq);
         out("agc", key, h, idx);
     }
-}
-
-/* ---------------------------------------------------------------- MJPEG + AVI (dvr_mjpeg.h) */
-static int mem_wr(void *ctx, const void *p, dvr_u32 n) { uint64_t *h = (uint64_t *)ctx; *h = fnv(*h, p, n); return 0; }
-static void dvr_stage(void)
-{
-    static uint32_t argb[640 * 360];
-    static uint8_t jpg[640 * 360 * 4];
-    g_x = 99u;
-    for (int pic = 0; pic < 4; pic++) {
-        for (int y = 0; y < 360; y++)
-            for (int x = 0; x < 640; x++) {
-                uint32_t p;
-                if (pic == 0) p = 0xff000000u | (uint32_t)(x * 255 / 639) << 16 | (uint32_t)(y * 255 / 359) << 8 | 128u;
-                else if (pic == 1) p = 0xff000000u | (xr() & 0xffffffu);
-                else if (pic == 2) p = ((x / 80) & 1) ? 0xffffffffu : 0xff101010u;
-                else p = 0xff000000u;
-                argb[y * 640 + x] = p;
-            }
-        const uint32_t w = pic == 3 ? 320 : 640, hgt = pic == 3 ? 180 : 360;
-        const dvr_u32 n = dvr_encode_jpeg_argb(argb, w, hgt, jpg, sizeof jpg);
-        char key[16];
-        snprintf(key, sizeof key, "pic%d", pic);
-        out("mjpeg", key, fnv(FNV0, jpg, n), (long)n);
-    }
-    static dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-    uint64_t h = FNV0;
-    static const dvr_u32 A[][6] = { { 640, 360, 60, 0, 0, 0 }, { 640, 360, 50, 1234, 99999999u, 19744 },
-                                    { 640, 360, 0, 1, 8, 16 }, { 640, 360, 60, 0xffffffffu, 0xfffffff0u, 0xfffffff0u } };
-    for (unsigned i = 0; i < sizeof A / sizeof *A; i++) {
-        dvr_build_avi_header(hdr, A[i][0], A[i][1], A[i][2], A[i][3], A[i][4], A[i][5]);
-        h = fnv(h, hdr, sizeof hdr);
-    }
-    out("avi", "header", h, DVR_AVI_HDR_SIZE);
-    /* the frame grid and chunk stream of a clip with a late frame, a duplicate and a long outage */
-    dvr_grid_t g;
-    memset(&g, 0, sizeof g);
-    static dvr_idx_entry_t idx[4096];
-    uint64_t hw = FNV0, hp = FNV0;
-    dvr_u64 ts = 5000000ull;
-    for (int f = 0; f < 2000; f++) {
-        ts += f == 700 ? 4000000ull : f == 900 ? 0ull : 16683ull + (f % 7 == 0 ? 9000ull : 0ull);
-        const int gap = dvr_grid_place(&g, dvr_grid_fps(f < 1000 ? 240 : 288, 1), ts);
-        hp = fnv(hp, &gap, 4);
-        if (gap < 0) continue;
-        for (int k = 0; k < gap; k++) dvr_avi_put(&g, idx, 4096, 0, 0, mem_wr, &hw);
-        const dvr_u32 jsz = 100u + (dvr_u32)(f * 13 % 211);
-        dvr_avi_put(&g, idx, 4096, jpg, jsz, mem_wr, &hw);
-    }
-    hw = fnv(hw, idx, sizeof idx);
-    for (dvr_u32 i = 0; i < g.nframes && i < 4096; i++) { const dvr_u32 fl = dvr_idx_flags(&idx[i]); hw = fnv(hw, &fl, 4); }
-    out("avi", "grid", hp, (long)g.nframes);
-    out("avi", "chunks", hw, (long)g.movi_bytes);
 }
 
 int main(int argc, char **argv)
@@ -400,7 +357,6 @@ int main(int argc, char **argv)
     if (!only_dec) {
         int_rules();
         dcf_stage();
-        dvr_stage();
     }
     decoder(quick);
     return 0;

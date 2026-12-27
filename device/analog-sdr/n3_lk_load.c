@@ -192,6 +192,7 @@ static int load_job(struct lk *l, struct lk_job *j, const char *home, const char
         j->seize.have = lk_conf_get(conf, "SEIZE_ADDR", &j->seize.addr) && lk_conf_get(conf, "SEIZE_ORIG", &j->seize.orig) &&
                         lk_conf_get(conf, "SEIZE_PATCH", &j->seize.patch);
     j->no_quad4r = (access("/data/local/tmp/odji/no_quad4r", F_OK) == 0);
+    j->no_quick_dc_off = (access("/data/local/tmp/odji/no_quick_dc_off", F_OK) == 0);
     if (lk_check_job(l, j)) return fail(LK_E_FILE, "%s", l->err);
     return LK_OK;
 }

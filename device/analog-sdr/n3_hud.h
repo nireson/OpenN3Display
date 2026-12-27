@@ -265,6 +265,26 @@ static int status_ant(const char *status, char out[12])
     return 1;
 }
 
+/* The bandwidth that runs (bw=20 or 10), and one word on why it, or the number of antennas, is not what was picked
+ * (bw_note=, menu_rf_note()). 0: a receiver that does not say, or Analog is not on. */
+static int status_bw(const char *status, int *wide, char note[16])
+{
+    const char *p = strstr(status, "\nbw=");
+    long v;
+    note[0] = 0;
+    if (!p || !status_int(p, "\nbw=", &v) || (v != 10 && v != 20)) return 0;
+    *wide = v == 20;
+    if ((p = strstr(status, "\nbw_note=")) != NULL) {
+        p += 9;
+        const size_t n = strspn(p, "abcdefghijklmnopqrstuvwxyz_");
+        if (n && n < 16 && p[n] == '\n') {
+            memcpy(note, p, n);
+            note[n] = 0;
+        }
+    }
+    return 1;
+}
+
 /* Share of picture lines in step with the sync pulses, 0..100. 0: no picture. It says nothing about
  * the channel: 5 MHz below the right one it was 100 (bench, 2026-12-15). */
 static int status_sync(const char *status)

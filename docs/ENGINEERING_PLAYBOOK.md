@@ -51,8 +51,8 @@ This takes about 15 minutes on any design, performance or hard bugfix task. Skip
 **Lens 1 — Let the hardware do it** (register, DMA, timing)
 *Ask: can a setting, a DMA format or a clock make this problem disappear?*
 - **Display path.** Instead of tuning the OMX tunnel, `n3_video0_rx` hands ION buffers straight to the `VIDEO0` plane. Latency went from 38–52 ms to 25–30 ms, with no `/vendor` writes.
-- **Panel rate.** We wrote beam racing to live with a 60.00 Hz panel and a 59.94 Hz source. PR #57 set the panel itself to 59.94 Hz through its blanking, which removes the beat (contributor's result, not in `dev`, not reproduced by us; B1).
-- **QUAD4R ring.** With all chains in one path mode the radio packs four antennas into 8 B a sample instead of 16 B: 122.88 MB/s, not 245.76. We had been refusing that format as a fault (A1; picture lock still open, §7).
+- **Panel rate.** We wrote beam racing to live with a 60.00 Hz panel and a 59.94 Hz source. PR #57 set the panel itself to 59.94 Hz through its blanking, which removes the beat. We ran it, saw the picture jump at the changes on film, and dropped it for rows drawn just ahead of the scan at 60 Hz (B1).
+- **QUAD4R ring.** With all chains in one path mode the radio packs four antennas into 8 B a sample instead of 16 B: 122.88 MB/s, not 245.76. We had been refusing that format as a fault (A1; picture lock seen on 2026-12-24, §7).
 
 **Lens 2 — Move the work** (other processor, core or memory)
 *Ask: does this have to run here? Who else can reach the same data, and has time to spare?*
@@ -159,7 +159,7 @@ Keep the table in the task notes or PR, with one line on why the others lost. Th
 
 | ID | Incident | What we assumed | What was true | Guardrail |
 |---|---|---|---|---|
-| **B1** | **60.00 vs 59.94 Hz panel beat.** An overnight run read the panel timing block (`148500 … 2200 … 1125`), then built beam racing (`exp_race`) to live with the beat. | The panel clock is fixed. | It is writable. An outside contributor (PR #57) retuned blanking to 2145 × 1155 = 59.94006 Hz and reported median queue wait falling from 7.81 to 2.86 ms. Our own AGENT_KT §4 already pointed to the timing-detail route. | Ask "can the hardware simply be set to the right value?" before writing software to compensate. Try the layer below first. |
+| **B1** | **60.00 vs 59.94 Hz panel beat.** An overnight run read the panel timing block (`148500 … 2200 … 1125`), then built beam racing (`exp_race`) to live with the beat. | The panel clock is fixed. | It is writable. An outside contributor (PR #57) retuned blanking to 2145 × 1155 = 59.94006 Hz and reported median queue wait falling from 7.81 to 2.86 ms. Our own AGENT_KT §4 already pointed to the timing-detail route. Later (2026-12-26): the two clocks still drift, many corrections can be seen, so it was dropped again. Drawing each row just ahead of the scan needs no beat to be removed. | Ask "can the hardware simply be set to the right value?" before writing software to compensate. Try the layer below first. And ask what makes the beat hurt: here it was the wait for whole pictures. |
 | **B2** | **Missing `pld` at 10 MHz.** The CP load sat near 90 % and shaped our design limits. | The loop was as fast as the core allows. | A sister project ran the same job near 68 %. Prefetching (`pld`), which we already used in the 20 MHz loop, brought ours to 69.8 % (v0.4.1). | When an optimisation works in one loop, check every sibling loop the same day. Compare against a sister project before declaring a hardware limit. |
 | **B3** | **8 strips rejected (bench W3/W4).** `dec_us` went from 8.4 to 13 ms. | "Per-strip overhead." Nobody profiled it. | `parfor_dispatch` woke the second helper only from 45 rows, so 30-row strips ran on two threads instead of three. Predicted ratio 1.5, measured 1.55. | A rejected experiment needs a cause that predicts the number. Otherwise record it as "rejected, cause unknown", not as a dead end. |
 | **B4** | **An hour of shaving Thumb-2 instructions** to fit an IF filter into the CP's cycle budget. | The filter has to live on the CP because demodulation does. | Let the CP combine antennas and send I/Q; the A55 filters and demodulates with NEON. The split came from looking at how a sister project was arranged. | After 30 minutes against a hard budget, question the placement, not the instruction count. |
@@ -200,7 +200,7 @@ Keep the table in the task notes or PR, with one line on why the others lost. Th
 |---|---|---|---|---|
 | **D1** | **v0.6.3**: aligned QUAD4R refused at start | An alignment log line plus green tests is enough | See A1, A2 and C1 | A default mode needs a locked-picture run on the release binaries, or it does not become the default |
 | **D2** | **v0.6.0**: QUAD made default after one close-range run; soak without VTX (`hsync=0%`) | 60 s without errors is a soak | Lines in all modes within hours. v0.6.1 followed the same day | New defaults need 10 minutes with a **locked picture**, every selectable mode, plus a mode change in each direction |
-| **D3** | **v0.6.0 to v0.6.1**: `chroma_smooth=1` stayed saved after the default went back to off | Changing a default changes it for everyone | Saved settings win. `ANALOG_CONF_VERSION` had to be bumped | Test every default change as an **upgrade** with an old `analog.conf`. The saved slow `Quality` preset was the same trap |
+| **D3** | **v0.6.0 to v0.6.1**: `chroma_smooth=1` stayed saved after the default went back to off | Changing a default changes it for everyone | Saved settings win. `ANALOG_CONF_VERSION` had to be bumped (then; since 2026-12-27 a bump deletes all saved settings, so do not repeat it) | Test every default change as an **upgrade** with an old `analog.conf`. The saved slow `Quality` preset was the same trap |
 | **D4** | **v0.6.2**: "all four modes at 60 fps" | A short bench matrix represents use | A user reported stutter, noise and delay. We then measured 43–55 fps, `lat_us` 26–40 ms and `rtdrop=13` in the default mode | Report p95 and worst case over minutes, with recorder, menu and HUD in use, not one good window |
 | **D5** | **v0.4.0**: app would not open at 125–149 % display scaling (#10, #11) | It opens here, so it opens | A rounding error cut an icon one pixel outside its sheet | Open the window at the nine scalings from 100 to 300 % |
 | **D6** | **v0.4.0**: stuck on "Starting the receiver" | Radio setup succeeds or the daemon exits | One failed setup set `cur_mode=0` and the daemon idled forever | Every wait needs a limit, a message and a way out. Test the first-failure path |
@@ -309,9 +309,9 @@ Tick each row as *tested*, *not affected because …*, or *not tested*. "Not tes
 | Execution route | `/data/dji/analog` as `su` · `/vendor/odji_*` as `start_dji_system` / `dji_services` |
 | Video | NTSC · PAL · colour · B/W · very bright picture |
 | Signal | Strong · medium · near threshold · none · VTX switched on late or off mid-session |
-| Radio | QUAD4R · DUAL · AUTO at 10 MHz · AUTO at 20 MHz · mode change and channel hop |
+| Radio | QUAD4R · DUAL · AUTO at 10 MHz · the same three at 20 MHz · mode change and channel hop |
 | `PA_TABLE` at boot | Uniform `2,2,2,2` / `3,3,3,3` · mixed · unset `4,4,4,4` |
-| Load | Menu open · HUD and REC strip · MP4 and AVI recording · replay |
+| Load | Menu open · HUD and REC strip · recording with DJI's recorder and with our MP4 |
 | Install | Fresh · **upgrade with an old `analog.conf`** · interrupted · mixed `/vendor` and `/data` builds |
 | Windows | 100 to 300 % scaling · other adb devices · phone tethering · NVIDIA generations, AMD, Intel, hybrid |
 | CI | Windows (UCRT, four Python versions) · Linux (glibc, ASan + UBSan) |
@@ -370,7 +370,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 8. **No outside help:** no real adb, network, sibling checkout or PATH tool. `tests/conftest.py` blocks adb and permission prompts.
 
 ### 5.4 Prebuilt binaries and radio hooks
-- **Budgets:** AP hook 24,576 B (24,553 used on `dev`), CP hook 6,912 B (6,904 used). Know the size before you design; assume there is no room.
+- **Budgets:** AP hook 24,576 B (23,705 used in v0.7.0), CP hook 6,912 B (6,828 used). Know the size before you design; assume there is no room.
 - **AP and CP hooks are one unit.** When the ring format, a CP op or a capability changes, build, install and ship both, and rebuild the daemon with them. From PowerShell: `./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3` (`powershell -File` cannot pass the list).
 - **Negotiate, never assume.** New behaviour needs an `ODJI_CAP_*` bit or CP caps word, and a tested fallback for a hook without it. An old hook that receives the DC-fit flag damages V-sync.
 - **Manifests:** rebuild through `build_userspace.ps1`. `SHA256SUMS.txt` and every device `.sh` are LF only. `analog.stamp` changes together with the binaries.
@@ -395,10 +395,10 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 **A. Hardware end state** (release binaries, §5.2 table complete)
 - [ ] Default mode, 10 minutes or more with a locked picture: `ant_active=QUAD4R`, 60.0 fps, `site=5` 0.
-- [ ] Every other selectable mode (DUAL, AUTO, AUTO at 20 MHz): 2 minutes each, with a saved frame.
+- [ ] Every other selectable mode (DUAL and AUTO at 10 MHz; QUAD4R, DUAL and AUTO at 20 MHz): 2 minutes each, with a saved frame.
 - [ ] **Untethered cold boot**, cable out, from **Settings > Analog**: at least 5 starts over at least 2 power cycles.
 - [ ] Channel hop, channel search with the VTX on, VTX off and on again.
-- [ ] Recording to SD card untethered, then replay. PC streaming start, stop, and return of the DJI UI with its menu.
+- [ ] Recording to SD card untethered, then the clip in DJI's album. PC streaming start, stop, and return of the DJI UI with its menu.
 - [ ] Weak signal checked, or listed as not tested. The same for PAL.
 - [ ] Upgrade from the previous release with its saved `analog.conf`. Uninstall returns to stock.
 - [ ] Goggles left in `STOCK_DIGITAL`.
@@ -418,8 +418,8 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 - [ ] App opens at 100, 125, 150 and 200 % scaling at least, and at all nine if the UI changed.
 
 **D. Version and update**
-- [ ] `__version__`, `pyproject.toml`, changelog and tag agree. Hook sizes and defaults in `CLAUDE.md` and `AGENT_KT.md` are current.
-- [ ] A changed default has a config version bump or a tested migration.
+- [ ] `__version__`, `pyproject.toml`, changelog and tag agree. `WHATS_NEW` in `flow.py` has an entry for this version. Hook sizes and defaults in `CLAUDE.md` and `AGENT_KT.md` are current.
+- [ ] A changed default has a test with an `analog.conf` of the previous version. **Do not raise `ANALOG_CONF_VERSION` for it:** since 2026-12-27 a higher number deletes everyone's saved settings and channel (`conf_start_fresh()`, [ANALOG_RESEARCH.md](ANALOG_RESEARCH.md) §54.7).
 - [ ] After publishing: download the assets again, check the ZIPs against `SHA256SUMS.txt` and the `.sig` against the public key in the app.
 - [ ] Update from the previous version **inside the app** (**Check for updates**): signature accepted, folder swapped, new window opens, rollback copy kept.
 
@@ -436,14 +436,14 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 ## 7. Open Gaps and Superseded Statements
 
-Checked on 2026-12-22 at `af97fa1`. Remove an entry when it is closed.
+Checked on 2026-12-27 at `e1095ba`. Remove an entry when it is closed.
 
 | Item | State |
 |---|---|
-| 8 B QUAD4R (`ce58e11`, `af97fa1`) | On `dev`, not in a release. Live without VTX only. Open: 60 fps picture lock with a VTX, and a unit that boots `4,4,4,4` (AGENT_KT §7.2 item 6) |
-| "QUAD cold start armed at 7.68 MSPS" (ANALOG_RESEARCH §39.3, AGENT_KT §3 `site=5` row, changelog 0.6.2) | **Superseded** by A1: it was 15.36 MSPS × 8 B |
+| 8 B QUAD4R (`ce58e11`, `af97fa1`) | In v0.7.0. Live with a transmitter for 10 minutes at 59.9 shown pictures a second (ANALOG_RESEARCH §46.2). Open: a unit that boots `4,4,4,4` (AGENT_KT §7.2 item 6; only one N3 was tested) |
+| "QUAD cold start armed at 7.68 MSPS" (ANALOG_RESEARCH §39.3, changelog 0.6.2) | **Superseded** by A1: it was 15.36 MSPS × 8 B |
 | `quad_path_align()` "LIVE-VERIFIED" (AGENT_KT §7.2 item 3) | True for the alignment itself, not for the QUAD stream (A2) |
 | `release.yml` runs independently of `ci.yml` | A red sanitizer job does not stop a publish. Check by hand (§6 B) |
 | FFmpeg in `release.yml` | Downloaded from a "latest release" URL without a pinned SHA-256. Zadig and OpenDJI are pinned |
 | Portable ZIP content check | Runs only in `release.yml`, at tag time |
-| `exp_race` | Never measured with its counters recorded. "0 ms gain" is unproven either way (G2) |
+| `exp_race` | Never measured with its counters recorded. "0 ms gain" is unproven either way (G2). It works only with `no_rows_ahead` now, so it no longer matters for normal use |

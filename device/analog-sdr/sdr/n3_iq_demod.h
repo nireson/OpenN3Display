@@ -10,7 +10,7 @@
  *   h = [-40, 330, -1385, 2870, 12834, 2870, -1385, 330, -40], sum = 16384.
  *   Response: 0.00 dB @ DC, -0.28 dB @ 3.58 MHz, -1.18 dB @ 4.43 MHz, -13.2 dB @ 7.68 MHz.
  *
- * Work per 256-sample tile (all buffers ~2.3 KiB, L1D-resident; runs on the USB stream thread):
+ * Work per 256-sample tile (all buffers ~2.3 KiB, L1D-resident on the I/Q thread):
  *   1. deinterleave I/Q (+ 8 samples of history)
  *   2. FIR -> fi[]/fq[] (int16, 2x scale), summing |fi| + |fq| for the click-blank envelope on the way
  *   3. envelope IIR update, click threshold for this tile
@@ -127,7 +127,7 @@ static inline void n3_iq_demod_reset(n3_iq_demod_t *st)
  * The NEON path (n3_iq_disc4) computes exactly these integers. */
 static inline uint32_t n3_iq_disc_idx(int32_t re, int32_t im, uint32_t click_thr)
 {
-    const uint32_t mag = (uint32_t)((re ^ (re >> 31)) | (im ^ (im >> 31)));
+    const uint32_t mag = (uint32_t)((re ^ -(re < 0)) | (im ^ -(im < 0)));
     const int sh = 27 - __builtin_clz(mag | 16u);
     const uint32_t idx = ((uint32_t)(re >> sh) & 63u) | (((uint32_t)(im >> sh) & 63u) << 6);
     return idx | (mag < click_thr ? N3_IQ_BLANK : 0u);

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""30.72 MSPS preparation (non-shipped hook builds): the CP lag-2 kernel, the AP
-rate handling, and the daemon's startup-only bandwidth rule.
+"""30.72 MSPS (20 MHz): the CP kernels, the AP rate handling and ring choice, and the daemon's startup-only
+bandwidth rule.
 
 The kernel tests run the Thumb-2 text of s2_cp_hook_n3.c in a small interpreter,
 so the checked instructions are the ones that get assembled. They prove the
 arithmetic, not the timing: cycle cost and the rate the N3 really delivers at
-bw=5 need the bench. sdr/test_n3_lag2.c runs the same arithmetic on FM video."""
+bw=5 need the bench."""
 from __future__ import annotations
 
 import random
@@ -32,7 +32,6 @@ def _kernel(if_filter: bool = True) -> Kernel:
     """(instructions, label -> positions) of cp_demod_asm; if_filter=False is CP_NO_IF_LPF defined."""
     src = _read("s2_cp_hook_n3.c")
     step = re.search(r"#define CP_STEP64\(TMP\) \\\n((?:.*\\\n)*.*)\n", src).group(1)
-    step_r = re.search(r"#define CP_STEP64R\(OUT, HOLD\) \\\n((?:.*\\\n)*.*)\n", src).group(1)
     body = src[src.index('"push    {r4-r11, lr}'):src.index('"pop     {r4-r11, pc}')] + '"pop     {r4-r11, pc}\\n\\t"'
     assert "#else" not in body
     if not if_filter:
@@ -40,8 +39,6 @@ def _kernel(if_filter: bool = True) -> Kernel:
     body = re.sub(r"^#.*$", "", body, flags=re.M)
     body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     body = re.sub(r'CP_STEP64\("(r\d+)"\)', lambda m: step.replace("\\\n", "\n").replace('" TMP "', m.group(1)), body)
-    body = re.sub(r'CP_STEP64R\("(r\d+)", "(r\d+)"\)', lambda m: step_r.replace("\\\n", "\n")
-                  .replace('" OUT "', m.group(1)).replace('" HOLD "', m.group(2)), body)
     text = "".join(re.findall(r'"([^"]*)"', body)).replace("\\t", " ").replace("\\n", "\n")
     code: list[tuple[str, list[str]]] = []
     labels: dict[str, list[int]] = {}
@@ -309,76 +306,6 @@ def fm_signal(n: int, amp: int, seed: int) -> list[int]:
     return res
 
 
-def lag2_reference(raw: list[int], state: list[int]) -> tuple[bytes, list[int]]:
-    """What lag-2 means: every second 30.72 MSPS sample through the 15.36 MSPS discriminator
-    (mode 0) without the [1,1]/2 I/Q filter."""
-    even = raw[::2]
-    out, st, _ = run_kernel(ring(even), len(even) // 4, state, 0, NO_FILTER)
-    return out, st
-
-
-@pytest.mark.parametrize("amp,thr", [(1500, 0), (300, 2000), (30000, 131072), (6, 100)])
-def test_mode6_is_the_discriminator_on_every_second_sample(amp: int, thr: int) -> None:
-    raw = fm_signal(2048, amp, amp)
-    state = list(RESET)
-    state[3], state[5] = pack(40, -25), thr
-    ref, ref_state = lag2_reference(raw, state)
-    got, got_state, _ = run_kernel(ring(raw), 1024 // 2, state, 6)
-    assert len(got) == 1024 and got == ref
-    # prev_za and prev_ang carry over exactly; the B lane and the filter memory are unused.
-    assert [got_state[i] for i in (0, 2)] == [ref_state[i] for i in (0, 2)]
-    if thr == 100:
-        assert len(set(got)) < 64   # the click hold was active, so it was compared too
-
-
-def test_mode6_on_extreme_and_random_words() -> None:
-    rng = random.Random(7)
-    raw = [rng.choice([0x7FFF7FFF, 0x80008000, 0x7FFF8000, 0, rng.getrandbits(32)]) for _ in range(512)]
-    state = list(RESET)
-    state[3] = pack(-300, 211)
-    assert run_kernel(ring(raw), 128, state, 6)[0] == lag2_reference(raw, state)[0]
-
-
-def test_mode6_ignores_the_samples_between() -> None:
-    raw = fm_signal(256, 900, 5)
-    other = [w if k % 2 == 0 else 0x7FFF8000 for k, w in enumerate(raw)]
-    assert run_kernel(ring(raw), 64, RESET, 6)[0] == run_kernel(ring(other), 64, RESET, 6)[0]
-
-
-def test_mode6_state_is_continuous_across_jobs() -> None:
-    raw = fm_signal(1024, 900, 3)
-    whole, st_whole, _ = run_kernel(ring(raw), 256, RESET, 6)
-    a, mid, _ = run_kernel(ring(raw[:392]), 98, RESET, 6)
-    b, st_split, _ = run_kernel(ring(raw[392:]), 158, mid, 6)
-    assert a + b == whole and st_split == st_whole
-
-
-def test_mode6_demodulates_a_constant_offset() -> None:
-    """A steady tone must come out as its phase step, independent of mode 0."""
-    import math
-    for step in (0.2, -0.35, 0.8):   # radians per 30.72 MSPS sample
-        raw = [pack(round(4000 * math.cos(step * k)), round(4000 * math.sin(step * k))) for k in range(256)]
-        out = run_kernel(ring(raw), 64, RESET, 6)[0]
-        want = 2 * step * 128 / math.pi        # one 15.36 MSPS output spans two input steps
-        vals = [v - 256 if v > 127 else v for v in out[4:]]
-        assert all(abs(v - want) <= 2.5 for v in vals), (step, want, vals[:8])
-
-
-def test_mode6_is_the_lightest_kernel_and_preloads_both_lines() -> None:
-    """Instruction count only; stalls need the bench. The line fetches decide here: without the
-    preloads the measured ~44 cycles per 32 B line would take half of the budget (AR section 34)."""
-    n = 256
-    words = ring(fm_signal(2 * n, 900, 1))
-    per = {m: run_kernel(words, n // g, RESET, m)[2] / n for m, g in ((6, 2), (2, 4), (0, 4))}
-    assert per[6] < 23.0 and per[6] < per[0] < per[2]
-    code, labels = KERNEL
-    start = labels["61"][0]
-    loop = code[start:next(k for k in range(start, len(code)) if code[k][0] == "bne.w")]
-    assert [a[0] for op, a in loop if op == "pld"] == ["[r0, #256]", "[r0, #288]"]   # 64 B per turn
-    assert sum(op.startswith("ldr") and a[1].startswith("[r0") for op, a in loop) == 4
-    assert sum(op.startswith("str") for op, a in loop) == 1
-
-
 def _loop(label: str) -> list[tuple[str, list[str]]]:
     code, labels = KERNEL
     start = labels[label][0]
@@ -391,9 +318,8 @@ def test_10mhz_loop_preloads_one_line_per_turn_four_turns_ahead() -> None:
     preloads = [(k, a[0]) for k, (op, a) in enumerate(loop) if op == "pld"]
     assert preloads == [(0, "[r0, #128]")]           # before the burst moves r0 on
     assert loop[1][0] == "ldmia" and loop[1][1][0] == "r0!" and loop[1][1][1].count(",") == 7
-    # The loops nobody measured stay without one, and mode 6 keeps its two.
+    # The loops nobody measured stay without one.
     assert not [op for label in ("30", "40", "50") for op, _ in _loop(label) if op == "pld"]
-    assert sum(op == "pld" for op, _ in _loop("61")) == 2
 
 
 def test_preload_changes_no_result() -> None:
@@ -406,41 +332,24 @@ def test_preload_changes_no_result() -> None:
     state = list(RESET)
     state[3], state[4], state[5] = pack(40, -25), pack(38, -20), 2000
     quad = i8x4_words(quad_signal(256, *QUAD_CASES["bench_dc"], 4))
-    for mode, groups in ((0, 64), (1, 64), (6, 128), (7, 128)):
+    for mode, groups in ((0, 64), (1, 64), (7, 128)):
         words = two if mode == 1 else quad if mode == 7 else ring(raw)
         got, want = run_kernel(words, groups, state, mode), run_kernel(words, groups, state, mode, plain)
         assert got[:2] == want[:2] and len(got[0]) == 256
-
-
-def test_lag2_on_synthetic_fm_video(tmp_path: Path) -> None:
-    """sdr/test_n3_lag2.c: the C model is the kernel bit for bit, and on a 30.72 MSPS FM-CVBS
-    signal it equals the sum of the two 30.72 MSPS phase steps (the FM-domain [1,1] decimation)."""
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if not compiler:
-        pytest.skip("no host C compiler")
-    exe, lut = tmp_path / "lag2.exe", tmp_path / "lut.bin"
-    lut.write_bytes(bytes(v & 0xFF for v in LUT))
-    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "sdr" / "test_n3_lag2.c"), "-lm",
-                    "-o", str(exe)], check=True, timeout=90)
-    # 1. C model == interpreted assembly, click hold included.
-    for amp, thr in ((900, 0), (40, 300), (30000, 131072)):
-        raw = fm_signal(1024, amp, amp + 1)
-        state = list(RESET)
-        state[3], state[5] = pack(40, -25), thr
-        words = tmp_path / "words.bin"
-        words.write_bytes(struct.pack(f"<{len(raw)}I", *raw))
-        out = subprocess.run([str(exe), str(lut), str(words), str(state[3]), str(thr)], check=True, timeout=60,
-                             capture_output=True).stdout
-        assert out == run_kernel(ring(raw), 256, state, 6)[0]
-    # 2. The signal tests.
-    res = subprocess.run([str(exe), str(lut)], capture_output=True, text=True, timeout=120)
-    assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_kernel_modes_below_6_still_dispatch() -> None:
     words = ring(fm_signal(64, 900, 2))
     for mode, groups, nbytes in ((0, 16, 64), (1, 16, 64), (2, 8, 32), (3, 16, 32), (4, 16, 32), (5, 8, 16)):
         assert len(run_kernel(words, groups, RESET, mode)[0]) == nbytes, mode
+
+
+def test_20_mhz_fm_kernel_is_gone() -> None:
+    """Mode 6 (op 5, lag-2 FM) gave its ITCM to the 4-chain 20 MHz kernel: 20 MHz is I/Q only."""
+    code, labels = KERNEL
+    assert "60" not in labels and "61" not in labels and "CP_STEP64R" not in _read("s2_cp_hook_n3.c")
+    fn = _read("s2_ap_hook.c")
+    assert "CP_OP_DEMOD_30M" not in fn[fn.rindex("void run_iq_field_fm("):].replace("CP_OP_DEMOD_30M_", "")
 
 
 # ---- 20 MHz one antenna as I/Q (CP_OP_IQ_30M_PAIR): cp_demod_asm mode 8 ----
@@ -518,7 +427,7 @@ def _power(iq: bytes) -> float:
 
 def test_pair_mode8_is_the_anti_alias_filter_lag2_lacks() -> None:
     """The pair average is H(f) = cos(pi f / 30.72 MHz) on the I/Q before the 2:1 decimation, measured against
-    taking the even samples alone (what lag-2 mode 6 decimates): 15.36 MHz is an exact zero, a 12 MHz interferer
+    taking the even samples alone: 15.36 MHz is an exact zero, a 12 MHz interferer
     (it folds to -3.36 MHz, inside the video band) loses >= 9 dB, and offsets up to 4.43 MHz lose < 1 dB
     (0.05 dB at 1 MHz, 0.6 dB at 3.58, 0.92 dB at 4.43; linear phase, a constant half-sample delay)."""
     import math
@@ -584,12 +493,14 @@ def test_cp_hook_advertises_30m_before_ready() -> None:
 def test_ap_hook_uses_the_bandwidth_ring_everywhere() -> None:
     hook = _read("s2_ap_hook.c")
     assert "#define IQ_BW5_DST         0x73280000u" in hook and "#define IQ_BW5_MAX         0x0008a000u" in hook
+    assert "#define IQ_BW5X4_DST       0x732f4000u" in hook and "#define IQ_BW5X4_MAX       0x000b4000u" in hook
     # Only the G3 paths, the selectors and READ_MEM's length cap may name the fixed 10 MHz ring.
     for m in re.finditer(r"\bIQ_DUMP_(DST|MAX)\b", hook):
         line = hook[hook.rindex("\n", 0, m.start()) + 1:hook.index("\n", m.start())]
         guard = [g for g in re.findall(r"^#(?:ifdef TARGET_G3_1400|ifndef TARGET_G3_1400|else|endif).*$",
                                        hook[:m.start()], flags=re.M)]
-        ok = ("#define" in line or "iq_ring_hi() ?" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
+        ok = ("#define" in line or "return l > 1u ? IQ_BW5X4_" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
+              or line == "    const int      short_ring = wide && ring_len != IQ_DUMP_MAX;"
               or guard[-1] == "#ifdef TARGET_G3_1400")
         assert ok, line
 
@@ -602,7 +513,10 @@ def test_ap_hook_classifies_the_rate_before_streaming() -> None:
     refuse = fn.index("0xe0000006u")
     assert arm < probe < refuse < fn.index("CP_OP_RESET_STATE") < fn.index("CMD_IQ_FIELD_FM;")
     gate = fn[probe:refuse]
-    assert "dual_mrc || decim2_bw || !(hook_caps() & ODJI_CAP_BW5)" in gate
+    # 30.72 MSPS and 20 MHz I/Q need each other, and 4 chains must not be the ring with every beat twice
+    assert "const int iq5 = bw5 && iq_out;" in gate
+    assert "rate_bad = cls == 0u || x2 != iq5 || (iq5 && !(hook_caps() & ODJI_CAP_BW5)) ||" in gate
+    assert "(x2 && quad_mrc && quad_ring_dup(" in gate
     assert "rxdfe_stop_dma(base);" in gate and "n3_set_seize_suppress(0);" in gate
     # The meter publishes the unfiltered reading and can no longer clamp on 2x nominal.
     assert "g_diag[7] = meas;" in fn and "rate_nom_q20 << 1" not in fn
@@ -625,10 +539,14 @@ def test_daemon_bandwidth_is_startup_only() -> None:
     # The scan no longer forces another bandwidth under a running session.
     scan = _c_func(d, "static u32 run_live_scan(")
     assert "CMD_SET_BW, g_rf_bw" in scan and "CMD_SET_BW, 4u" not in scan
-    # A hook that cannot decode the delivered rate: back to 10 MHz through a full reset.
-    err = d[d.index("0xe0000006u && g_rf_bw == 5u"):]
+    # A hook that cannot decode the delivered rate: back to 10 MHz through a full reset, and the bandwidth changes
+    # only once that reset has run (test_bw20_antennas.py runs the whole sequence).
+    err = d[d.index("if (bw5 != BW5_NONE) {"):]
     err = err[:err.index("} else if (quad_rate == 1) {")]
-    assert "g_bw5_refused = 1" in err and "recov_fast_tries = 2u" in err and "n3_tune_and_clock" not in err
+    assert "g_bw5_drop = 1;" in err and "recov_fast_tries = 2u" in err
+    assert "g_rf_bw = " not in err and "CMD_SET_BW" not in err
+    assert "g_bw5_refused = 1;" in _c_func(d, "static void radio_started_over(void)")
+    assert len(re.findall(r"\bg_rf_bw = ", d)) == 4   # its start value, the pick (10, 20) and the end of 20 MHz
 
 
 def test_capability_bit_matches_in_hook_and_daemon() -> None:
@@ -638,6 +556,11 @@ def test_capability_bit_matches_in_hook_and_daemon() -> None:
         bits.append(re.search(pat, _read("sdr/s2_cp_offload.h"))[1])
         assert bits[-1] == re.search(pat, _read("s2_sdr_daemon_n3.c"))[1]
     assert len(set(bits)) == 4
+    # bit 8, 20 MHz with 2 or 4 antennas: its own bit in the header; a daemon that knows it must use the same one
+    every = re.findall(r"#define (ODJI_CAP_\w+)\s+\((1u << \d+)\)", _read("sdr/s2_cp_offload.h"))
+    assert dict(every)["ODJI_CAP_MRC4_30M"] == "1u << 8" and len({b for _, b in every}) == len(every)
+    told = re.search(r"#define ODJI_CAP_MRC4_30M\s+\((1u << \d+)\)", _read("s2_sdr_daemon_n3.c"))
+    assert told is None or told[1] == "1u << 8"
     hook = _read("s2_ap_hook.c")
     # Each bit means one thing: "not 0" no longer says that 20 MHz works.
     assert "hook_caps() == 0u" not in hook and "hook_caps() != 0u" not in hook
@@ -802,7 +725,7 @@ def test_cp_block_reads_quad_at_8_bytes_a_sample() -> None:
     assert "const uint32_t word_stride = 2u << (dup2 | in30);" in blk             # 2 words for QUAD (op 6)
     assert "const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;" in blk   # no MRC pairing for QUAD
     assert "const uint32_t grp_shift   = 2u - (uint32_t)(in30 | is_quad);" in blk      # one output byte per sample
-    assert ("const uint32_t mode        = is_quad ? 7u : (in30 ? (op + 7u) >> 1 : "
+    assert ("const uint32_t mode        = is_quad ? 7u : (in30 ? 8u : "
             "(uint32_t)(dual_mrc + dup2 + 3 * bw_decim2));") in blk
 
 
@@ -819,8 +742,7 @@ static void row(uint32_t op, uint32_t flags)
 }
 int main(void)
 {
-    static const uint32_t ops[] = { CP_OP_DEMOD_15M, CP_OP_DEMOD_7M_BW, CP_OP_DEMOD_30M, CP_OP_DEMOD_QUAD,
-                                    CP_OP_DEMOD_30M_QUAD, CP_OP_IQ_30M_PAIR };
+    static const uint32_t ops[] = { CP_OP_DEMOD_15M, CP_OP_DEMOD_7M_BW, CP_OP_DEMOD_QUAD, CP_OP_IQ_30M_PAIR };
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++)
         for (uint32_t f = 0; f < 4u; f++) row(ops[i], f);   /* CP_FLG_DUAL_MRC | CP_FLG_DUP2 */
     return 0;
@@ -830,8 +752,8 @@ int main(void)
 
 def test_cp_block_maps_every_op_to_its_stride_and_mode(tmp_path: Path) -> None:
     """The op -> (in30, stride, group shift, mode) arithmetic of cp_demod_block, compiled verbatim. Op 9 (20 MHz
-    I/Q) reads the 30.72 MSPS ring of mode 6 (4 words per output, outputs / 2 groups) through mode 8; the ops
-    that were there before map exactly as they did."""
+    I/Q) reads the 30.72 MSPS ring (4 words per output, outputs / 2 groups) through mode 8; the 10 MHz ops map
+    exactly as they did before."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("no host C compiler")
@@ -849,9 +771,7 @@ def test_cp_block_maps_every_op_to_its_stride_and_mode(tmp_path: Path) -> None:
         dual, dup = fl & 1, (fl & 1) and (fl >> 1) & 1
         assert got[(2, fl)] == (0, dual, 2 << dup, 2, dual + dup)        # 15.36 MSPS, modes 0..2
         assert got[(3, fl)] == (0, dual, 2 << dup, 2, 3 + dual + dup)    # 7.68 MSPS B/W, modes 3..5
-        assert got[(5, fl)] == (1, 0, 4, 1, 6)                           # 30.72 MSPS lag-2 FM (no_iq_mrc)
         assert got[(6, fl)] == (0, 0, 2, 1, 7)                           # 10 MHz QUAD FM, 8 B a sample
-        assert got[(7, fl)] == (1, 0, 4, 1, 7)                           # reserved, as before
         assert got[(9, fl)] == (1, 0, 4, 1, 8)                           # 20 MHz 1-antenna I/Q
 
 
@@ -864,8 +784,7 @@ int main(int argc, char **argv)
     while (n < (1u << 18) && scanf("%x", &w[n]) == 1) n++;
     const uint32_t ns = (uint32_t)strtoul(argv[1], 0, 0);
     for (int i = 2; i < argc; i++) {
-        uint32_t dc[4], ma;
-        quad_dc_probe(w + (uint32_t)(i - 2) * (ns * 2u), ns, atoi(argv[i]), dc, &ma);
+        const uint32_t ma = quad_dc_probe(w + (uint32_t)(i - 2) * (ns * 2u), ns, (uint32_t)atoi(argv[i])), *dc = g_pi.w.par;
         printf("%08x %08x %08x %08x %u\n", dc[0], dc[1], dc[2], dc[3], ma);
     }
     return 0;
@@ -879,13 +798,14 @@ def _quad_probe_harness(tmp_path: Path) -> Path:
         pytest.skip("no host C compiler")
     hook = _read("s2_ap_hook.c")
     a = hook.index("static struct {\n    int32_t  dc_q10[8];")
-    fn = hook[a:hook.index("\n}\n", hook.index("void quad_dc_probe(", a)) + 3]
+    fn = hook[a:hook.index("\n}\n", hook.index("uint32_t quad_dc_probe(", a)) + 3] + "#endif\n"
     src = tmp_path / "qprobe.c"
     src.write_text('#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include "s2_dcf.h"\n'
                    + fn + QPROBE_MAIN, encoding="utf-8")
     exe = tmp_path / "qprobe.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
-                    "-Wno-unused-function", "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
+                    "-DODJI_QUAD_OLD_WEIGHTS",   # quad_dc_probe exists only there
+                    "-Wno-unused-function", "-I", str(ROOT), "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
                    check=True, timeout=90)
     return exe
 
@@ -958,25 +878,100 @@ def test_ap_hook_streams_quad_as_i8x4_on_the_high_ring() -> None:
     assert "rxdfe_arm_dma_wait(base, ring_base, ring_len, quad_mrc ? RXDFE_CFG_I8X4 : 0x00103100u," in fn
     # 8 B a sample: QUAD never sets dup2, so the ring stride is that of AUTO and a clean DUAL
     quad = fn[fn.index("if (quad_mrc) {\n#if"):fn.index("} else if (dual_mrc) {")]
-    assert "quad_dc_probe(psrc, 256u, 1, qdc, &qma);" in quad and "dup2" not in quad
-    assert "dup2 = 1;" not in fn and "const uint32_t seed_bytes = dual_mrc ? 4096u : 2048u;" in fn   # 256 x 8 B
-    # QUAD runs at 15.36 MSPS only: one 8 B slot per output sample
-    assert "quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);" in fn
-    assert "take << x2" not in fn
-    # QUAD is refused at bw=5, FM and I/Q alike (491.52 MB/s laps the 2.3 ms short ring)
-    assert ("if (rate_bad || (quad_mrc && (bw5 || !use_cp || decim2_bw || !(hook_caps() & ODJI_CAP_QUAD))) ||\n"
-            "            iq_req != iq_out) {") in fn
-    assert "CP_OP_DEMOD_30M_QUAD" not in fn
-    # The ring follows L1C's buffer footprint: high at 20 MHz and while L1C may run 4 chains.
-    assert "static __attribute__((noinline)) int iq_ring_hi(void) { return iq_bw5() || g_l1c_4r; }" in hook
+    assert "init_mean_abs = quad_pi_probe(psrc, 256u, (x2 ? QUAD_PI_COLD | QUAD_PI_X2 : QUAD_PI_COLD) |\n" in quad
+    assert "else init_mean_abs = quad_dc_probe(psrc, 256u, 1u);" in quad and "dup2" not in quad
+    # 256 outputs: 8 B each at 15.36 MSPS, 2 slots at 30.72; one antenna at 20 MHz still seeds from 2 KiB
+    assert "dup2 = 1;" not in fn and "const uint32_t seed_bytes = (dual_mrc | (quad_mrc & x2)) ? 4096u : 2048u;" in fn
+    # at 30.72 MSPS an output is two slots: the probe of the 20 MHz weights doubles its strides
+    assert ("if (QUAD_USES_PI(x2)) {\n                        qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed | "
+            "(x2 ? QUAD_PI_X2 : 0u) |\n") in fn
+    assert "qma = quad_dc_probe(chunk_src, take, g_cp_need_reseed);" in fn
+    assert "if (iq_out) mrc4_iq_weights(chunk_src, take, qdc, 0);" in fn
+    # at bw=5 QUAD runs as I/Q only
+    assert ("if (rate_bad || (quad_mrc && ((bw5 && !iq_out) || !use_cp || decim2_bw || "
+            "!(hook_caps() & ODJI_CAP_QUAD))) ||\n            iq_req != iq_out) {") in fn
     assert "const uint32_t ring_base = iq_ring_base();" in fn
-    # 16 ring bytes per sample only for DUAL dup2 and 30.72 MSPS, never for QUAD
+    # 16 ring bytes per output only for DUAL dup2 and 30.72 MSPS
     assert "const int      wide           = dup2 | x2;" in fn
 
 
+RING_LVL_MAIN = r"""
+static uint32_t g_scan;
+#define REG32(a) (g_scan)
+#define L1C_SCAN_BW 0u
+static uint8_t g_l1c_4r;
+@RING@
+int main(void)
+{
+    /* the request word per tune (q4 as CMD_TUNE_5G computes it) and the ring it gives, then leftovers */
+    struct { uint32_t a1; } r, *req = &r;
+    for (uint32_t bw = 4u; bw <= 5u; bw++)
+        for (r.a1 = 0u; r.a1 <= 2u; r.a1 += 2u) {
+            g_scan = bw << 16;
+            @Q4@
+            g_l1c_4r = (uint8_t)q4;
+            printf("%u %u %u %x %x\n", bw, r.a1, q4, iq_ring_base(), iq_ring_max());
+        }
+    for (uint32_t l = 0u; l <= 3u; l++)
+        for (uint32_t bw = 4u; bw <= 5u; bw++) {
+            g_scan = bw << 16; g_l1c_4r = (uint8_t)l;
+            printf("%u %u %x\n", l, bw, iq_ring_base());
+        }
+    return 0;
+}
+"""
+
+# End of L1C's own RXDFE buffers from 0x73200000: they double with 4 chains and again with 20 MHz.
+L1C_END = {(4, 0): 0x7323BFFF, (5, 0): 0x73277FFF, (4, 1): 0x73277FFF, (5, 1): 0x732EFFFF}
+
+
+def test_ap_hook_ring_is_always_above_l1cs_buffers(tmp_path: Path) -> None:
+    """iq_ring_base/max and the 4R request value, compiled verbatim: for every tune the ring starts above L1C's
+    buffers of that mode, and a leftover 4R layout keeps the higher ring whatever the bandwidth word says."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("no host C compiler")
+    hook = _read("s2_ap_hook.c")
+    ring = "\n".join(re.findall(r"#define IQ_BW5(?:X4)?_(?:DST|MAX)\s+\w+", hook)) + \
+        "\n#define IQ_DUMP_DST 0x73240000u\n#define IQ_DUMP_MAX 0x000cc000u\n" + \
+        hook[hook.index("static int      iq_bw5(void)"):hook.index("/* q4: 0 = 2R")]
+    q4 = re.search(r"const uint32_t q4 = .*;", hook)[0]
+    src, exe = tmp_path / "ring.c", tmp_path / "ring.exe"
+    src.write_text("#include <stdio.h>\n#include <stdint.h>\n#define ODJI_TUNE_QUAD4R (1u << 1)\n"
+                   + RING_LVL_MAIN.replace("@RING@", ring).replace("@Q4@", q4), encoding="utf-8")
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True, timeout=90)
+    rows = [ln.split() for ln in subprocess.run([str(exe)], capture_output=True, text=True, check=True,
+                                                timeout=30).stdout.splitlines()]
+    seen = {(int(bw), int(a1) >> 1): (int(q), int(base, 16), int(size, 16)) for bw, a1, q, base, size in rows[:4]}
+    assert seen == {(4, 0): (0, 0x73240000, 0xCC000), (4, 1): (1, 0x73280000, 0x8A000),
+                    (5, 0): (0, 0x73280000, 0x8A000), (5, 1): (2, 0x732F4000, 0xB4000)}
+    for mode, (_, base, size) in seen.items():
+        assert base > L1C_END[mode] and base + size <= 0x733C0000, mode     # the CP's cached window ends there
+    left = {(int(l), int(bw)): int(base, 16) for l, bw, base in rows[4:]}
+    for (l, bw), base in left.items():
+        want = max(L1C_END[(bw, int(l > 0))], L1C_END[(5, 1)] if l >= 2 else 0)
+        assert base > want, (l, bw)
+
+
+def test_both_20_mhz_rings_fit_every_granule() -> None:
+    """Ring lengths against the units the read loop steps in, and the limits s2_bw5_v2.h derives from them."""
+    snap, v2 = _read("s2_ring_snap.h"), _read("s2_bw5_v2.h")
+    align = int(re.search(r"#define RING_SNAP_ALIGN\s+(\d+)u", snap)[1])
+    chunk = int(re.search(r"#define RING_SHORT_CHUNK (\d+)u", snap)[1]) * 16
+    tick, low = 245760, int(re.search(r"#define BW5V2_YIELD_LOW\s+(\d+)u", v2)[1])
+    assert (align, chunk, low) == (768, 65536, 16384)
+    for base, size in ((0x73280000, 0x8A000), (0x732F4000, 0xB4000)):
+        assert base % 32 == 0 and size % align == 0 and size % 4096 == 0        # cache lines, snaps, DMA
+        assert size % 16 == 0                                                   # an output never crosses the wrap
+        guard, late = size - tick - 2 * chunk, size - 2 * chunk
+        assert low < guard < late and late - low - tick > 0.5 * tick            # room for the wake-up after a yield
+        assert low + tick < late and guard + tick + 2 * chunk == size           # a yield from the guard cannot lap
+
+
 def test_ap_hook_quad_uses_the_8_byte_snap_on_the_high_ring(tmp_path: Path) -> None:
-    """Stride, short_ring and the snap threshold as compiled from run_iq_field_fm. QUAD (dup2 = x2 = 0) on the high
-    ring holds 4.6 ms, so it takes the normal 2.1 ms lap margin and not the 20 MHz short-ring rules."""
+    """Stride, short_ring and the snap threshold as compiled from run_iq_field_fm. 10 MHz QUAD (dup2 = x2 = 0) on the
+    high ring holds 4.6 ms, so it takes the normal 2.1 ms lap margin and not the 20 MHz short-ring rules; at 16 B an
+    output both high rings take them."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("no host C compiler")
@@ -985,16 +980,20 @@ def test_ap_hook_quad_uses_the_8_byte_snap_on_the_high_ring(tmp_path: Path) -> N
     a, b = fn.index("    const int      wide           ="), fn.index("    const int      short_ring =")
     stride = fn[a:fn.index("\n#if", a)]
     snap = fn[b:fn.index("    int            v2_due", b)]
-    ring_max = re.search(r"#define IQ_BW5_MAX\s+\w+", hook)[0]
+    ring_max = "\n".join(re.findall(r"#define IQ_BW5(?:X4)?_MAX\s+\w+", hook)) + "\n#define IQ_DUMP_MAX 0x000cc000u"
     src = tmp_path / "snap.c"
     src.write_text('#include <stdio.h>\n#include <stdint.h>\n#include "s2_bw5_v2.h"\n' + ring_max + r'''
-static void run(int dup2, int x2, int v2_req)
+static void run(uint32_t ring_len, int dup2, int x2, int v2_req)
 {
-    const uint32_t ring_len = IQ_BW5_MAX;
 ''' + stride + "\n" + snap + r'''
     printf("%u %d %d %u\n", samp_shift, short_ring, bw5v2, snap_at);
 }
-int main(void) { run(0, 0, 1); run(0, 1, 1); run(0, 1, 0); return 0; }
+int main(void)
+{
+    run(IQ_BW5_MAX, 0, 0, 1); run(IQ_BW5_MAX, 0, 1, 1); run(IQ_BW5_MAX, 0, 1, 0);
+    run(IQ_BW5X4_MAX, 0, 1, 1); run(IQ_BW5X4_MAX, 0, 1, 0); run(IQ_DUMP_MAX, 1, 0, 1);
+    return 0;
+}
 ''', encoding="utf-8")
     exe = tmp_path / "snap.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", str(ROOT), str(src),
@@ -1003,8 +1002,11 @@ int main(void) { run(0, 0, 1); run(0, 1, 1); run(0, 1, 0); return 0; }
             subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout.splitlines()]
     ring = 0x8A000
     assert rows[0] == [3, 0, 0, ring - (32768 << 3)]                  # QUAD: 8 B a sample, 2.1 ms left to a lap
-    assert rows[1] == [4, 1, 1, ring - 2 * 65536 - 122880]            # 20 MHz with the v2 rules, as before
+    assert rows[1] == [4, 1, 1, ring - 2 * 65536]                     # 20 MHz with the v2 rules
     assert rows[2] == [4, 1, 0, ring - 65536 - 245760]                # 20 MHz without them, as before
+    assert rows[3] == [4, 1, 1, 0xB4000 - 2 * 65536]                  # the 3 ms ring takes the same rules
+    assert rows[4] == [4, 1, 0, 0xB4000 - 65536 - 245760]
+    assert rows[5][:3] == [4, 0, 0]                                   # 10 MHz DUAL dup2 on its own ring, as before
 
 
 def test_ap_hook_writes_the_4r_request_before_the_tune() -> None:
@@ -1012,7 +1014,7 @@ def test_ap_hook_writes_the_4r_request_before_the_tune() -> None:
     assert "#define N3_QUAD4R_FLAG_ADDR  0x7124fff4u" in hook
     tune = hook[hook.index("case CMD_TUNE_5G: {"):]
     tune = tune[:tune.index("case CMD_SET_BW: {")]
-    order = ["const uint32_t q4 = ((req->a1 & ODJI_TUNE_QUAD4R) && !iq_bw5()) ? 1u : 0u;",
+    order = ["const uint32_t q4 = (req->a1 & ODJI_TUNE_QUAD4R) ? 1u + (uint32_t)iq_bw5() : 0u;",
              "n3_request_4r(q4);", "tune_5g_sync(nf, &ms);", "if (cur == nf && ms > 0u) g_l1c_4r = (uint8_t)q4;"]
     pos = [tune.index(t) for t in order]
     assert pos == sorted(pos)
@@ -1031,12 +1033,15 @@ def test_tune_flag_bit_matches_in_hook_header_and_daemon() -> None:
 
 # ---- QUAD coherent I/Q (CP_OP_MRC4_IQ_15M / _30M): cp_mrc4_iq_asm, and the AP parameters that drive it ----
 
-def _mrc4_kernel() -> Kernel:
-    """(instructions, labels) of cp_mrc4_iq_asm, parsed like _kernel()."""
+def _mrc4_kernel(name: str = "cp_mrc4_iq_asm") -> Kernel:
+    """(instructions, labels) of a combiner kernel, parsed like _kernel()."""
     src = _read("s2_cp_hook_n3.c")
-    fn = src[src.index("void cp_mrc4_iq_asm("):]
+    fn = src[src.index(f"void {name}("):]
+    two = re.search(r"#define CP_MRC30\(A0, A1, B0, B1\) \\\n((?:.*\\\n)*.*)\n", src).group(1).replace("\\\n", "\n")
     body = fn[fn.index('"push    {r4-r11, lr}'):fn.index('"pop     {r4-r11, pc}')] + '"pop     {r4-r11, pc}\\n\\t"'
     assert "#" not in re.sub(r'"[^"]*"', "", re.sub(r"/\*.*?\*/", "", body, flags=re.S))   # no preprocessor in it
+    body = re.sub(r'CP_MRC30\("(\d+)", "(\d+)", "(\d+)", "(\d+)"\)', lambda m: re.sub(
+        r'" ([AB][01]) "', lambda k: m.group(("A0", "A1", "B0", "B1").index(k[1]) + 1), two), body)
     body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     text = "".join(re.findall(r'"([^"]*)"', body)).replace("\\t", " ").replace("\\n", "\n")
     code: list[tuple[str, list[str]]] = []
@@ -1054,14 +1059,15 @@ def _mrc4_kernel() -> Kernel:
 
 
 MRC4 = _mrc4_kernel()
+MRC4_30M = _mrc4_kernel("cp_mrc4_iq30_asm")
 MSTACK = 0xB00000
 
 
-def run_mrc4(words: list[int], n_out: int, params: list[int]) -> tuple[bytes, int]:
-    """Runs cp_mrc4_iq_asm(src, dst, n_out, params); returns (dst bytes, executed instructions).
-    Reads outside the ring words, the 8 params or its own stack frame raise (KeyError): the caller's stack
+def run_mrc4(words: list[int], n_out: int, params: list[int], kernel: Kernel = MRC4) -> tuple[bytes, int]:
+    """Runs kernel(src, dst, n_out, params); returns (dst bytes, executed instructions).
+    Reads outside the ring words, the params or its own stack frame raise (KeyError): the caller's stack
     holds nothing, so a leftover read of a 5th argument fails too."""
-    code, labels = MRC4
+    code, labels = kernel
     r = [0] * 16
     mem: dict[int, int] = {}
     out: dict[int, int] = {}
@@ -1154,17 +1160,24 @@ def run_mrc4(words: list[int], n_out: int, params: list[int]) -> tuple[bytes, in
                 v = ((v >> n) | (v << (32 - n))) & M32
             lo, hi = lanes(r[REGS[a[1]]])
             r[REGS[a[0]]] = pack(lo + s8(v), hi + s8(v >> 16))
+        elif base == "sxtb16":
+            v = r[REGS[a[1]]]
+            if len(a) > 2:
+                assert a[2] == "ror #8"
+                v = ((v >> 8) | (v << 24)) & M32
+            r[REGS[a[0]]] = pack(s8(v), s8(v >> 16))
         elif base in ("smuad", "smlad"):
             x, y = lanes(r[REGS[a[1]]]), lanes(r[REGS[a[2]]])
             r[REGS[a[0]]] = (x[0] * y[0] + x[1] * y[1] + (r[REGS[a[3]]] if len(a) > 3 else 0)) & M32
         elif base == "ssat":
-            assert a[1] == "#8" and a[3] == "asr #8"
-            r[REGS[a[0]]] = max(-128, min(127, s32(r[REGS[a[2]]]) >> 8)) & M32
+            assert a[1] == "#8" and a[3] in ("asr #8", "asr #9")
+            r[REGS[a[0]]] = max(-128, min(127, s32(r[REGS[a[2]]]) >> int(a[3][5:]))) & M32
         elif base == "bfi":
             lsb, w = int(a[2][1:]), int(a[3][1:])
             mask = ((1 << w) - 1) << lsb
             r[REGS[a[0]]] = r[REGS[a[0]]] & ~mask | (r[REGS[a[1]]] << lsb) & mask
         else:
+            a = a if len(a) > 2 else [a[0], *a]                  # "adds r0, #32"
             x, y = r[REGS[a[1]]], val(a[2:])
             r[REGS[a[0]]] = {"add": x + y, "adds": x + y, "sub": x - y}[base] & M32
 
@@ -1229,18 +1242,94 @@ def test_mrc4_iq_kernel_reads_exactly_its_slots_and_writes_2_bytes_a_sample() ->
 
 def test_cp_block_dispatches_mrc4_with_the_params_at_seg0() -> None:
     blk = _c_func(_read("s2_cp_hook_n3.c"), "static __attribute__((noinline)) uint32_t cp_demod_block(")
-    mrc = blk[blk.index("    if (op == CP_OP_MRC4_IQ_15M) {"):blk.index("goto done_clean;")]
-    assert "cp_mrc4_iq_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[0][0]);" in mrc
-    assert "cp_dcache_op((uintptr_t)src, n_samps * 8u, SCB_DCIMVAC);" in mrc
+    mrc = blk[blk.index("    if ((op & ~2u) == CP_OP_MRC4_IQ_15M) {"):blk.index("goto done_clean;")]
+    assert [op for op in range(1, 11) if (op & ~2) == 8] == [8, 10]
+    assert "else         cp_mrc4_iq_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[0][0]);" in mrc
+    # op 10: weights from word 4 of seg (= seg[1][1]), 16 ring bytes an output
+    assert "if (op & 2u) cp_mrc4_iq30_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[1][1]);" in mrc
+    assert "cp_dcache_op((uintptr_t)src, n_samps << ((op >> 1) & 1u) << 3, SCB_DCIMVAC);" in mrc
     assert "out_n = n_samps * 2u;" in mrc
     assert "in30" not in mrc
     hdr = _read("sdr/s2_cp_offload.h")
     assert re.search(r"#define CP_OP_MRC4_IQ_15M\s+8u", hdr) and re.search(r"#define CP_OP_IQ_30M_PAIR\s+9u", hdr)
-    assert re.search(r"#define CP_OP_MRC4_IQ_30M\s+CP_OP_IQ_30M_PAIR", hdr)      # the old name stays defined
+    assert re.search(r"#define CP_OP_MRC4_IQ_30M\s+10u", hdr)
     idle = _read("s2_cp_hook_n3.c")
     idle = idle[idle.index("void cp_hook_idle(void)"):]
     assert idle.index("c->bench[CP_CAPS3_WORD] = CP_CAPS_IQ_MRC;") < idle.index("c->cp_ready        = CP_READY_MAGIC")
-    assert "op >= CP_OP_DEMOD_15M && op <= CP_OP_IQ_30M_PAIR" in idle
+    assert "op >= CP_OP_DEMOD_15M && op <= CP_OP_MRC4_IQ_30M" in idle
+
+
+def test_cp_caps_word_changed_with_the_20_mhz_ops() -> None:
+    """'C30M' hooks run ops 5 and 9, 'C30Q' hooks ops 9 and 10. An AP and a CP hook of different age must not agree on
+    20 MHz: the AP reports ODJI_CAP_BW5 only for the word it knows, so such a pair stays at 10 MHz."""
+    hdr = _read("sdr/s2_cp_offload.h")
+    word = int(re.search(r"#define CP_CAPS_30M\s+0x([0-9a-f]+)u", hdr)[1], 16)
+    assert word.to_bytes(4, "little") == b"C30Q" and word != 0x4D303343
+    assert "0x4d303343" not in _read("s2_ap_hook.c") and "0x4d303343" not in _read("s2_cp_hook_n3.c")
+
+
+# ---- QUAD at 20 MHz (CP_OP_MRC4_IQ_30M): cp_mrc4_iq30_asm ----
+
+def dc30_words(params: list[int]) -> list[int]:
+    """n3_mrc4_dc30(): 2 x the weighted negated DC, I then Q."""
+    d_i, d_q = [*lanes(params[0]), *lanes(params[2])], [*lanes(params[1]), *lanes(params[3])]
+    w_r, w_i = [*lanes(params[4]), *lanes(params[6])], [*lanes(params[5]), *lanes(params[7])]
+    return [2 * sum(w_r[c] * d_i[c] - w_i[c] * d_q[c] for c in range(4)) & M32,
+            2 * sum(w_i[c] * d_i[c] + w_r[c] * d_q[c] for c in range(4)) & M32]
+
+
+def mrc30_reference(words: list[int], n_out: int, params: list[int]) -> bytes:
+    """What op 10 means: per chain z = z[2k] + z[2k+1] + 2 * nd exactly (no halving), y = sum W_c z_c, >> 9, int8."""
+    nd_i, nd_q = [*lanes(params[0]), *lanes(params[2])], [*lanes(params[1]), *lanes(params[3])]
+    w_r, w_i = [*lanes(params[4]), *lanes(params[6])], [*lanes(params[5]), *lanes(params[7])]
+    res = bytearray()
+    for n in range(n_out):
+        b = [[s8(words[4 * n + 2 * s + (k >> 2)] >> (8 * (k & 3))) for k in range(8)] for s in range(2)]
+        z = [(b[0][2 * c] + b[1][2 * c] + 2 * nd_i[c], b[0][2 * c + 1] + b[1][2 * c + 1] + 2 * nd_q[c]) for c in range(4)]
+        oi = sum(w_r[c] * z[c][0] - w_i[c] * z[c][1] for c in range(4))
+        oq = sum(w_i[c] * z[c][0] + w_r[c] * z[c][1] for c in range(4))
+        res += bytes([max(-128, min(127, oi >> 9)) & 0xFF, max(-128, min(127, oq >> 9)) & 0xFF])
+    return bytes(res)
+
+
+@pytest.mark.parametrize("case", sorted(QUAD_CASES))
+def test_mrc30_kernel_is_the_pair_sum_combiner(case: str) -> None:
+    """Bit-exact against the reference: all chains or the stock 2-chain layout with RX0/RX1 zero, weights up to the
+    1,024 of the fast-weights variant, per-chain DC up to the int8 limits."""
+    amps, dc = QUAD_CASES[case]
+    rng = random.Random(len(case) * 11)
+    n_out = 64
+    words = i8x4_words(quad_signal(2 * n_out, amps, dc, len(case) + 1))
+    for wmax in (64, 256, 1024):
+        params = _mrc4_params(rng, dc, wmax)
+        got, steps = run_mrc4(words, n_out, params[4:] + dc30_words(params), MRC4_30M)
+        assert got == mrc30_reference(words, n_out, params), (case, wmax)
+        assert steps / n_out <= 29
+
+
+def test_mrc30_kernel_extremes_cannot_overflow() -> None:
+    """Every byte at an int8 limit, every weight at +/-1,024, every DC at its limit."""
+    rng = random.Random(3)
+    for _ in range(12):
+        words = [sum(rng.choice((0x80, 0x7F)) << (8 * k) for k in range(4)) for _ in range(4 * 8)]
+        params = [pack(rng.choice((-127, 128)), rng.choice((-127, 128))) for _ in range(4)] + \
+                 [pack(rng.choice((-1024, 1024)), rng.choice((-1024, 1024))) for _ in range(4)]
+        assert run_mrc4(words, 8, params[4:] + dc30_words(params), MRC4_30M)[0] == mrc30_reference(words, 8, params)
+
+
+def test_mrc30_kernel_reads_exactly_its_slots() -> None:
+    amps, dc = QUAD_CASES["bench_dc"]
+    params = [*neg_dc_words(dc), pack(256, 0), 0, 0, 0]          # chain 0 alone, weight 1.0
+    for n_out in (2, 4, 8):                                      # run_mrc4 raises on any read past the job
+        words = i8x4_words(quad_signal(2 * n_out, amps, dc, n_out))
+        got, _ = run_mrc4(words, n_out, params[4:] + dc30_words(params), MRC4_30M)
+        assert len(got) == 2 * n_out
+        for n in range(n_out):
+            for q in range(2):
+                pair = s8(words[4 * n] >> 8 * q) + s8(words[4 * n + 2] >> 8 * q) - 2 * dc[0][q]
+                assert s8(got[2 * n + q]) == max(-128, min(127, pair >> 1))
+    loop = MRC4_30M[0][MRC4_30M[1]["1"][0]:]
+    assert [a for op, a in loop if op == "pld"] == [["[r0, #128]"]]        # one 32 B line a turn, four turns ahead
 
 
 def test_cp_caps_word_changed_with_the_meaning_of_op_9() -> None:
@@ -1257,15 +1346,24 @@ static cp_ctrl_t g_cpc;
 int main(int argc, char **argv)
 {
     /* argv: n_slots; n_slots * 2 words on stdin. Prints params[0..7], then the header's reference I/Q. */
-    (void)argc;
     static uint32_t w[1 << 16];
     static int8_t iq[1 << 15];
     unsigned n = 0;
     while (n < (1u << 16) && scanf("%x", &w[n]) == 1) n++;
     const uint32_t ns = (uint32_t)strtoul(argv[1], 0, 0);
-    uint32_t dc[4], ma;
-    quad_dc_probe(w, ns, 1, dc, &ma);
-    mrc4_iq_weights(w, ns, dc, 1);
+    /* argv[2]: x2 = the shipped weights (s2_quad_pi.h) on the ring's 2 slots per output of 20 MHz, pi = on 1 slot as at
+     * 10 MHz; without it the old 10 MHz weights of the comparison build */
+    const int x2 = argc > 2 && argv[2][0] == 'x';
+    uint32_t ma, *const dc = g_pi.w.par;
+    if (argc > 2) {
+        const uint32_t m = QUAD_PI_COLD | (x2 ? QUAD_PI_X2 : 0u);
+        (void)quad_pi_probe(w, 256u, m);
+        ma = quad_pi_probe(w, x2 ? ns / 2u : ns, m | QUAD_PI_IQ | QUAD_PI_SLOW);
+        for (int i = 0; i < 2; i++) { g_mrc4.wr[i] = dc[4 + 2 * i]; g_mrc4.wi[i] = dc[5 + 2 * i]; }
+    } else {
+        ma = quad_dc_probe(w, ns, 1);
+        mrc4_iq_weights(w, ns, dc, 1);
+    }
     mrc4_iq_load(&g_cpc, dc, ma);
     const volatile uint32_t *p = &g_cpc.seg[0][0];
     for (int i = 0; i < 8; i++) printf("%08x ", p[i]);
@@ -1274,6 +1372,9 @@ int main(int argc, char **argv)
     for (uint32_t k = 0; k < ns * 2u; k++) printf("%02x", (unsigned)(uint8_t)iq[k]);
     printf("\n%08x %08x %08x %08x\n", g_mrc4.wr[0], g_mrc4.wi[0], g_mrc4.wr[1], g_mrc4.wi[1]);
     for (int i = 0; i < 4; i++) printf("%08x ", dc[i]);
+    printf("\n%08x %08x\n", p[8], p[9]);
+    n3_mrc4_combine_30m_ref(&g_mrc4, w, iq, ns / 2u, dc);
+    for (uint32_t k = 0; k < ns; k++) printf("%02x", (unsigned)(uint8_t)iq[k]);
     printf("\n");
     return 0;
 }
@@ -1286,20 +1387,26 @@ def _mrc_harness(tmp_path: Path) -> Path:
         pytest.skip("no host C compiler")
     hook = _read("s2_ap_hook.c")
     a = hook.index("static struct {\n    int32_t  dc_q10[8];")
-    fn = hook[a:hook.index("\n}\n", hook.index("void mrc4_iq_load(", a)) + 3]
+    fn = hook[a:hook.index("\n}\n", hook.index("static __attribute__((noinline)) void mrc4_iq_load(", a)) + 3]
     src = tmp_path / "mrc.c"
     src.write_text('#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include "s2_dcf.h"\n'
                    '#include "s2_cp_offload.h"\n#include "n3_mrc4_iq.h"\n' + fn + MRC_MAIN, encoding="utf-8")
     exe = tmp_path / "mrc.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
-                    "-Wno-unused-function", "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
+                    "-DODJI_QUAD_OLD_WEIGHTS",   # both sets of weights
+                    "-Wno-unused-function", "-I", str(ROOT), "-I", str(ROOT / "sdr"), str(src), "-o", str(exe)],
                    check=True, timeout=90)
     return exe
 
 
-def _mrc_run(exe: Path, words: list[int], n_slots: int) -> tuple[list[int], int, int, bytes, list[int], list[int]]:
-    out = subprocess.run([str(exe), str(n_slots)], input="\n".join(f"{w:08x}" for w in words),
-                         capture_output=True, text=True, check=True, timeout=60).stdout.split("\n")
+def _mrc_lines(exe: Path, words: list[int], n_slots: int, *x2: str) -> list[str]:
+    return subprocess.run([str(exe), str(n_slots), *x2], input="\n".join(f"{w:08x}" for w in words),
+                          capture_output=True, text=True, check=True, timeout=60).stdout.split("\n")
+
+
+def _mrc_run(exe: Path, words: list[int], n_slots: int,
+             *how: str) -> tuple[list[int], int, int, bytes, list[int], list[int]]:
+    out = _mrc_lines(exe, words, n_slots, *how)
     f = out[0].split()
     return ([int(x, 16) for x in f[:8]], int(f[8]), int(f[9]), bytes.fromhex(out[1]),
             [int(x, 16) for x in out[2].split()], [int(x, 16) for x in out[3].split()])
@@ -1325,17 +1432,95 @@ def test_ap_mrc4_params_drive_the_cp_kernel(tmp_path: Path) -> None:
     assert abs(found[0] - dc[0][0]) <= 3 and abs(found[1] - dc[0][1]) <= 3
 
 
+def test_ap_shipped_weights_drive_the_10_mhz_kernel(tmp_path: Path) -> None:
+    """quad_pi_probe -> mrc4_iq_load -> op 8, what 10 MHz QUAD runs: byte-identical to n3_mrc4_combine_15m_ref."""
+    exe = _mrc_harness(tmp_path)
+    for case, seed in (("bench_dc", 11), ("dead_rx0_rx1", 14)):
+        words = i8x4_words(quad_signal(1024, *QUAD_CASES[case], seed))
+        params, seg_ma, n_seg, ref, w, ndc = _mrc_run(exe, words, 1024, "pi")
+        assert n_seg == 0 and seg_ma > 0 and params == [*ndc, *w] and any(w)
+        assert run_mrc4(words, 1024, params)[0] == ref
+        assert 80 <= max(abs(s8(b)) for b in ref) <= 127, case      # the weights fill int8
+        if case == "dead_rx0_rx1":
+            assert params[4:6] == [0, 0]
+
+
+def test_ap_mrc30_params_drive_the_cp_kernel(tmp_path: Path) -> None:
+    """quad_pi_probe with 30.72 MSPS strides -> mrc4_iq_load -> op 10: words 4..9 of seg[] (weights, then kI and kQ of
+    n3_mrc4_dc30) make the assembled kernel byte-identical to n3_mrc4_combine_30m_ref, with four live chains and with
+    the stock two."""
+    exe = _mrc_harness(tmp_path)
+    for case, seed in (("bench_dc", 12), ("dead_rx0_rx1", 13)):
+        words = i8x4_words(quad_signal(1024, *QUAD_CASES[case], seed))
+        out = _mrc_lines(exe, words, 1024, "x2")
+        params = [int(x, 16) for x in out[0].split()[:8]]
+        k = [int(x, 16) for x in out[4].split()]
+        assert k == dc30_words(params)
+        peak = max(abs(s8(b)) for b in bytes.fromhex(out[5]))
+        assert 80 <= peak <= 127, (case, peak)                  # the weights fill int8, whatever the radio's level
+        if case == "dead_rx0_rx1":
+            assert params[4:6] == [0, 0]                        # and an empty chain gets none
+        assert run_mrc4(words, 512, params[4:] + k, MRC4_30M)[0] == bytes.fromhex(out[5])
+
+
+DUP_MAIN = r"""
+int main(void)
+{
+    static uint32_t w[QUAD_DUP_BYTES / 4u + 4u];
+    unsigned n = 0;
+    while (n < sizeof w / 4u && scanf("%x", &w[n]) == 1) n++;
+    printf("%d\n", quad_ring_dup((const volatile uint16_t *)w));
+    return 0;
+}
+"""
+
+
+def test_ap_hook_tells_repeated_beats_from_30_msps(tmp_path: Path) -> None:
+    """quad_ring_dup (compiled verbatim): a 15.36 MSPS ring with every beat twice is called repeated whichever slot
+    each chain changes at, a 30.72 MSPS ring is not, with 4 live chains, 2, or a signal of 1 code; a ring where nothing
+    moves is refused."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("no host C compiler")
+    hook = _read("s2_ap_hook.c")
+    fn = hook[hook.index("#define QUAD_DUP_PAIRS"):]
+    src, exe = tmp_path / "dup.c", tmp_path / "dup.exe"
+    src.write_text("#include <stdint.h>\n#include <stdio.h>\n" + fn[:fn.index("\n}\n") + 3] + DUP_MAIN, encoding="utf-8")
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes", str(src), "-o", str(exe)],
+                   check=True, timeout=90)
+
+    def ask(slots: list[list[tuple[int, int]]]) -> int:
+        words = i8x4_words(slots)
+        assert len(words) * 4 >= 32768 + 16
+        return int(subprocess.run([str(exe)], input="\n".join(f"{w:08x}" for w in words), capture_output=True, text=True,
+                                  check=True, timeout=30).stdout)
+
+    n = 4100
+    for case in ("bench_dc", "dead_rx0_rx1", "noise_only"):
+        amps, dc = QUAD_CASES[case]
+        clean = quad_signal(n, amps, dc, 17)
+        assert ask(clean) == 0, case
+        for parity in ((0, 0, 0, 0), (0, 0, 1, 0), (1, 0, 0, 1)):      # captures: ANT2 and ANT3 change at different slots
+            twice = [[clean[(k + parity[c]) >> 1][c] for c in range(4)] for k in range(n)]
+            assert ask(twice) == 1, (case, parity)
+    rng = random.Random(4)
+    weak = [[(0, 0), (0, 0), (round(rng.gauss(0, 1)), round(rng.gauss(0, 1))), (0, 0)] for _ in range(n)]
+    assert ask(weak) == 0 and ask([weak[k >> 1] for k in range(n)]) == 1
+    assert ask([[(0, 0)] * 4] * n) == 1
+
+
 def test_ap_hook_streams_iq_through_the_cp_ops() -> None:
     hook = _read("s2_ap_hook.c")
     fn = hook[hook.rindex("void run_iq_field_fm("):]
     fn = fn[:fn.index("\n}\n")]
     assert "#define FM_FLG_IQ_OUT  (1u << 17)" in hook
-    # I/Q for 10 MHz QUAD and for one antenna at 20 MHz, never for DUAL, only through the CP at full rate
+    # I/Q for QUAD (mask 0x0f) and for one antenna at 20 MHz, never for mask 0x0c, only through the CP at full rate
     assert ("const int      iq_out         = (iq_req && (quad_mrc || (bw5 && !dual_mrc)) && use_cp && !decim2_bw &&\n"
             "                                     (hook_caps() & ODJI_CAP_IQ_MRC)) ? 1 : 0;") in fn
     # weights between the probe and the flush (overlapping the CP), params only after the CP is done with seg[]
-    q = fn[fn.index("quad_dc_probe(chunk_src, take, (int)g_cp_need_reseed, qdc, &qma);"):]
-    assert (q.index("mrc4_iq_weights(chunk_src, take, qdc, 0);")
+    q = fn[fn.index("qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed"):]
+    assert (q.index("qma = quad_dc_probe(chunk_src, take, g_cp_need_reseed);")
+            < q.index("mrc4_iq_weights(chunk_src, take, qdc, 0);")
             < q.index("cp_pipe_flush(&cp_inflight, &cp_pub, &live_mean_abs)") < q.index("mrc4_iq_load(cpc, qdc, qma);"))
     # 2 output bytes a sample everywhere the CP path converts bytes <-> samples
     for t in ("use_cp ? (total_out_bytes >> osh)", "use_cp ? (rem_out >> osh)", "use_cp ? (slot_rem_out >> osh)",
@@ -1352,6 +1537,12 @@ def test_ap_hook_streams_iq_through_the_cp_ops() -> None:
     assert "const uint32_t ws = wide ? 4u : 2u, b_off = dup2 ? 3u : 1u;" in fn
     # warm resume only into the same output format
     assert "((uint32_t)iq_req << 27)" in fn
+    # the next epoch takes the ring format over, and at 20 MHz a gap is timed with the cycle counter, not in ticks
+    warm = fn[fn.index("g_warm_ctl == warm_key"):fn.index("    if (!warm_ok) {")]
+    assert "x2      = (int)g_warm_x2;" in warm
+    assert re.search(r"\(\(bw5 \|\| quad_mrc\)\s*\? rate_ring_lapped\(end_lag, rate_bytes\(DWT_CYCCNT_REG - g_warm_gf\[4\], "
+                     r"g_warm_gf\[6\]\), ring_len\)", warm)
+    assert "g_warm_x2        = (uint8_t)x2;" in fn[fn.index("g_warm_ctl       = warm_key;"):]
     # a timed-out I/Q job (op 8 or 9) is marked over its 2 bytes a sample
     flush = _c_func(hook, "static int cp_pipe_flush(")
     assert "else if (cp->op >= CP_OP_MRC4_IQ_15M) n <<= 1;" in flush
@@ -1368,6 +1559,7 @@ int main(void)
     for (int decim2_bw = 0; decim2_bw <= 1; decim2_bw++)
     for (int x2 = 0; x2 <= 1; x2++)
     for (int flag = 0; flag <= 1; flag++) {
+        if (x2 && !iq_out) continue;                    /* refused before: 30.72 MSPS runs as I/Q only */
         int dc_fit = flag;
 @SEL@
         printf("%d %d %d %d %d %u %d\n", iq_out, quad_mrc, decim2_bw, x2, flag, cp_op, dc_fit);
@@ -1378,8 +1570,8 @@ int main(void)
 
 
 def test_ap_hook_op_and_dc_fit_selection(tmp_path: Path) -> None:
-    """cp_op and dc_fit as compiled from run_iq_field_fm: 20 MHz one-antenna I/Q is op 9 with the chord DC fit on
-    whatever the daemon's dcfit flag says; lag-2 FM (no_iq_mrc) keeps op 5 without it; everything else as before."""
+    """cp_op and dc_fit as compiled from run_iq_field_fm: 20 MHz I/Q is op 9 for one antenna and op 10 for mask 0x0f,
+    with the chord DC fit on whatever the daemon's dcfit flag says; everything at 15.36 MSPS as before."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("no host C compiler")
@@ -1394,21 +1586,25 @@ def test_ap_hook_op_and_dc_fit_selection(tmp_path: Path) -> None:
     for ln in subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout.splitlines():
         iq, quad, d2, x2, flag, op, fit = map(int, ln.split())
         if iq:
-            assert op == (8 if quad else 9) and fit == 1
+            assert op == ((10 if x2 else 8) if quad else 9) and fit == 1
         elif quad:
             assert op == 6 and fit == 1
         else:
-            assert op == (3 if d2 else (5 if x2 else 2))
-            assert fit == (0 if x2 else flag)
+            assert op == (3 if d2 else 2)
+            assert fit == flag
 
 
 def test_ap_hook_caps_and_itcm_trade() -> None:
     hook = _read("s2_ap_hook.c")
     caps = _c_func(hook, "static uint32_t hook_caps(void)")
-    assert "if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC) quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR;" in caps
+    assert ("if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC)\n#ifndef ODJI_QUAD_OLD_WEIGHTS\n"
+            "        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP;") in caps
     # CMD_IQ_STREAM_I8 (no shipped caller) is out of the N3 CP build: the ITCM it used now holds the I/Q path
-    assert "#if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)\n#define ODJI_IQ_STREAM_I8    1\n#endif" in hook
+    # and so is CMD_IQ_STREAM_RAW, for 20 MHz with 2 or 4 antennas
+    assert "#if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)\n#define ODJI_IQ_STREAM_I8    1\n" in hook
+    assert "#define ODJI_IQ_STREAM_RAW   1 " in hook and hook.count("#ifdef ODJI_IQ_STREAM_RAW") == 4
     assert hook.count("#ifdef ODJI_IQ_STREAM_I8") == 2
     assert "#if !defined(TARGET_G3_1400) && defined(ODJI_IQ_STREAM_I8)" in hook
     daemon = _read("s2_sdr_daemon_n3.c")
     assert "CMD_IQ_STREAM_I8, " not in daemon and "CMD_IQ_STREAM_I8," not in daemon
+    assert "CMD_IQ_STREAM_RAW, " not in daemon and "CMD_IQ_STREAM_RAW," not in daemon

@@ -70,10 +70,8 @@ typedef struct {
     const n3_menu *menu; const hud_view *hud;
     const char *channel; unsigned mhz; int db;            /* "A1"; mhz 0: unknown */
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
-    int rec_s, status_line;                               /* rec_s -1: not recording */
+    int rec_s, status_line;                               /* rec_s -1: not recording, -2: starting */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
-    const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
-    const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
     const char *value[SET_COUNT];
     int tall;                                             /* the picture is 4:3 */
     int picture_adjusted, filters_on;                     /* More: any picture setting changed; filters on, 0..4 */
@@ -393,18 +391,14 @@ static void ui_compose(uint8_t *out, int y, int chroma, const void *context)
 /* ---- menu panel ---- */
 
 /* The helper line of More and its groups: what the selected tile does, for the value it has now. */
-static const char *ui_help(int tile, const char *value, int recording)
+static const char *ui_help(int tile, const char *value)
 {
     const char *v = value ? value : "";
 #define UI_IS(s) (!strcmp(v, s))
     switch (tile) {
     case TILE_PICTURE: return "Brightness, contrast and more";
     case TILE_FILTERS: return "Clean up a noisy picture";
-    case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
     case TILE_BACK: return "Back to More";
-    case SET_FORMAT:
-        return recording ? "Stop recording first" : UI_IS("AVI") ? "Bigger files, simple format"
-             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it" : "MP4 of the picture alone";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
     case SET_SHARPNESS:
@@ -414,7 +408,6 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_BW: return UI_IS("On") ? "Can be easier to see when weak" : "Full colour";
     case SET_STANDARD:
         return UI_IS("NTSC") ? "Always NTSC" : UI_IS("PAL") ? "Always PAL" : "Finds NTSC or PAL by itself";
-    case SET_LOW_LATENCY: return UI_IS("Ultra") ? "Fastest, tearing might occur" : "Faster video with BOB scaling";
     case SET_SATURATION: return "Adjusts colour saturation";
     case SET_STATUS_LINE: return "Shows signal and battery readings";
     case SET_DESPIKE: return "Removes white noise streaks";
@@ -422,12 +415,17 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
     case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
     case SET_ANTENNA:
+        if (strstr(v, "1 now")) return "At 20 MHz one antenna runs";
+        if (strstr(v, "2 now")) return "At 20 MHz antennas 2 and 3";
+        if (strstr(v, "4 now")) return "At 20 MHz all 4 antennas run";
         return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
              : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
-    case SET_DECODER: return UI_IS("Quality") ? "The older decoder, to compare" : "The newer decoder, the normal one";
     case SET_AUTOLEVEL: return UI_IS("On") ? "Evens out dark or bright scenes" : "The picture as the camera sends it";
     case SET_VSIGN: return "Try -1 if NTSC colours look wrong";
-    case SET_RF_BW: return !strncmp(v, "20", 2) ? "Stronger colour, one antenna" : "Best on a weak signal";
+    case SET_RF_BW:
+        if (strstr(v, "failed")) return "20 MHz did not work this time";
+        if (UI_IS("10 MHz only")) return "20 MHz is not available here";
+        return !strncmp(v, "20", 2) ? "The normal setting" : "Worth a try on a weak signal";
     default: return NULL;
     }
 #undef UI_IS
@@ -438,10 +436,9 @@ static const char *ui_help(int tile, const char *value, int recording)
 #define UI_REC_ON (UI_ICONS + 1)
 
 /* One tile: a solid box, an icon (-1: none), a small label and its value. White when selected. */
-static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected, int locked)
+static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label, const char *value, int selected)
 {
-    const uint32_t bg = locked ? (selected ? 0xFF46515Du : UI_PANEL) : (selected ? UI_WHITE : UI_PANEL);
-    const uint32_t fg = locked ? 0xFFAAB4BEu : (selected ? UI_INK : UI_WHITE);
+    const uint32_t bg = selected ? UI_WHITE : UI_PANEL, fg = selected ? UI_INK : UI_WHITE;
     ui_rounded(l, x, y, w, UI_TILE_H, 4, bg);
     const int tx = x + (icon >= 0 ? 30 : 10), cy = y + UI_TILE_H / 2;
     if (icon == UI_REC_ON) {
@@ -452,7 +449,7 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
     } else if (icon >= 0) {
         ui_icon_at(l, x + 10, cy, icon, fg);
     }
-    ui_text(l, tx, y + 14, UI_LABEL, label, locked ? fg : (selected ? UI_KEY_ON : UI_KEY));
+    ui_text(l, tx, y + 14, UI_LABEL, label, selected ? UI_KEY_ON : UI_KEY);
     char fit[64];
     ui_fit(fit, sizeof fit, UI_VALUE, value ? value : "", x + w - 8 - tx);
     ui_text(l, tx, y + 29, UI_VALUE, fit, fg);
@@ -460,15 +457,15 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
 
 static const char *const ui_tile_labels[] = {
     [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
-    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status", [SET_FORMAT] = "Recording",
-    [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
+    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status",
+    [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
-    [SET_WEAK_ADAPT] = "Weak-signal adapt", [SET_LOW_LATENCY] = "Low Latency Mode",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
-    [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
-    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
+    [TILE_FIND] = "Find channel", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
+    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",
 };
 
 /* A tile of a page by what it does. Icons on the first page only. */
@@ -476,7 +473,7 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
 {
     static const signed char icons[] = {   /* 0: none (CHANNEL, number 0, is set below) */ [SET_ASPECT] = UI_IC_SHAPE, [SET_SATURATION] = UI_IC_COLOUR,
                                          [SET_STATUS_LINE] = UI_IC_STATUS, [TILE_CHANNEL] = UI_IC_CHANNEL,
-                                         [TILE_FIND] = UI_IC_FIND, [TILE_CLIPS] = UI_IC_CLIPS,
+                                         [TILE_FIND] = UI_IC_FIND,
                                          [TILE_MORE] = UI_IC_MORE, [TILE_LEAVE] = UI_IC_LEAVE };
     const int first = v->menu->page == MP_MAIN;
     int icon = first && kind < (int)sizeof icons && icons[kind] ? icons[kind] : -1;
@@ -488,10 +485,9 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
     case TILE_RECORD:
         icon = v->rec_s >= 0 ? UI_REC_ON : UI_REC_OFF;
         if (v->rec_s >= 0) snprintf(text, sizeof text, "%d min", v->rec_s / 60);
-        value = v->rec_s >= 0 ? text : "Off";
+        value = v->rec_s >= 0 ? text : v->rec_s == -1 ? "Off" : "Starting";
         break;
     case TILE_FIND: value = "Search"; break;
-    case TILE_CLIPS: value = "Play"; break;
     case TILE_MORE: value = "More"; break;
     case TILE_LEAVE: value = "Leave"; break;
     case TILE_PICTURE: value = v->picture_adjusted ? "Adjusted" : "As it comes"; break;
@@ -499,12 +495,10 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
         snprintf(text, sizeof text, "%d of 4 on", v->filters_on);
         value = v->filters_on >= 4 ? "All on" : text;
         break;
-    case TILE_RECEIVER: value = v->value[SET_ANTENNA]; break;
     case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
     default: break;
     }
-    ui_tile(l, x, y, w, icon, label, value, selected,
-            menu_low_latency_locked(v->menu, kind) || (kind < SET_COUNT && menu_quad_locked(v->menu, kind, v->value[kind])));
+    ui_tile(l, x, y, w, icon, label, value, selected);
     if (kind == TILE_CHANNEL && v->mhz) {
         char mhz[16];
         snprintf(mhz, sizeof mhz, "%u MHz", v->mhz);
@@ -522,7 +516,7 @@ static void ui_help_tile(ui_list *l, int y, const char *s)
     ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, UI_KEY);
 }
 
-/* The first page, More and the three groups. */
+/* The first page, More and its two groups. */
 static void ui_tile_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
@@ -536,10 +530,8 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     if (!help) return;
     const int kind = menu_tile(m->page, m->row, m->col);
     ui_help_tile(l, UI_TILE_Y + rows * step,
-                 menu_low_latency_locked(m, kind) ? "Locked by Low Latency Mode"
-                 : kind < SET_COUNT && menu_quad_locked(m, kind, v->value[kind]) ? "Locked: Low Latency uses Dual"
-                 : m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
+                 m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
+                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : ""));
 }
 
 /* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */
@@ -566,27 +558,6 @@ static void ui_channel_page(ui_list *l, const ui_view *v)
             ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? UI_INK : UI_WHITE);
             if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, cursor ? UI_HIT_ON : UI_HIT);
         }
-}
-
-/* Up to three clips, newest first; or why there are none. */
-static void ui_clips_page(ui_list *l, const ui_view *v)
-{
-    const int step = UI_TILE_H + UI_TILE_GAP;
-    int n = 0;
-    while (n < 3 && v->clip_name[n]) n++;
-    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
-    if (!n) {
-        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0, 0);
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        const int y = UI_TILE_Y + i * step, selected = i == v->clip_pick;
-        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? UI_WHITE : UI_PANEL);
-        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, selected ? UI_INK : UI_WHITE);
-        char fit[64];
-        ui_fit(fit, sizeof fit, UI_VALUE, v->clip_name[i], UI_TILE_W - 38);
-        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, selected ? UI_INK : UI_WHITE);
-    }
 }
 
 /* "Find your channel?" or "Leave Analog?", then Stay and the other answer. */
@@ -861,9 +832,8 @@ static void ui_draw(ui_list *l, const ui_view *v)
             ui_info_tile(l, title, v->mhz ? line : "Is your drone on?", NULL);
         }
         break;
-    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
+    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
-    case MP_CLIPS: ui_clips_page(l, v); break;
     case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
     case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
     }
@@ -886,7 +856,7 @@ static void ui_banner_at(ui_list *l, int y, const char *s, uint32_t color)
     ui_text(l, UI_PANEL_X + 12, y + 16, UI_LABEL, fit, color);
 }
 
-/* One line at the bottom left, for the start-up and test pictures and for playback. */
+/* One line at the bottom left, for the start-up and test pictures. */
 static void ui_banner(ui_list *l, const char *s)
 {
     ui_clear(l);

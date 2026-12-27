@@ -169,6 +169,32 @@ def test_loader_carries_the_same_words_as_the_shell_path() -> None:
     assert "#define LK_QUAD_FLAG     0x7124fff4u" in header
 
 
+def test_quick_dc_word_only_clears_the_switch_bit() -> None:
+    """Decodes both words: stock copies the switch into bit 29 of r3, ours clears the same bit of the same register."""
+    header = HEADER.read_text(encoding="utf-8")
+
+    def value(name: str) -> int:
+        found = re.search(rf"#define {name}\s+0x([0-9a-f]{{8}})u", header)
+        assert found
+        return int(found[1], 16)
+
+    def bitfield(word: int) -> tuple[int, int, int, int]:
+        first, second = word & 0xFFFF, word >> 16
+        assert first & 0xFFF0 == 0xF360 and second & 0x8020 == 0      # BFI, or BFC when Rn is 15
+        return first & 15, second >> 8 & 15, second >> 12 << 2 | second >> 6 & 3, second & 31   # Rn, Rd, lsb, msb
+
+    assert bitfield(value("LK_QUICK_DC_STOCK")) == (14, 3, 29, 29)
+    assert bitfield(value("LK_QUICK_DC_OFF")) == (15, 3, 29, 29)
+
+    # Same address, words, order and opt-out in the shell path: the stock word is checked before the write.
+    stage = _func(_read("s2_rf_switch.sh"), "lk_stage_shell")
+    part = stage[stage.index("no_quick_dc_off"):]
+    at = [part.index(tok) for tok in ('"dw 0x710152c8 1"', '-qi "735df36e"', '"mw 0x710152c8 0x735df36f"', '-qi "735df36f"')]
+    assert at == sorted(at) and value("LK_QUICK_DC") == 0x710152C8
+    loader = (ROOT / "n3_lk_load.c").read_text(encoding="utf-8")
+    assert '"/data/local/tmp/odji/no_quick_dc_off"' in loader
+
+
 def _thumb(words: list[int]) -> list[int]:
     return [h for w in words for h in (w & 0xFFFF, w >> 16)]
 

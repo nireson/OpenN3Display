@@ -115,13 +115,14 @@ def test_plan_constants() -> None:
 # --------------------------------------------------------------------------------- the pool, compiled verbatim
 
 POOL_GLOBALS = _between(DAEMON, "static u8                       g_par_stack[2]", "static void futex_wait(volatile u32")
-POOL = _between(DAEMON, "static void par_helper_loop(int id)", "/* Wait with < 133 us precision")
+POOL = _between(DAEMON, "static void par_run_rows(", "/* Wait with < 133 us precision")
 
 POOL_HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long long u64; typedef long long s64;
 typedef void (*cvbs_slice_fn)(int i0, int i1, int slice, void *ctx);
 #include "n3_parfor_plan.h"
@@ -131,6 +132,7 @@ static void futex_wake(volatile u32 *a, u32 n) { (void)a; (void)n; }
 #define sc6(...) ((void)0)
 #define SYS_setpriority 0
 static u32 g_dec_cpus = DEC_CPUS;
+static int g_old_rt;
 static volatile u32 g_aff[2];
 static __thread int t_helper = -1;
 static void set_cpu_affinity(u64 m) { if (t_helper >= 0) g_aff[t_helper] = (u32)m; }
@@ -142,9 +144,16 @@ static void rt_check(n3_rt_budget *b, int p) { (void)b; (void)p; }
 @POOL@
 static int cover[1200];
 static volatile u32 ids;
+static int expect_shared;
+static volatile int slow_helpers;
+static int by_caller;
 static void work(int y0, int y1, int id, void *ctx)
 {
     (void)ctx;
+    if (id != t_helper + 1 || y1 < y0 || y0 < 0 || y1 > 1200) abort();
+    if (expect_shared && y1 - y0 > N3_PARFOR_BATCH) abort();
+    if (id == 0) by_caller += y1 - y0;
+    else if (slow_helpers) usleep(300);
     for (int y = y0; y < y1; y++) __atomic_add_fetch(&cover[y], 1, __ATOMIC_RELAXED);
     if (y1 > y0) __atomic_or_fetch(&ids, 1u << id, __ATOMIC_RELAXED);
 }
@@ -171,7 +180,43 @@ int main(void)
     while (!g_aff[0] || !g_aff[1]) sched_yield();
     printf("%d %u %u %u %u", bad, g_par_calls, g_par_disp, g_par_disp3, g_aff[0] | (g_aff[1] << 8));
     for (unsigned i = 0; i < sizeof probe / sizeof probe[0]; i++) printf(" %u", used[i]);
+    /* Alternate actual routes. QUAD can finish before a helper wakes,
+       but must cover every row exactly once even with odd batch tails. */
+    for (int rows = 0; rows <= 1080; rows++) {
+        for (int iq = 1; iq >= 0; iq--) {
+            __atomic_store_n(&g_bb_quad_iq, iq, __ATOMIC_RELAXED);
+            expect_shared = iq && g_dec_cpus == 7u && rows >= 24;
+            u32 before = g_par_balanced;
+            for (int y = 0; y <= rows; y++) cover[y] = 0;
+            parfor_dispatch(rows, work, NULL);
+            if (g_par_balanced - before != (u32)expect_shared || cover[rows]) abort();
+            for (int y = 0; y < rows; y++) if (cover[y] != 1) abort();
+        }
+    }
     printf("\n");
+#ifdef SLOW_HELPERS
+    /* Coherent QUAD: the caller stops at a third, also when the helpers are late. More than that and it runs over its
+       real-time budget, since the serial parts and the deinterlacer are its work too. */
+    __atomic_store_n(&g_bb_quad_iq, 1, __ATOMIC_RELAXED);
+    expect_shared = 1;
+    slow_helpers = 1;
+    for (int rows = 24; rows <= 288; rows += 6) {
+        for (int y = 0; y < rows; y++) cover[y] = 0;
+        by_caller = 0;
+        parfor_dispatch(rows, work, NULL);
+        for (int y = 0; y < rows; y++) if (cover[y] != 1) abort();
+        if (by_caller > rows / 3 + N3_PARFOR_BATCH - 1) { printf("caller took %d of %d rows\n", by_caller, rows); return 2; }
+    }
+    g_old_rt = 1;        /* exp_old_rt: no limit, so it takes over the rows of the late helpers */
+    by_caller = 0;       /* a busy PC can hold the caller back too: one of many tries is enough */
+    for (int i = 0; i < 200 && by_caller <= 288 / 3 + N3_PARFOR_BATCH; i++) {
+        by_caller = 0;
+        for (int y = 0; y < 288; y++) cover[y] = 0;
+        parfor_dispatch(288, work, NULL);
+        for (int y = 0; y < 288; y++) if (cover[y] != 1) abort();
+    }
+    if (by_caller <= 288 / 3 + N3_PARFOR_BATCH) return 4;
+#endif
     return 0;
 }
 '''
@@ -196,14 +241,22 @@ def test_pool_covers_every_row_once_on_the_planned_threads(tmp_path: Path, mask:
     assert tuple(out[5:]) == threads                 # rows 23, 24, 30, 36, 44, 45, 72
 
 
+def test_shared_rows_leave_the_caller_at_most_a_third(tmp_path: Path) -> None:
+    _run(tmp_path, _pool_code(), "pool_slow", ("-DDEC_CPUS=0x7u", "-DSLOW_HELPERS=1"))   # exit 2: it took more
+
+
 # ------------------------------------------------------------------------------------------- daemon wiring
 
 def test_dispatch_and_helpers_use_the_plan() -> None:
     disp = _func(DAEMON, "static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)")
     assert "n3_parfor_helpers(total_rows, g_dec_cpus)" in disp and ">= 45" not in disp
-    assert "n3_parfor_slice(total_rows, nhelp, 0u, &c0, &c1);" in disp
+    assert "par_run_rows(total_rows, nhelp, 0u, fn, ctx);" in disp
     helper = _func(DAEMON, "static void par_helper_loop(int id)")
-    assert "n3_parfor_slice(total, nhelp, (u32)id + 1u, &y0, &y1);" in helper
+    assert "par_run_rows(total, nhelp, (u32)id + 1u, fn, ctx);" in helper
+    assert "n3_parfor_slice(total, nhelp, id, &y0, &y1);" in _func(DAEMON, "static void par_run_rows(")
+    # every I/Q stream of mask 0x0f: QUAD at 10 MHz, DUAL and QUAD at 20 MHz
+    assert "__atomic_store_n(&g_bb_quad_iq, asel == 0x0fu && (fm_flags & FM_FLG_IQ_OUT)" in DAEMON
+    assert '" bal="' in DAEMON
     assert '#include "n3_parfor_plan.h"' in DAEMON
     assert '" par3="' in DAEMON
 
@@ -227,8 +280,8 @@ def test_bench_flags_are_opt_in_and_read_before_the_threads_start() -> None:
     a = main.index("g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;")
     b = main.index("g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;")
     assert max(a, b) < main.index("spawn_worker_thread(par_helper_0") < main.index("spawn_worker_thread(demod_worker_main")
-    cfg = _func(DAEMON, "static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low_latency)")
-    assert "c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc ? CVBS_STRIPS_LOW : CVBS_STRIPS;" in cfg
+    cfg = _func(DAEMON, "static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)")
+    assert "c.n_strips   = g_strips8 || (g_rows_ahead && fast) ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;" in cfg
     # no analog.cmd command for either: thread placement and the strip grid are fixed for a daemon run
     assert '"set-strips' not in DAEMON and '"set-dec-cores' not in DAEMON
 

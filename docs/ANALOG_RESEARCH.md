@@ -5,7 +5,7 @@ holdover design, N3 bench history and opt-in synchronization diagnostics.
 
 This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
-> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (v0.6.2, 2026-12-21) is receive-only analog at 60.0 fps on the N3, with both radio hooks, MP4 recording, the tile menu, the DC tracker, the in-band gain, coherent 4-antenna `QUAD4R` as the default antenna setting at 10 MHz and 20 MHz (`AUTO`, one antenna) as a menu option. Newest results: §37 to §39. What on `dev` still waits for the goggles is listed in §39.7 and in [AGENT_KT.md](AGENT_KT.md) §7.
+> **How to read this:** it is a lab log in order of time. §1 to §4 describe the state before the work started, and later sections replace earlier ones. The current state (v0.6.2, 2026-12-21) is receive-only analog at 60.0 fps on the N3, with both radio hooks, MP4 recording, the tile menu, the DC tracker, the in-band gain, coherent 4-antenna `QUAD4R` as the default antenna setting at 10 MHz and 20 MHz (`AUTO`, one antenna) as a menu option. Newest results: §37 to §42 (§42: repairs at 20 MHz and several antennas there, PC only so far). What on `dev` still waits for the goggles is listed in §39.7 and in [AGENT_KT.md](AGENT_KT.md) §7.
 
 ---
 
@@ -139,7 +139,8 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
        1. A `Selector5(..., type=3)` row only renders the label, current value, and `>` arrow; its child submenu (`AddSubMenu(..., __vmt_DuThemedControlsLevel3Menu, ...)`) **must** contain a `RadioGroup5(..., title=NULL, type=7, ds, &ref)` child item to render the selectable options list.
        2. Cloned `MxBindableMenuItemSelectorDataSource` VMTs must set `dst_vmt[2] = g_vmt_selds` (so `EwCastObject` succeeds), **and** restore `*(void **)(obj + 0x00) = dst_vmt` and `*(void **)(obj + 0x18) = dst_vmt` *after* `EwNewObjectIndirect(dst_vmt, NULL)` because `MxBindableMenuItemSelectorDataSource__Init` overwrites both VMT pointers back to the base class!
    - **Hardware Input Discovery (`gpio_keys` vs `omc_keys`):**
-     - On N3, `event0` (`gpio_keys`) carries the 2 hardware GPIO buttons (`KEY_ENTER=28` = 5D Center, `KEY_BACK=158` = Back), while `event3` (`omc_keys`, `103/108/105/106`) is bridged by `dji_glasses` from the OMC MCU.
+     - On N3, `event0` (`gpio_keys`) carries the 2 hardware GPIO buttons (`KEY_ENTER=28` = 5D Center, `KEY_BACK=158` = Back), while `event3` (`omc_keys`, `103/108/105/106`) is made by `dji_glasses` from the joystick's analog voltage.
+     - **The joystick's codes are turned by 180 degrees** (issues 58 and 75): up sends 108, down 103, left 106, right 105. The same fixed table of voltages is used on every N3 `[OFFLINE]`. DJI's menu turns them back with `/system/etc/gui/zv300_gui_input.json`, which is picked by the model alone. In DJI's log of one N3, 105 (`KEY_LEFT`) seeks forward as "Key Right" `[LIVE]`. Our menu took the codes as they are up to v0.6.3; `menu_key_of()` in `n3_menu.h` turns them back now. The reporter of issue 75 tested the same swap on goggles. **Not proven:** a second N3 with this build, and left/right for issue 58, which cannot be seen on the tile pages because they wrap. The owner's N3 was reversed in our menu before and is right with it `[LIVE]` (2026-12-27).
      - Therefore, `n3_analog_disp` implements a zero-overhead **2-Button On-Screen Analog Settings Menu** (`Tap OK` = open/change/select, `Tap Back` = next row, `Hold Back 1.2s` = exit to O4) alongside full 4-way key support whenever `event3` is active.
    - **Cold-Boot Standalone SELinux Architecture (`n3_menu_supervisor.sh` + `/vendor/odji_*`):**
      - `dji_glasses` must run in `u:r:dji_services:s0` (to receive 5D joystick events and bind `@/duss/mb/0x1c00`), and under N3 Enforcing SELinux both `u:r:dji_services:s0` and cold-boot `u:r:start_dji_system:s0` can only execute `vendor_file`-labeled binaries (and cannot `mkdir` subdirectories in `/vendor`).
@@ -905,6 +906,16 @@ Live on boot 316 (power cycle by hand, supervisor as `start_dji_system`, starts 
 - d2 restored the stock radio twice in a row. `stop_daemons` sends `set-mode digital`, so the daemon can start a restore that the launcher then repeats. The radio switch lock keeps them apart and `dji_glasses` was already stopped, so it costs about 4 s. Not changed here.
 - Not tried on hardware: the fallback after 60 s, the 5D joystick by hand in d1 (the guard acknowledgement was checked, no button was pressed), and the app's Stop button (the CLI calls the same function).
 
+### 22.8 The trigger is cleared twice (2026-12-27)
+
+- **Seen:** after a fresh 0.7.0 install the goggles were switched off and on at once with the USB cable in. They came up without ADB and without the Analog menu, and the app kept waiting. `[LIVE]`
+- **What the logs show:** boot 410 ended with `reboot,sysmode`. Boot 411, by all signs the charging-mode start, ended within about 10 s of that: its `kmsg.log` is empty and nothing of `persist.sh` reached the flash. Boot 412 logged `load cmd size failed, not saved upgrade test cmd`. A stored charging-mode start (boot 407) reached `load_cmd` 5.0 s after the kernel start, normal ones after about 8.6 s. `[LIVE]`
+- **Cause, read from the binary:** `load_saved_cmd` deletes the tag and the block, then starts the command with `system("... &")`. When `upgrade_test` exits it deletes both again. The second delete removes what `persist.sh` has just written. In the stored `persist.log` files every start with the v0.6.2 script wrote the trigger twice, one or two seconds apart. A start that ended in between lost it.
+- **Fix:** `persist.sh` looks every 0.1 s for the first 3 s, then every second as before, and syncs only the two trigger files. The install screen asks to unplug the cable before the restart, because without the cable there is no charging-mode start.
+- **Checked:** the model of a start in `test_device_and_mod.py` with the second delete fails with the old script and passes with the new one `[OFFLINE]`. The same part of the script, run on the goggles in a scratch folder with a made-up delete, had the trigger back within 0.2 s in three of three runs.
+- **On the goggles, the same case again** `[LIVE]`, 9649e31: Repair at boot 412, then a restart with the cable in. Boot 413 was cut off just like 411 (empty `kmsg.log`), and boot 414 started `persist.sh`, ADB and the menu. In boot 414 the trigger was written twice within the same second. One restart; the old script can also be lucky.
+- **What is left:** a gap of about 0.2 s stays; **Repair** in the app brings Analog back.
+
 ## 23. Sibling findings: DSP toolkit and analog-n3 (2026-12-15)
 
 Reading and PC-side tests only. Nothing in this section has been built into OpenN3Display or run on our goggles.
@@ -1096,7 +1107,7 @@ Same session as §25.4.
 - **Empty channels (§24.2).** No false picture in 16 s each on R1, R8, F1, E1 and A4. Back on A1 the picture returned after 1.7-2.0 s.
 - **Lines on time.** During the session the share of strips with too few sync edges rose from 0 to about 12 %, with the picture at 60 fps. Alternating starts of about 55 s gave 11.8, 12.7 and 15.4 % with the old daemon and 11.8 and 11.6 % with the new one, so the new lock is not the cause. By the sixth start the VTX signal was gone. A weak VTX battery fits both, but was not checked.
 - **Gain table (§23.4).** All 14 steps were tried on five channels. From index 5 up, the level on an empty channel mostly reads -72 to -82 dB after the gain is subtracted, so noise rises with the gain and more gain should not add range. At index 0-4 that noise is below what the reading can resolve. The step from index 4 to 5 is therefore roughly 10 dB larger than the 2 dB `compute_rssi_dbm` assumes, and `signal_db` reads too low below index 5. A weak VTX was not available to confirm the range part.
-- **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal.
+- **`bw=5` at 15.36 MSPS** (test hooks, removed afterwards). 2 of 6 starts came up at this rate, the other 4 at 30.72 MSPS. Two clips against two at `bw=4`: noise 4.9-5.2 against 5.2-5.8, and detail from 0.5 to 4.2 MHz within the spread between runs. No visible gain on a strong signal. **(Corrected, §42.2: the logs show 20 MHz refused before every picture, so this compared 10 MHz with 10 MHz.)**
 - **Still open:** lock on a weak signal.
 
 ## 27. Dashed lines across the picture (2026-12-15)
@@ -1166,7 +1177,7 @@ analog-n3 describes the same zero-IF mistake ("single-line dashed tears") for a 
 
 - The jumps sit at 0.002 ms and 0.305 ms of each millisecond, about 30 % of the ticks at each. The largest were 0.84 of the radius.
 - A jump is complete within a few samples. About half of it then ramps away in roughly 0.14 ms and the rest stays.
-- So the words at `0x731d1b24` do not control these jumps on our unit. What does is not known.
+- So the words at `0x731d1b24` do not control these jumps on our unit. What does was found later: §53.
 
 ### 27.7 What would fix it (PC simulation on the same captures)
 
@@ -1814,7 +1825,7 @@ The old loop averaged each pair of samples and then ran the normal filter and di
 
 So the target of 95 % depends on `pld` working here as it does for analog-n3. Their number may come from a benchmark without the radio writing to the same memory at that moment. One reading of `last_cycles` settles it (§34.5).
 
-**Quality, on synthetic FM video** (`sdr/test_n3_lag2.c`, 30.72 MSPS, with sync and colour burst):
+**Quality, on synthetic FM video** (`sdr/test_n3_lag2.c`, removed 2026-12-23, see git history; 30.72 MSPS, with sync and colour burst):
 
 | | New (every second sample) | Old (average and filter) | 10 MHz path |
 |---|---|---|---|
@@ -2408,19 +2419,19 @@ All runs on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`), VTX on **B2 (`5752 MH
    - **(Superseded by 37.6: the bytes are i8x4, read wrongly as int16.)** **16-bit 4-chain ring format discovery (`cfg=0x00103100`):** While `s2_usb3_ctl streamraw` uses `cfg=0x00130101` (`i8x4`, 8 B/sample), the streaming hook's `cfg=0x00103100` delivers **full 16-bit 4-antenna I/Q (`[z_rx0, z_rx1, z_ant2, z_ant3]`, 16 B/sample = `245.76 MB/s` at 15.36 MSPS, 3.40 ms ring depth)** with standard `(I,Q)` ordering on all 4 chains.
    - **CP hook (`s2_cp_hook_n3.c`, `6,880 / 6,912 B` ITCM, 32 B free):** adds `CP_OP_DEMOD_QUAD` (Mode 7, 10 MHz full 16-bit 4-antenna `16 B/sample`) using `pld [r0, #256]` + `ldmia r0!, {r3, r4, r9, r10}` + 4× `shsub16` DC removal + 4-chain `smuad`/`smusdx`/`smlad`/`smlsdx` differential MRC + 11-inst `g_lut64` atan2 + click blanking; verified bit-for-bit against Python reference in `tests/test_batch2_rate30.py`. Advertised via `CP_CAPS2_WORD = CP_CAPS_QUAD` (`'QUAD'`) and `ODJI_CAP_QUAD` (`1u << 5`).
    - **AP hook (`s2_ap_hook.c`, `24,489 / 24,576 B` ITCM, 87 B free):** computes 4-chain 16-bit DC (`qdc[0..3]`) + `qma` via `quad_dc_probe()`, sets `dup2=1` (16 B/sample), and uses the cycle-accurate `rate_ring_lapped()` warm-resume check (`(bw5 || quad_mrc)`) so the 3.40 ms ring never false-laps across epoch boundaries.
-   - **Daemon & OSD (`s2_sdr_daemon_n3.c`, `n3_menu.h`, `n3_analog_disp.c`):** adds `QUAD` (`set-antenna quad`, HUD `QUAD4R`, default remains `DUAL`), with graceful fallback (`QUAD -> DUAL` without `ODJI_CAP_QUAD`, `QUAD -> AUTO` at 20 MHz `bw=5` since `16 B/sample × 30.72 MSPS = 491.52 MB/s` exceeds the bw5 ring/DMA budget and fails with `0xe0000006`).
+   - **Daemon & OSD (`s2_sdr_daemon_n3.c`, `n3_menu.h`, `n3_analog_disp.c`):** adds `QUAD` (`set-antenna quad`, HUD `QUAD4R`, default remains `DUAL`), with graceful fallback (`QUAD -> DUAL` without `ODJI_CAP_QUAD`, `QUAD -> AUTO` at 20 MHz `bw=5` since `16 B/sample × 30.72 MSPS = 491.52 MB/s` exceeds the bw5 ring/DMA budget and fails with `0xe0000006`; that sum is for 16 B slots only, §42.2).
 4. **Live goggles verification (2026-12-19, B2 5752 MHz, `exp_pa_prearm`, `weak_adapt=1`, `chroma_smooth=1`, 4R stub active):**
    - **10 MHz `DUAL` (`ANT2+ANT3`):** `59.9–60.0 fps`, `hsync=100%`, `clr=1`, `burst%=45–46%`, `rssi=-29..-32 dB`, `dec_us=9.36–9.49 ms`, `slips=0`, `holes=0` (steady state), `ovr=0`, `lat_us=4.6–4.9 / 6.7–7.8 ms`.
    - **10 MHz `QUAD4R` (all 4 antennas, full 16-bit MRC):** **`59.9–60.0 fps`**, **`hsync=100%`**, **`err=640,0,0,0,0,0,0,0`** (0 timing errors), **`clr=1`**, **`burst%=29%`**, **`rssi=-20 dB`** (+9 to +12 dB combined power over `DUAL`), **`dec_us=9.37 ms`**, **`slips=0`**, **`holes=0` (0 new holes)**, **`ovr=0`**, **`clk=0`**, **`lat_us=4.9 / 8.4 ms`**.
    - **10 MHz `ANT2` (single antenna):** `59.9 fps`, `hsync=100%`, `rssi=-32..-33 dB`, `dec_us=9.1 ms`, `lat_us=4.7 / 7.0–7.5 ms`.
    - **20 MHz `bw5_v2` `ANT2` (with 4R stub active):** `60.0 fps`, `hsync=100%`, `holes=0`, `ovr=0`, `rtdrop=0`, `dec_us=8.6 ms`, `lat_us=4.6 / 6.4 ms`.
-   - **20 MHz `QUAD4R` (`bw=5` + `0x0f`):** confirmed not decodable (`0xe0000006` at 491.52 MB/s); daemon automatically falls back to single-antenna at 20 MHz while keeping full 4-antenna `QUAD4R` at 10 MHz.
+   - **20 MHz `QUAD4R` (`bw=5` + `0x0f`):** refused in 6 of 6 tries with `0xe0000006`; the rate was not logged, 491.52 MB/s is a sum (§42.2); daemon automatically falls back to single-antenna at 20 MHz while keeping full 4-antenna `QUAD4R` at 10 MHz.
 
 ### 37.6 v0.6.0 travelling lines and QUAD4R gain collapse: two root causes and the fix (2026-12-20)
 
 **Measured on the bench goggles (N3, 01.00.0900), before this change:**
 
-1. **Travelling lines in every mode (QUAD, DUAL, AUTO, 20 MHz) came from the unconditional 4R stub.** With `num_rx_ant=4`, L1C's stock RXDFE buffers (redirected to `0x73200000` by the zero-seize stub) grow from `0x73200000..0x7323bfff` (240 KiB) to `0x73200000..0x73277fff` (480 KiB) at 10 MHz, and to `0x73200000..0x732effff` at 20 MHz. A live SHARERAM capture at 10 MHz showed 4 KiB blocks of `0x73240000..0x7324ffff` overwritten (`rms=23..26`), inside the 10 MHz ring (`0x73240000..0x7330bfff`), while `0x73280000..0x7328ffff` was clean (`rms=406..456`, no overwrites). With `no_quad4r` the lines were gone in DUAL and at 20 MHz.
+1. **Travelling lines in every mode (QUAD, DUAL, AUTO, 20 MHz) came from the unconditional 4R stub.** With `num_rx_ant=4`, L1C's stock RXDFE buffers (redirected to `0x73200000` by the zero-seize stub) grow from `0x73200000..0x7323bfff` (240 KiB) to `0x73200000..0x73277fff` (480 KiB) at 10 MHz, and to `0x73200000..0x732effff` at 20 MHz (calculated, never captured: §42.2). A live SHARERAM capture at 10 MHz showed 4 KiB blocks of `0x73240000..0x7324ffff` overwritten (`rms=23..26`), inside the 10 MHz ring (`0x73240000..0x7330bfff`), while `0x73280000..0x7328ffff` was clean (`rms=406..456`, no overwrites). With `no_quad4r` the lines were gone in DUAL and at 20 MHz.
 2. **QUAD4R's +21 dB RSSI jump, gain at `idx=0` and lost sync came from reading int8 as int16.** A hex dump of `0x73280000` with `ant_mask=0x0f` showed int8 I/Q (`i8x4`, 8 B a sample, values `-9..+9` on noise). `quad_dc_probe()` and CP mode 7 read it as 4 × int16 (16 B a sample): every Q byte counted 256× (`qma=228..409` on noise), the AGC drove the RFIC gain to `idx=0` (`r25=0x0000`), and two samples were demodulated as one with I and Q mixed. The "16-bit 4-chain format" in 37.5 item 3 was this misreading.
 
 **Fix (offline: built and unit-tested on the PC; not yet run on the goggles):**
@@ -2489,7 +2500,7 @@ Until v0.6.1, QUAD4R combined the four chains differentially on the CP and sent 
 
 ### 39.2 FM demodulation moves to the A55 (`sdr/n3_iq_demod.h`, `iq_demod_main`)
 
-- **Thread split.** The USB3 reader (Core 0, `SCHED_FIFO 45`) now only copies I/Q bytes into `g_iq_ring`, a 1 MiB lock-free single-producer/single-consumer ring (34 ms of 30.72 MB/s). `iq_demod_main` runs on Cores 1–2 at `SCHED_FIFO 38`, under an `n3_rt_budget` of 75 % over a 120 ms bucket (`N3_RT_IQ_FULL_US`). Both sides wait on a futex; no FIFO thread spins. If the ring is full, the reader records the gap and the demod thread writes the same number of marker bytes, so the timeline stays intact and `bb_hole_scan` marks the hole.
+- **Thread split.** The USB3 reader (Core 0, `SCHED_FIFO 45`) now only copies I/Q bytes into `g_iq_ring`, a 1 MiB lock-free single-producer/single-consumer ring (34 ms of 30.72 MB/s). `iq_demod_main` runs on Core 0 since `08cd30d` (first version: Cores 1–2, §40.1) at `SCHED_FIFO 38`, under an `n3_rt_budget` of 75 % over a 120 ms bucket (`N3_RT_IQ_FULL_US`). Both sides wait on a futex; no FIFO thread spins. If the ring is full, the reader records the gap and the demod thread writes the same number of marker bytes, so the timeline stays intact and `bb_hole_scan` marks the hole.
 - **Why** [measured]: with the demodulator on the USB thread, Core 0 ran at **85.5 %** and lost about **35 holes/s**, because a 32 KiB tile could leave the endpoint unread across a 1 ms AP tick. With the split, Core 0 runs at **15–18 %** with **0 holes/s** and `rtdrop=0`.
 - **Kernel.** Work is done in 256-sample tiles that stay in L1D (~2.3 KiB of buffers). Each tile goes through a 9-tap symmetric 6.0 MHz complex IF low-pass filter (Q14 `[-40, 330, -1385, 2870, 12834, 2870, -1385, 330, -40]`: −0.28 dB at 3.58 MHz, −1.18 dB at 4.43 MHz, −13.2 dB at 7.68 MHz), then a NEON cross-product discriminator with CLZ normalisation into a 64 × 64 atan2 table, then a click blanker driven by a running IIR envelope (1/64 per tile). The output scale is the same as the CP's FM detector (127 = +π rad a sample). The scalar fallback computes the same integers; host tests run the NEON path through an intrinsic emulation header (`sdr/test_n3_iq_pipeline.c`).
 - **On A55 silicon** [measured]: **+4.35 dB** SNR from the IF filter, and **4 clicks against 147** without the blanker.
@@ -2500,7 +2511,7 @@ About 1 cold start in 4 armed the ring at **7.68 MSPS** instead of 15.36 MSPS: 4
 
 ### 39.4 20 MHz (`bw=5`, `AUTO`): pair averaging and the pipelined chord DC fit (`CP_OP_IQ_30M_PAIR = 9`)
 
-- **QUAD4R cannot run at 20 MHz.** Four chains in 16 B ring slots at 30.72 MSPS are 491.52 MB/s. The 565,248 B high ring then holds only 1.15 ms, less than one 1 ms AP FreeRTOS tick plus its jitter. Live result: **202 holes/s** and a rolling black-and-white picture. The daemon therefore always runs 20 MHz on one antenna (`AUTO`), whatever the antenna setting.
+- **One antenna only (superseded by §42).** The daemon ran 20 MHz on one antenna (`AUTO`) whatever the antenna setting, because four chains in 16 B ring slots at 30.72 MSPS are 491.52 MB/s and the 565,248 B high ring then holds only 1.15 ms. That holds for chains with different path modes; with equal ones a slot is 8 B. The live run behind it showed a rolling black-and-white picture and 202 holes in all, not 202 a second (§42.2).
 - **Dark herring-bone bands every 4.00 ms (old mode 6).** Two causes. First, the DC fit was off at `x2` (`dc_fit = 0`), so the residual DC beat with the carrier. Second, mode 6 dropped every other sample, which aliased everything above 7.68 MHz into the band.
 - **Fix.** CP op `CP_OP_IQ_30M_PAIR = 9` (with `ODJI_CAP_IQ_PAIR`) takes one antenna at 30.72 MSPS, removes the DC per AP segment and averages sample pairs (`[1,1]/2`, −9.4 dB at 12 MHz) down to 15.36 MSPS int8 I/Q. It feeds the same A55 6 MHz IF filter and discriminator as §39.2. The AP hook forces the pipelined chord DC fit on (`dc_fit = 1`) for every I/Q stream and for QUAD.
 - **Live** [measured]: **60.0 fps**, `hsync=100%`, no bands, `glitches=[0,0,0,0]`, **holes ≈ 0.2/s** (8–10/s before), CP **21.03 cycles a sample**, chord fit **21.18 cycles a sample** on signal (56 on noise, where it falls back), `rtdrop=0`, `ovr=0`, `iqdrop=0`.
@@ -2525,7 +2536,7 @@ About 1 cold start in 4 armed the ring at **7.68 MSPS** instead of 15.36 MSPS: 4
 
 Built and unit-tested on the PC only. The checklist for the bench is in [AGENT_KT.md](AGENT_KT.md) §7.
 
-- **Issue #46, MP4 replay** (`5227143`; `n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`). One A55 decodes 1080p60 H.264 at about 20 fps, so replay ran slow. `libavcodec` now gets 3 frame threads (the decoder is opened on Cores 1–3, then the thread is pinned back), decoded YUV420P planes go straight into the NV12 surface (NEON copy), and `replay_pace()` drops late frames, at most a few in a row, to catch up to real time. It re-syncs after a long stall.
+- **Issue #46, MP4 replay** (`5227143`; `n3_play.h`, `n3_analog_disp.c`, `n3_dvr.h`). One A55 decodes 1080p60 H.264 at about 20 fps, so replay ran slow. `libavcodec` now gets 3 frame threads (the decoder is opened on Cores 1–3, then the thread is pinned back), decoded YUV420P planes go straight into the NV12 surface (NEON copy), and `replay_pace()` drops late frames, at most a few in a row, to catch up to real time. It re-syncs after a long stall. (The speed was never timed and was too slow: §46.4.)
 - **Issue #25, recovery and boot-loop guards** (`c265e63`):
   - `n3_menu_supervisor.sh`: if the menu UI does not bind `0x1c00` within 10 s, or a helper does not restore it within 5 s, the stock UI comes back instead of none.
   - `PERSIST_SCRIPT` in `device.py`: `early_boots` in `/cache/upgrade_test/` counts boots in a row that ended within 60 s. At 3 or more, the script waits 8 s before re-arming and skips `/data/dji/on_boot.sh`. The count is cleared only at 60 s, so a boot that ends while the menu attaches (15–30 s after boot) still counts.
@@ -2570,3 +2581,1178 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 - `build_userspace.ps1` (NDK r26): `s2_sdr_daemon` `6b017b15…`, `n3_analog_disp` `3ab56c5f…`. `n3_lk_load` and `mod_n3_menu.so` rebuilt byte-identical. `analog.stamp` and `device/prebuilt/analog/SHA256SUMS.txt` updated. M7 hooks untouched.
 - pytest: the targeted suites (`test_iq_mrc`, `test_iq_thread`, `test_atan2_lut`, `test_radio_halt`, `test_goal4_exp_flags`, `test_phase1b_wiring`, `test_wave2_hardening`, `test_exp_vsync_race`, `test_parfor_plan`) 159 passed; `test_analog_native` (every native C suite, golden CVBS hashes included), `test_licenses` and `test_manifest_integrity` 62 passed. Full suite (`pytest tests`): **1430 passed**.
+
+## 41. Why QUAD trailed DUAL, and the opt-in fix (2026-12-22 to 2026-12-23)
+
+**Not proven yet:** that QUAD is the better mode at the edge of range. With a transmitter (§41.10) the new QUAD beat DUAL on strong signals and always beat the shipped QUAD, but on weak signals it still lost sync a little more often than DUAL. Motion was compared in one run per version, on one unit, one transmitter and one channel, indoors. The numbers in §41.3 are `[OFFLINE]` (recorded two-antenna I/Q through the host build of the real code) or `[MODEL]` (synthetic signals through the same code). **Since 2026-12-24 both parts are the normal QUAD on `test/quad-gain-video` (§45).** Sections 41.2 to 41.10 describe the state before: "variant" is the AP hook that is now the normal one, `exp_iq_dc` the flag file that the new detector needed then.
+
+**Live results with a transmitter:** §41.10. **Rejected designs:** §41.8. **Where the full research is:** §41.9.
+
+### 41.1 Causes
+
+| Cause | Evidence |
+|---|---|
+| QUAD takes one DC estimate per CP job (up to 2,048 samples), from its first 43 %. The radio's DC steps about twice per ms, together on all chains, so combining antennas does not average it out | `[OFFLINE]` recordings, `[CODE]` `quad_dc_probe()` |
+| The combined I/Q goes out as int8 at the level of one chain, and the A55 looks its angle up in a 64x64 table | `[CODE]`, `[OFFLINE]` |
+| The antenna weights follow with a time constant of about 17 ms, and depend on a reference chain | `[CODE]`, `[MODEL]` |
+| A cold start or gain change restarts the DC from zero: the 256-sample seed gives 8 probes and `dcf_fit()` needs more than 8 | `[CODE]` |
+| The tests compared kernels with their reference code. None asked whether the QUAD picture beats the DUAL picture | `[CODE]` |
+
+### 41.2 What was built
+
+| Part | Default | Switch |
+|---|---|---|
+| Decode rows handed out four at a time in coherent QUAD (`n3_parfor_plan.h`, `[perf]` `bal=`), and a faster marker scan. Same output bytes | on | none |
+| FM detector with DC tracking and exact FP16 angle (`sdr/n3_iq_dc.h`), 10 MHz QUAD only | off (on since §45) | `/data/local/tmp/odji/exp_iq_dc`, read once at daemon start |
+| AP hook variant: weights by one power-method step per job, noisy antennas turned down (§41.7), DC restart from the mean of 24 probes, output scaled to fill int8 (`s2_quad_pi.h`, `sdr/n3_mrc4_pi.h`) | not in any package (the normal hook since §45) | `build_hooks.ps1 -QuadPi` (gone since §45) wrote `build/hooks/s2_ap_hook_quadpi.bin`, 23,553 of 24,576 B since §42 (24,573 before) |
+
+- **Look-ahead.** The detector holds back up to 360 samples (24 us) to see a DC step before it reaches the output. Every place where the stream stops flushes them, so the FM byte count and the marker positions are those of the old detector.
+- **The two parts agree by themselves.** The hook can subtract slow DC (best with the new detector) or fast DC (needed by the old one). The daemon sets FM flag bit 18 (`FM_FLG_A55_DC`) while the new detector runs, and the variant follows it in every job. The shipped hook does not read that bit at 10 MHz; since §42 it does at 20 MHz. The CP hook is unchanged.
+- **Without the flag file** the I/Q stage gives the same bytes as before. The hook built without the switch is byte-identical to `device/prebuilt/analog/s2_ap_hook.bin`.
+- **Telemetry.** With the flag file, `[perf]` gets `iqdc=` (in use), `iqdcst=` (DC steps) and `iqdcfit=` (step fits). `readmem 61180970 54` (length in hex) starts with `0x31495051` once QUAD has run; since §42 the shipped hook writes that word too. The variant shows at 10 MHz by `readmem 611809bc 4` and `readmem 611809a4 10`: not 0 with it, 0 with the shipped hook. `readmem 611809e8 10` gives the noise of RX0, RX1, ANT2, ANT3.
+
+### 41.3 Results
+
+Picture error against an ideal detector, in dB below 100 IRE (higher is better), mean / worst 1 % of TV lines.
+
+780 random `[MODEL]` scenes with new seeds, before the noise factor of §41.7, which changes scenes like these by -0.02 dB (level, noise, fading, dead and unequal chains, level steps, DC). "Worse" means more than 0.3 dB below DUAL:
+
+| Receiver | Median against DUAL | Scenes worse than DUAL | Largest loss (mean) |
+|---|---|---|---|
+| Shipped QUAD | -0.4 / -1.8 dB | 51 % / 63 % | -26.1 dB |
+| `no_iq_mrc` (CP FM per antenna) | +1.8 / +1.0 dB | 27 % / 37 % | -23.0 dB |
+| Shipped hook + `exp_iq_dc` | +1.8 / +4.4 dB | 34 % / 28 % | -25.6 dB |
+| Variant hook, no flag file | +2.4 / +2.0 dB | 16 % / 30 % | -11.4 dB |
+| **Variant hook + `exp_iq_dc`** | **+4.5 / +7.8 dB** | **2.3 % / 2.9 %** | **-4.5 dB** |
+
+- **14 bench recordings at three levels** `[OFFLINE]`, together with 211 fixed `[MODEL]` cases: both parts together are never below DUAL (295 scores, smallest gain +0.4 / +2.4 dB). The recordings `m1` and `m3` could not be scored: the files are empty (0 bytes). All recordings are still scenes with two live antennas, so they show the DC and angle gain and say nothing about four antennas or fading.
+- **Where it still loses:** strongest chain at a few codes (DUAL reads 12-bit samples, QUAD int8), and flat grey at low CNR with both RX antennas dead. With the strongest chain at 12 codes or more, 0.9 % of the scenes are worse than DUAL in the mean, by 0.9 dB at most.
+- **At the block length the goggles use** (about 2,000 samples a CP job, §41.6), the 445 scenes with 2,048-sample jobs give: shipped QUAD -2.0 / -3.0 dB, worse than DUAL in 59 % / 72 %; both parts together +4.6 / +8.0 dB, worse in 2.7 % / 3.8 %, largest loss -4.5 dB.
+- **`exp_iq_dc` alone is not a reason to prefer QUAD.** It repairs still pictures, not slow weights.
+
+### 41.4 Cost and open risks
+
+- **A55** `[LIVE]`, a test program on the goggles' processor with the real detector code: 27 to 29 ns a sample (32 to 35 cycles at 1.2 GHz) against 18 to 19 ns (22 cycles) for the old detector, so about 1.5 times the cost. The worst synthetic input took 39 to 41 ns (46 to 49 cycles). The 75 % budget allows 48.8 ns (58.6 cycles). The earlier `llvm-mca` figures (31 to 32 against 33.5) were wrong for the old detector. Load in a running receiver: §41.6.
+- **AP** `[MODEL]`: +1.2 us a job at 2,048 samples, +5.8 us at 512.
+- **Job length** `[LIVE]`: 1,970 to 2,020 samples on average, limit 2,048. The model had assumed 800 to 1,400. All smoothing in the hook is per job.
+- **Gain loop** `[CODE]`: after a gain step the shipped QUAD hook reports level 0, the variant the real level. The gain may settle differently.
+- **FP16 path** `[LIVE]`: on the goggles' A55 the detector gave the PC's plain C output for 26 inputs (recordings, model scenes, noise, full scale, zeros): same byte counts, and 5 bytes of about 3.5 million differ, each by 1.
+
+### 41.5 Tests
+
+`tests/test_iq_dc.py` (detector, split invariance, marker positions, flag off = same bytes), `tests/test_quad_pi.py` (weights, DC restart, scale, overflow bounds, size, default build identity, flag bit), `tests/test_parfor_plan.py`, `tests/test_iq_mrc.py`. Full suite: **1551 passed**.
+
+### 41.6 On goggles without a transmitter (2026-12-23)
+
+`[LIVE]`, one N3 on a cable, `A1 5865 MHz`, 10 MHz, one boot. The daemons were bench builds of `9f0dbc8` ("shipped") and of this branch ("new") that also print their counters. The last cold start used the daemon in `device/prebuilt/analog`. Snow has no sync, so `[perf]` never prints and nothing here is about picture quality, `dec_us` or `bal=`.
+
+| Run | I/Q thread, % of Core 0 | USB reader, % of Core 0 | Lost data | Largest I/Q backlog |
+|---|---|---|---|---|
+| Shipped daemon and hook | 44 | 13 | 0 | 88 KiB of 1,024 |
+| New daemon, no flag file, shipped hook | 35 | 14 | 0 | 88 KiB |
+| New daemon, no flag file, variant hook | 35 | 14 | 0 | 136 KiB |
+| `exp_iq_dc`, shipped hook | 48 | 14 | 0 | 168 KiB |
+| **`exp_iq_dc`, variant hook** | **48** | **14** | **0** | **134 KiB** |
+| **The same for 10 minutes** | **48** | **14** | **0** | **102 KiB** |
+
+- "Lost data" is dropped I/Q pushes, holes, ring overruns in the radio and lost real-time priority, all 0. The other runs lasted 40 to 70 s. The I/Q thread may use 75 %.
+- With the old detector the new daemon needs 35 %, the shipped one 44 %. The reason was not looked up.
+- **The two parts agree:** the last word of `readmem 61180970 54` was 0 with the flag file and 1 without.
+- **CP** `[LIVE]`: 26.3 cycles a sample, the same with both AP hooks.
+- **Starts:** all 14 reached QUAD4R streaming. In 5 of them (shipped 2 of 3, new 3 of 11) the first request failed once with `site=5`, `0xe0000006`, and the daemon recovered by itself before the first picture. It is not new, but it is not solved.
+- **DUAL after a live switch from QUAD loses blocks on snow, with the shipped files too:** 140 holes in 30 s (shipped) and 170 (new), about 5 a second, together with ring overruns in the radio (`611ff06c`: 168 and 207). QUAD had none. Earlier runs with a picture had `holes=0` in steady DUAL (§37.5). Not explained. Check `holes=` in DUAL with a transmitter, also after a start directly in DUAL.
+- **Restored:** the 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.
+
+### 41.7 What came from `feat/quad4r-tracking-decode` (2026-12-23)
+
+That branch (`af11a0a`) and this one repair the same weights in different ways. Part by part:
+
+| Part of `af11a0a` | Decision |
+|---|---|
+| Decode rows shared out, faster marker scan | already here (`20becad`), same compiled daemon |
+| Rate an antenna by how steady its carrier envelope is, not by its power alone | **taken**, rewritten for the power-method weights |
+| Reference-chain weights that track faster | not taken: with the new detector +1.8 / +4.4 dB against DUAL, repaired +2.3 / +4.6, the variant +4.4 / +7.7 `[MODEL]`, 240 scenes |
+| `b * 16` in place of a shift of negative values, corrected probe comment | taken; the shipped hook stays byte-identical |
+| Test situations: loud noise-only antenna, 8:1 levels, change of the strongest antenna, quarter turn | taken for the variant, `tests/test_quad_pi.py` |
+
+**Why it was needed.** The variant's weights are right only if all antennas are equally noisy. With one antenna 6 to 20 dB noisier it was no better than DUAL. Now each antenna gets a noise estimate from the probe pairs and the noisier ones are turned down, `min(1, 2 noise_min / noise + 1/128)`.
+
+`[MODEL]`, 720 new scenes, 144 a row, median against DUAL, mean / worst 1 % of lines, both with `exp_iq_dc`:
+
+| Antennas | Variant before | Variant now | Scenes worse than DUAL (mean), before -> now |
+|---|---|---|---|
+| Equal noise | +5.0 / +8.1 dB | +5.0 / +8.1 dB | 2 % -> 2 % |
+| Unequal gain | +4.2 / +7.2 dB | +4.9 / +7.8 dB | 6 % -> 3 % |
+| Unequal noise | +4.5 / +7.6 dB | +5.5 / +9.5 dB | 11 % -> 5 % |
+| One loud noisy antenna | +1.1 / +2.0 dB | +7.5 / +10.1 dB | 42 % -> 9 % |
+| Interference switching on one antenna | -0.7 / -1.7 dB | +2.8 / -0.5 dB | 55 % -> 29 % |
+
+- **A bug found in review, fixed before the goggles runs below.** A silent or stuck antenna has the lowest noise of all. The factor of the live ones was then rounded to 0 and the signal was lost completely. The factor now stops at 1/128: at most 0.15 dB mean loss in the same cases. §37.3 has seen such antennas on this unit.
+- **Known limits** `[MODEL]`: interference on one antenna is still worse than DUAL in the worst lines in half of the scenes. After a 1 ms burst 20 dB above the noise a good antenna stays turned down for 5 to 10 ms. Above about 35 dB CNR the ripple of a strong carrier counts as noise and up to 5 dB of combining gain is given away, where the picture is at 45 dB or better anyway.
+- **Size** at that time (§42 made room): 24,573 of 24,576 B. Three compiler options on the variant's own functions make room; the rest of the hook compiles as before. The next change to this hook has to save bytes first.
+
+**On goggles without a transmitter** `[LIVE]`, same setup and boot as §41.6:
+
+| Run | I/Q thread, % of Core 0 | Lost data | Largest I/Q backlog |
+|---|---|---|---|
+| F1 `exp_iq_dc` + variant | 48.5 | 0 | 136 KiB of 1,024 |
+| F2 variant, no flag file | 35.2 | 0 | 120 KiB |
+| F3 `exp_iq_dc` + variant, packaged daemon | 48.2 | not counted | not counted |
+| F5 `exp_iq_dc` + variant, 10 minutes | 49.0 | **2 holes** | 160 KiB |
+| G1 the same again, 10 minutes | 48.0 | 0 | 112 KiB |
+| G2 shipped daemon and hook, 10 minutes | 43.9 | 0 | 160 KiB |
+
+- **How unequal the antennas are.** 60 readings of the noise estimate over the cold starts: median 46,800 / 47,200 / 64,100 / 50,700 for RX0 / RX1 / ANT2 / ANT3, so within 1.4x at rest, inside the dead zone. In 13 of them short bursts put one antenna more than 4x above the quietest, mostly RX1 and ANT3, up to 30x. Where they come from is not known. The powers read earlier (RX1 up to 9x RX0) contained the DC offset and said nothing about noise.
+- **Two holes, not explained.** F5 had two single ones, 207 s and 344 s after the start. No I/Q push was dropped, the radio's overrun counter was 0 and its lag normal. They did not come back in G1. In G1 the counter for 6 ms receiver pauses (`readmem 61180000`, word 5) was 0; F5 did not read it. Two in 20 minutes against none in 10 with the shipped files and none in the 10 minutes of §41.6 is too little to blame or clear the new code. Not checked: a strong burst that clips I at +127 and Q at -128 for 256 samples would look like a gap marker, and the variant's larger output scale would make that easier. Next step if it shows up with a transmitter: log the length of each hole.
+- **Starts:** all 10 of the second session reached QUAD4R (9 merged, 1 shipped). F5 and G1 had the `site=5` first request of §41.6 and recovered by themselves.
+- **CP** 26.3 cycles a sample, about 2,000 samples a job, as before.
+- **DUAL after a live switch** loses blocks on snow as in §41.6 (239 and 288 holes, about 5 a second).
+- **Restored:** all 17 files in `/data/dji/analog/` match their old checksums, `/vendor` stayed `ro`, no reboot.
+
+### 41.8 Considered and rejected (2026-12-22 to 2026-12-23)
+
+Three complete designs were prototyped and scored by two independent reviews, one for picture quality, one for cost and risk. Nothing in this section ran on goggles. The scores are for the Python prototypes, so they differ a little from the finished code in §41.3.
+
+300 random `[MODEL]` scenes, mean picture error against DUAL:
+
+| Design | Median | Worse than DUAL by over 0.3 dB | Largest loss | Verdict |
+|---|---|---|---|---|
+| **A.** Combine on the CP as today, new weights on the AP, DC and angle on the A55 | +5.2 dB | 2 % | -1.5 dB | **built** (§41.2) |
+| A, only the A55 part | +2.3 dB | 28 % | -24.0 dB | not enough alone |
+| **B.** Back to FM per antenna on the CP (`no_iq_mrc`, mode 7) with DUAL's DC tracking and filter | +1.7 dB | 10 % | -5.2 dB | rejected, keep as plan B |
+| **C.** Combine on the A55 | +5.3 dB, one-beam form | under 1 % | -1.0 dB | rejected, parts used in A |
+| Reference-chain weights that track faster (`af11a0a`) | +0.2 dB | 45 % | -25.6 dB | rejected, parts used (§41.7) |
+
+**Why, and what would reopen it:**
+
+- **All four antennas raw to the A55 (C).** 122.9 MB/s over USB, four times the highest rate shown live, and about 111 % of Core 0 `[MODEL]`. The gain over one well-scaled combined stream is 0.1 dB in the median. Still useful as a short bench recording, not as a receiver.
+- **Two combined beams (C).** 61.4 MB/s, and neither hook fits: AP 177 B and CP 12 B over the limit `[OFFLINE]`. Gain over one beam: 0.0 dB in the median. Weighting the two beams again on the A55 adds 0.01 dB at most.
+- **Other formats at 4 bytes a sample (C).** Only the two strongest antennas loses 2.2 to 2.9 dB against two beams at 12 to 30 dB CNR; four antennas at 4 bits loses 0.3 to 4.3 dB `[MODEL]`.
+- **One beam, C's own version.** As good as A, but its hook was never linked and it fell below DUAL after a 12 dB level step in one review. A took over its pull towards the weights in use.
+- **FM per antenna on the CP (B).** Its `[1,1]` filter holds clean pictures near 37 dB. Without the filter it reaches +3.3 dB in the median (5 % of the scenes worse than DUAL), but loses up to 6.8 dB at very low level. The larger version leaves 4 B in the CP hook and changes the angle table DUAL uses. **Plan B:** the version without the filter in QUAD only, if the A55 load turns out too high in flight. Its hook has not been linked.
+- **A larger angle table instead of the FP16 angle.** 128x128 entries cost 1.1 to 1.6 dB on recordings, FP16 0.16 to 0.19 dB `[OFFLINE]`.
+- **DC tracking without memory of earlier DC.** On flat grey near 38 IRE the carrier stands still and the fit follows it: 12 to 18 dB where the shipped paths give 43 to 44 dB `[MODEL]`. Any future tracker needs a prior there.
+- **Making QUAD the default with the A55 part alone.** Better on still pictures, but worse than DUAL in 28 % of the scenes because the weights stay slow.
+
+**Antenna delay, measured since (§41.10):** the designs would all lose if RX0/RX1 arrived late against ANT2/ANT3. At 25 dB CNR, 0.5 / 1.0 sample late, A gives 40.3 / 35.9 dB, B 34.8 / 32.5, C 40.4 / 35.4, DUAL 34.8 `[MODEL]`. The live recordings show about 0.1 sample in the median and 0.5 at most between usable antennas, so no alignment step is needed.
+
+### 41.9 Where the research is
+
+Section 41 is the summary. The full material (about 400 MB) is **outside the repository, on the maintainer's PC only**:
+
+`C:\Development\OpenN3Display-quad-research-2026-12`
+
+| Start here | For |
+|---|---|
+| `README.md` | Index of every folder, and what to change before rerunning a script |
+| `findings/1_history_and_maps.md` | What had been tried with QUAD before |
+| `findings/2_verification.md` | How each cause in §41.1 was checked |
+| `findings/3_design_comparison.md`, `d1`, `d2`, `d3`, `j1`, `j2` | §41.8: designs, prototypes, both reviews |
+| `findings/4_build_and_review.md`, `build_2026-12-23` | §41.2 to §41.4 |
+| `findings/5_merge_review.md`, `merge_2026-12-23` | §41.7: scores, review, the hook binary that ran |
+| `goggles_run_2026-12-23`, `goggles_run2_2026-12-23` | Raw logs of §41.6 and §41.7 |
+| `goggles_run_vtx_2026-12-23` | §41.10: scores, logs, scripts and 69 raw four-antenna snapshots. The video dumps were deleted because they show the inside of a home |
+| `goggles_backup_2026-12-23` | The goggles' files before the first session |
+| `recordings_rx4_live` | The radio recordings (the originals are in the git-ignored `build/overnight/rx4_live`) |
+
+The code is on the branch `feat/quad4r-a55-dc`. If the folder is not there, sections 41.1 to 41.8 and 41.10 are what is left of it.
+
+### 41.10 On goggles with a transmitter (2026-12-23)
+
+`[LIVE]`, one N3 on a cable, analog VTX on `A1 5865 MHz`, 10 MHz, NTSC, one boot. "Shipped" is the daemon and AP hook that were on the goggles (`59b0f407…`, `131a6c29…`), "new" is this branch's packaged daemon with `exp_iq_dc` and `s2_ap_hook_quadpi.bin`. DUAL runs the same code path in both and is the control. Each session switched between DUAL and QUAD, and sessions of both versions alternated.
+
+**How it was scored.** `bbdump` saves the FM stream the decoder sees. Picture error is the difference between two frames of a still scene (higher is better). "Torn" is the share of lines whose sync tip or blanking is off by more than 15 IRE; it also works in motion. "Sync" is `hsync_on_time` from `analog.status`. The line finder of the scoring script was replaced during the session because it lost dark scenes, and every recording was scored again with it. The still-scene picture figures hardly moved; the motion figures changed.
+
+**Still camera, QUAD against DUAL in the same session:**
+
+| Signal | Files | Sessions | Picture, mean | Picture, worst 1 % | Torn, QUAD / DUAL | Sync, QUAD / DUAL |
+|---|---|---|---|---|---|---|
+| Strong (-20 dB) | shipped | S1, S2 | -2.2, -2.5 dB | -1.5, -1.5 dB | 1.05 / 0.84 % | 98-99 / 98-99 % |
+| Strong (-20 dB) | **new** | N2 | **+3.1 dB** | **+9.5 dB** | **0.07** / 0.57 % | 100 / 99-100 % |
+| Weak (-37 to -41 dB) | shipped | WS1, WS2 | -3.0, -1.8 dB | -4.2, -2.5 dB | 18.1 / 5.2 % | 71-87 / 97 % |
+| Weak (-38 to -44 dB) | **new** | WN1, WN2 | **+5.5, +0.8 dB** | **+9.0, +0.8 dB** | 7.1 / 7.9 % | **87-95** / 95-97 % |
+
+- **The complaint is confirmed.** The shipped QUAD was worse than DUAL in every session.
+- **Strong signal:** the new QUAD is better than DUAL. In an earlier scene (P0 shipped, N1 new) the picture error was a tie, -0.3 dB, because both modes were limited by something else; torn lines were 0.00 against 0.47 %. The shipped files gave -1.0 dB there.
+- **Weak signal:** the new QUAD has less than half the torn lines of the shipped one. Against DUAL it is **not** a clear win yet (it is with the new build, §44.6): the picture is better, but the two sessions differ a lot (+5.5 and +0.8 dB), torn lines are equal within the scatter (3 to 30 % per recording), and the decoder held sync for less of the time in all four QUAD phases than in the DUAL phases next to them (87 to 95 against 95 to 97 %).
+
+**In motion**, the transmitter carried around the room, one run per version, 8 recordings a mode. Only recordings at -20 dB can be compared, since the signal changed between modes in the weak moments and the path was not the same in both runs:
+
+| Files | Torn, QUAD | Torn, DUAL |
+|---|---|---|
+| shipped (MS1) | 0.25 to 13.5 % | 0.37 to 2.2 % |
+| **new** (MN1) | **0 to 0.02 %** | 0.03 to 0.59 % |
+
+Two runs per version were planned; the second pair was not done.
+
+**Four live antennas, raw** `[LIVE]`, 69 snapshots of 4.6 ms, the first of their kind:
+
+- **Delay** between two antennas that both have at least 12 codes: 0.08 to 0.11 sample in the median, 0.3 in 90 %, 0.5 at most. Coherence 0.994 to 0.998. The antennas can be combined as they are.
+- **DC steps hit all antennas together** (correlation 0.8 to 0.99), up to about 25 codes on carriers of 44 to 81 codes. That is the main cause in §41.1.
+
+**Timing and lost data:**
+
+| | Shipped QUAD | New QUAD | DUAL |
+|---|---|---|---|
+| Wait before decode, `chroma_smooth=1` | 18 to 23 ms | 12 to 15 ms | 8 to 22 ms |
+| Decode, `chroma_smooth=1` / `0` | 14.3 / 13.2 ms | 13.6 / 11.6 ms | 13 / 10 ms |
+| Frames a second, `1` / `0` | 56.7 / 60.1 | 57.7 / 59.3 | 57 / 59.6 |
+| Loss of real-time priority (`rtdrop`) | every 8 to 13 s | **every 1.3 to 1.4 s** | every 5 to 18 s |
+
+- **No holes** in any recording, in DUAL after a live switch neither, so the DUAL losses of §41.6 belong to snow.
+- **`chroma_smooth=1` costs frames in every mode.** These goggles had it on; the shipped default is 0.
+- **`rtdrop` is worse with the new files in QUAD**, also with `chroma_smooth=0`. A thread uses up its real-time budget and runs at normal priority for a moment. It cost no data here. Cause and fix: §44. (Corrected: this section first said every 30 s and every 5 s. The figures above are counted from all `[perf]` lines, 128 fields each.)
+- **Fewer frames reach the screen than `fps=` says** (found later in the same logs, §44.2).
+- Decode in QUAD is still above the ceiling of about 10.5 ms a field.
+
+**Idea, not tested: the sync pulses sit on the edge of the receive filter.** In the weak recordings the carrier is 10 to 18 dB weaker at the sync frequency (about 5 MHz below the channel) than in the picture; at close range it was 1 to 3 dB. The decoder's `carrier_khz` had moved from about +200 to about -350 kHz between the two, which is towards the edge `[ASSUMPTION]`: that this causes the torn sync at low signal was not checked. It would hurt all modes. The test is `set-finetune -1` against `0`, in DUAL and QUAD, on a weak signal. If it helps, the automatic fine-tune (now a placeholder, `fine_tune=auto` means 0) is worth building.
+
+**Restored:** all 17 files in `/data/dji/analog/` match their old checksums, flag file and dumps removed, `/vendor` stayed `ro`, no reboot.
+
+## 42. 20 MHz: why it fell over, and 2 or 4 antennas there (2026-12-23 to 2026-12-24)
+
+**State (2026-12-24):** 20 MHz runs on goggles with one, two and four antennas, 60 shown frames a second, but **only together with the decoder of §44** (branch `test/bw20-quad-merge`). Strong, still signal only. Whether more antennas give a better picture is still open: that needs a weak signal (§42.6). §42.1 to §42.5 were written before the goggles run, §42.9 has the live results, §42.10 how the work was done.
+
+Labels: `[LIVE]` read from logs of goggles runs, `[OFFLINE]` real code or real recordings on the PC, `[MODEL]` synthetic signals or simulated time through the real code, `[CODE]` read in the source, `[ASSUMPTION]`. The repairs of §42.1 apply to every 20 MHz session. Several antennas at 20 MHz are opt-in, by file, until the weak-signal comparison is done.
+
+### 42.1 What was wrong at 20 MHz
+
+| Fault | Effect | Now |
+|---|---|---|
+| One rate refusal (`0xe0000006`) ended 20 MHz until the next start. No retune, no rate in the log | Session at 10 MHz without a word in the menu | Up to 2 retunes, then one antenna, up to 2 retunes, then 10 MHz. The rate is logged |
+| **Black and white** with 20 MHz was refused every time: the hook has no 2:1 decimator there | Every such start reset the radio and ran at 10 MHz | Full rate, and the decoder leaves the colour out |
+| A refusal under the guarded UI changed the bandwidth of the running radio | The change that stopped L1C about once in 3 to 5 tries `[LIVE, §20.3]` | 10 MHz only from `radio_started_over()`, after a real reset |
+| A first radio setup that failed chose 10 MHz for the session | 20 MHz never tried, wrong reason in the log | The bandwidth is picked once the hook has answered |
+| The reader skipped ahead at 1.27 ms of a 2.30 ms ring, before a forced yield could end | Most of the 0.2 to 0.4 `holes`/s on a good signal, about 10/s on noise (likely, not shown) | Skip two chunks before a lap, 1.77 ms: 0 holes/s in the model |
+| A wait for a free USB slot could lap the ring without a mark | Shifted picture, only if the A55 stops reading USB for 8 ms or more `[MODEL]`; no log shows such a stall | Waits one tick at a time; a loss is marked as a hole |
+| The menu said "20 MHz next start" after a refusal, and "Quad" while one antenna ran | Misleading | `bw=` and `bw_note=` in `analog.status`; the tiles say what runs |
+
+And 20 MHz always ran on one antenna. The model puts that behind 10 MHz with four antennas up to about 12 dB CNR.
+
+### 42.2 Why several antennas were ruled out, and why that was wrong
+
+- **"491.52 MB/s".** That is four chains in 16 B slots, which L1C writes only when the path modes of the chains differ. With equal path modes a slot is 8 B for one, two or four chains: **245.76 MB/s**, the same as one antenna. `[CODE]`, calculated, and confirmed on goggles since (§42.9).
+- **"202 holes/s".** `holes=` is a running total. 202 stood in the first `[perf]` line, about 2 s after the start. The run was bad, but its rate, slot format and path modes were not logged. `[LIVE]`
+- **Two antennas did run at 20 MHz** for more than 3 minutes on 2026-12-20: 60 fps, `hsync=100%`, 8 to 12 holes in all, weights on ANT2 and ANT3, RX0 and RX1 at 0. `[LIVE]` That was op 8 on every second slot, 27.9 CP cycles a sample. It suggested that the loop can keep up; op 10 (§42.3) does (§42.9).
+- **`0x732effff`** as the end of L1C's buffers with four chains at 20 MHz is calculated, not measured (§37.6 lists it under measured values).
+- **The comparison of §26** ("no visible gain at 20 MHz") was 10 MHz against 10 MHz: the log shows the refusal and the fall back before every `[perf]` line.
+
+### 42.3 What was built
+
+- **CP op 10, `CP_OP_MRC4_IQ_30M`** (`cp_mrc4_iq30_asm`): takes two 30.72 MSPS slots of four int8 chains, adds them, weights (Q8) and sums the chains, shifts by 9, saturates. The DC goes in as two constants a job (`n3_mrc4_dc30()`). Op 5 (lag-2 FM) is gone, so 20 MHz exists as I/Q only and `no_iq_mrc` keeps 10 MHz. The capability word is `'C30Q'`: an AP and a CP hook of different age agree on 10 MHz only.
+- **AP.** Mask `0x0f` with the I/Q flag runs at `bw=5`. Two antennas are the same request: L1C then runs ANT2 and ANT3 and writes zeros for RX0 and RX1. `quad_ring_dup()` refuses a 15.36 MSPS ring whose beats come twice, which has the same byte rate. `ODJI_TUNE_QUAD4R` works at `bw=5`. Capability: `ODJI_CAP_MRC4_30M` (bit 8).
+- **Ring for four chains at 20 MHz:** `0x732f4000`, `0xb4000` B (3.0 ms), above the calculated end of L1C's buffers. A level (`iq_ring_lvl()`) that only a real switch clears chooses the ring. The CP's cached window covers it.
+- **Weights at 20 MHz: always those of `s2_quad_pi.h`** (one power-method step a job, §41). 10 MHz kept `sdr/n3_mrc4_iq.h` until §45. One probe function serves both. New rule: a chain without a carrier (under 1.5 codes and under a quarter of the loudest) does not set the noise floor. §45.2 corrects it: 20 MHz only, under 0.75 codes.
+- **A55.** Sessions that may combine antennas at 20 MHz always use the detector with DC tracking (`sdr/n3_iq_dc.h`), and need a CPU with FP16. The hook then leaves the DC steps to it.
+- **Daemon.** `/data/local/tmp/odji/exp_bw5_mrc`: two antennas for **Dual** and **Quad**. `exp_bw5_4r`: four, also when **Dual** is picked later, because the first tune after a radio setup fixes the number of chains and every start begins with **Quad**. Read when Analog starts. **Both files are gone since 2026-12-24 (§45.1).** Path modes are judged and aligned only over the chains that run (`pa_chains()`): with two chains RX0 and RX1 hold modes too, and all 23 logged starts were mixed over the four.
+- **Room.** Out of the N3 build: `CMD_IQ_STREAM_RAW` with its 64 KiB buffer, `CMD_BENCH_TX`, `CMD_IQ_ARM_ONLY`, `CMD_W32_BATCH`. The daemon and the scripts never sent them, but the bench tool does: **`s2_usb3_ctl streamraw`, `bench` and `iqarm` now answer `0xdead0001`** and need an older AP hook. `-DODJI_BENCH_CMDS` brings the last three back, but does not fit together with `-DODJI_QUAD_OLD_WEIGHTS` (221 B too large). The raw stream does not fit at all.
+
+| Image | Before | Now | Limit |
+|---|---:|---:|---:|
+| `s2_ap_hook.bin` | 24,553 | 24,557 | 24,576 |
+| `s2_cp_hook_n3.bin` | 6,904 | 6,828 | 6,912 |
+
+### 42.4 Picture quality `[MODEL]`
+
+DC steps replayed from real four-chain captures, NTSC and PAL. 384 runs with 12 strength sets from the same captures (the table and all averages) and 384 with four equal antennas. **All runs assume equal noise on the antennas.** Video error in IRE rms (lower is better):
+
+| CNR (strongest antenna, 10 MHz) | 20 MHz, one antenna | two | four |
+|---|---:|---:|---:|
+| 8 dB | 14.1 | 12.5 | 11.0 |
+| 10 dB | 10.6 | 9.3 | 8.4 |
+| 14 dB | 6.7 | 5.8 | 5.3 |
+| 18 dB | 4.4 | 3.8 | 3.5 |
+| 30 dB | 2.2 | 1.6 | 1.6 |
+
+- One antenna is as shipped; two and four use the new weights and the DC detector. **Four** were better than one in 382 of 384 runs with real strengths, by 2.0 to 2.5 dB on average, and in all with equal ones. **Two**: 342 of 384 and all, 1.0 to 2.4 dB on average, but up to 1.5 dB worse at 6 to 8 dB CNR when the second antenna is 10 dB or more weaker.
+- **RX0 and RX1.** Two antennas are ANT2 and ANT3, and **Auto** on the N3 picks between the same pair (its probe measures no other). Only **Quad** uses RX0 and RX1. In 19 of the 69 recordings below one of those two was more than 3 dB stronger than both others, up to 8.4 dB.
+- **A noisier second antenna is the weak spot of two.** With 6 to 12 dB more noise on it, steady or in bursts, two antennas are 1 to 7 dB worse than one at 8 dB CNR, up to 4 dB at 10 dB and about 1 dB at 14 dB. Four lose only when the one quiet antenna is also much the strongest. The same limit as in §41.7.
+- **On the real recordings** `[OFFLINE]`: 69 four-antenna snapshots of 2026-12-23 (10 MHz, 4.6 ms each, a transmitter in the room; §41.10) through the 20 MHz weights. CNR of the sum, median and worst: two antennas against the better of ANT2 and ANT3 +0.7 and -0.5 dB (3 of 69 lose more than 0.3 dB), four against the same +3.1 and -0.8 dB (4 of 69), four against the best of all four +2.4 and -0.8 dB. Only 3 of the 69 are below 20 dB CNR, so this says little about a weak signal, and nothing about the bandwidth.
+- **Both parts are needed.** With the 10 MHz weights and the shipped detector, two antennas are worse than one at every CNR of the table and four from 18 dB up. Each half alone still loses somewhere (8 / 14 / 24 dB, one antenna 14.1 / 6.7 / 2.8 IRE):
+  - New detector, 10 MHz weights: two antennas 13.8 / 6.3 / 2.4. But with fast Rayleigh fading (50 Hz, 20 dB, equal antennas) 9.5 against 7.0 for one, because those weights are smoothed over about 17 ms.
+  - 20 MHz weights, shipped detector: 13.3 / 6.4 / 3.1, so worse on a strong signal. In the same fading 4.2, much better than one.
+  - With both old parts the fading gives 9.8 (two) and 8.5 (four). With a direct path left (Rician, K = 6 dB) it is mixed. **The shipped 10 MHz QUAD has the same weakness** (§41.1).
+- **10 or 20 MHz with four antennas**, both with the new parts: 10 MHz is better by 0.5 to 0.8 dB below 10 dB CNR, equal at 10 dB, 20 MHz by 1.1 dB at 14 dB.
+- **A transmitter that sits low in the channel** (sync tip at -5.0 MHz, seen live in §32.3): AUTO and DUAL at 10 MHz did not lock at any CNR tried, 20 MHz did from 12 dB.
+- **Empty chains.** Without the new rule a last bit that toggles in RX0 or RX1 took 25 to 47 % of the weight, and after a gain step down at 10 dB CNR the picture was lost (27 IRE; now 8.7). Not covered: a step of -12 dB at 10 dB CNR, where every chain is down to its last bit.
+- A wider A55 filter gave too little to be worth a second set of taps.
+
+### 42.5 Timing and what did not change
+
+- **CP** `[MODEL]`: op 10 needs 27.5 to 33.5 of 40.6 cycles a sample. The linked image gives the bytes of `n3_mrc4_combine_30m_ref()` in 9,456 of 9,456 outputs `[OFFLINE]`.
+- **AP** `[MODEL]`, the linked image in an executor with approximate M7 timing: probe and weights take 13,700 to 21,200 cycles a job of 2,048 samples (83,100 available).
+- **Read loop** in simulated time, three runs of 20 s a case: 0 holes/s with two or four antennas up to 37 CP cycles, also with twice the AP cost. At 39 cycles up to 4/s. One antenna on noise: 0 at the 38 cycles that fit the live counters, 29/s if the fit took 45 or more (before: 145 to 310).
+- **10 MHz** `[OFFLINE]`: all 124,416 stream requests of the hook give the same trace, with every CP parameter, as before. The daemon's 387,072 requests and 8,640 whole sessions too. The shared probe costs the AP about 1,740 cycles a job more (2 % of the budget). The bench variant of §41.6, which does more per job, ran 10 minutes at 10 MHz without a loss `[LIVE]`; the later one of §41.7, whose noise estimate the shared probe now has, had 2 unexplained holes in one run of 10 minutes and none in the other. The CP loops for 10 MHz are the same bytes at other addresses (AUTO and DUAL loop from 6 to 0 modulo 8, QUAD loop still at 6; the one-antenna loop for 20 MHz went from 2 to 6); their cycles on the goggles are not measured.
+- **Fallback** `[MODEL]`: 1,152 whole sessions with refusals, a UI that does not leave and a radio that stops. No bandwidth change on a running radio, no reset under a bound UI, no change of the number of chains. If every request is refused: at Analog start a picture after at most 46.0 s, against 19.7 s for a good start; after a channel change 28.1 s, or 44.6 s when the UI has to leave first. A UI that does not leave ends the session after 38.8 s.
+- **Two rare orders of events, found in review and repaired** `[MODEL]`: at 20 MHz a lost ping could make the script's `setup` return without a reset, and the daemon then changed the bandwidth of the running radio, so 20 MHz always asks for `reset-setup`. And a search as the first thing after a setup tuned with two chains and then asked for four, so 20 MHz tunes once before a scan.
+
+### 42.6 Open
+
+The checklist with pass values is [AGENT_KT.md](AGENT_KT.md) §7.2 item 10. The commands are in `goggles_run/README.md` of the research folder (§42.8).
+
+- **Weak signal: the deciding test.** Everything in §42.9 is at -20 dB, where the camera and the transmitter set the picture quality. §42.4 expects the gain of several antennas from about 14 dB CNR down, and the loss with two antennas of unequal noise there too.
+- **ANT2 and ANT3 differ.** In the live run with two antennas the noise word of ANT2 was 4 to 10 times that of ANT3, so the weights turned ANT2 down to 0.2 to 0.5, although AUTO picked ANT2 as the better one. It may be signal level and not noise. On a weak signal this is where two antennas can lose to one.
+- **One antenna without an opt-in file** still uses the older detector, with the 1 ms DC steps (§42.9). The detector of `sdr/n3_iq_dc.h` would probably remove them there too. Built on 2026-12-24 (§45.1), not yet on goggles.
+- **A long run and the channel changes with the combined build.** The 10 minutes and the 16 switches of §42.9 were done with the slower decoder.
+- **Never happened, so not shown:** a rate refusal at 20 MHz. The retune, the fallback and the two orders of events of §42.5 are checked on the PC only.
+- **Not tried:** noise without a transmitter, walking, a covered antenna, PAL, a start in black and white, other channels, recording, a session started from the goggles menu.
+- **Ring memory:** quiet as far as it can be checked (§42.9), but not proven free.
+
+### 42.7 Rejected
+
+- **DUAL at 20 MHz on mask `0x0c` (int16, FM on the CP):** the DC fit of two antennas needs more than the AP has on a weak signal, and the hook has no room for a second path. int8 costs at most 0.05 IRE from 12 codes up, 0.06 to 0.2 at 7 codes `[MODEL]`.
+- **The 10 MHz weights at 20 MHz**, with either detector: §42.4.
+- **Turning a noisy antenna down with the square of the noise ratio.** In the model it cures the weak spot of §42.4 (two antennas at 8 dB CNR, 12 dB more noise: 24.1 -> 13.3 IRE). On the 69 real recordings the worst case went from -0.5 to -1.9 dB with two antennas (7 of 69 lose) and from -0.8 to -1.9 dB with four, because on a strong signal the ripple of the carrier counts as noise. Worth another look once there are recordings of a weak signal.
+- **Shorter jobs instead of the DC detector:** 512 or 1,024 samples a job were still 0.4 to 0.8 IRE worse.
+- **Half the DC probes when behind** (`DCF_LEAN` at 20 MHz): the later skip is enough at the measured cost, and it raises the DC error on a clean signal.
+- **Q15 weights in op 10:** overflow with one strong chain.
+
+### 42.8 Where the research is
+
+Section 42 is the summary. The full material is **outside the repository, on the maintainer's PC only**:
+
+`C:\Development\OpenN3Display-bw20-research-2026-12`
+
+| Start here | For |
+|---|---|
+| `README.md` | Index of every folder |
+| `goggles_run/README.md` | **To go on with the tests:** what is left, commands, pass values, when to stop |
+| `goggles_run/RESULTS.md`, `goggles_run/results` | §42.9: every run with its raw logs. Picture recordings are deleted, their scores kept |
+| `goggles_run/bw20_run.py`, `weak.sh`, `weak_sum.py`, `make_sets.py` | The session script (swaps the files, measures, puts the old set back), the weak-signal comparison, its table, the two file sets |
+| `goggles_run/review_2026-12-24` | Three independent reviews of the live logs |
+| `find_*.txt`, `sum.txt` | §42.1 and §42.2: what the seven studies found |
+| `ver.txt`, `ver2.txt` | Which of those claims held |
+| `design.md`, `d-signal`, `d-hook`, `d-daemon` | §42.3, §42.4 and §42.7: the design, its prototypes and what they changed |
+| `int` | §42.5: simulators, comparison with the old files at 10 MHz, scoring of the 69 real recordings |
+| `rev`, `rev/result.txt`, `rev2_result.txt` | Both reviews |
+
+| Branch (local) | Content |
+|---|---|
+| `feat/bw20-multi-antenna` | The 20 MHz work alone, on `feat/quad4r-a55-dc`. Shows only about 43 frames a second with several antennas |
+| `test/quad-gain-video` | Gain, picture and the faster decoder (§43, §44), from the QUAD work |
+| **`test/bw20-quad-merge`** | Both together. **Use this one** |
+
+If the folder is not there, section 42 is what is left of it.
+
+### 42.9 On goggles with a transmitter (2026-12-24)
+
+`[LIVE]`, one N3 on a cable, analog VTX on `A1 5865 MHz`, -20 dB, still scene, NTSC, 42 C. The owner's settings: `chroma_smooth=1`, auto level on. "Alone" is `feat/bw20-multi-antenna` `948c38e`, "combined" is `test/bw20-quad-merge`.
+
+**Frames that reach the screen.** One phase of 20 to 100 s each, except where noted:
+
+| | alone, cs1 | alone, cs0 | combined, cs1 |
+|---|---|---|---|
+| 20 MHz, four antennas | 43.8 | 54.6 | **59.8** |
+| 20 MHz, two | 43.0 | 54.2 | **59.9** |
+| 20 MHz, one (`AUTO`) | 56.9 | 59.0 | **59.9** (in an `exp_bw5_mrc` session, so with the new detector) |
+| 10 MHz, four | not saved | - | **59.9** (packaged hook, old weights, no `exp_iq_dc`) |
+| 10 MHz, two | 56.4 | 59.4 | **59.9** |
+
+- **The daemon's `fps=` hid the fault.** It said 58 to 60 in every one of these runs, because it counts decoded frames. Only `shm3:` `fps=` of the renderer counts what is shown (also §44.2). The first report of this session was wrong for that reason.
+- **Where the frames went.** Four antennas at 20 MHz, both with DJI's menu up and cs1:
+
+| | alone (G20) | combined (M4) |
+|---|---|---|
+| Shown frames a second | 40 (end of the run) | 59.8 |
+| Scaling a frame, `scale_us`, median | 16.1 ms | 1.9 ms |
+| Received to handed to the display, `lat_us`, median | 32.3 ms | 4.9 ms |
+| Decode a field, `dec_us` | 13.4 ms | 10.0 ms |
+| Real time lost, `rtdrop` | 453 in 10 minutes | 0 in 25 s |
+| CPU: decode thread, helpers, I/Q thread | not logged | 63, 47 + 23, 47 % |
+
+  The scaling helpers of the renderer run at normal priority behind the decode threads (§44.2). With two or four antennas the I/Q work and the detector come on top, and scaling then takes most of a frame time. The combined build frees that time. Which of its three changes does it (limit, row cap, cheaper decoder) was not separated at 20 MHz; `exp_old_rt` would show the first two.
+- **10 MHz is no worse than `dev` 9f0dbc8** (the files that were on the goggles; the tag v0.6.3 has other binaries) with the 20 MHz work alone: decoded 57.8 against 56.6 fps in QUAD, 56.4 against 57.4 in DUAL, 59.1 against 59.3 in DUAL with cs0; CP cycles the same. `rtdrop` in QUAD grew faster (13 against 2 in 45 s, no data lost); it is 0 in the combined build.
+
+**Radio at 20 MHz:**
+
+- **Ring rate** 407,523 to 412,978 with `dup=0` for one, two and four chains: 30.72 MSPS in 8 B slots. This proves the point of §42.2: four antennas need no more ring bandwidth than one.
+- **CP cycles a sample:** op 10 26.2 to 28.0, one antenna 21, limit 40.6. The model said 27.5 to 33.5. Single jobs, not maxima. Two reads with one antenna were higher, 46.1 (B20) and 36.8: a very short job or a read in the middle of a job, the saved data cannot tell which. The script now takes only complete reads.
+- **No hole, lost I/Q or ring overrun** in any quiet stretch, 10 minutes with four antennas included. The few overruns (2 or 3 a phase in 10 MHz DUAL, and with one antenna at 20 MHz) follow the script's own `readmem`, with the 9f0dbc8 files too. `bbdump` at 20 MHz costs 46 to 99. **So do not record or read memory inside a measured stretch.**
+- **10 minutes, four antennas, DJI's menu up:** no slip, freeze, reset or growth in memory use, 42 C.
+- **Switching**, bandwidth from the menu setting (`rf_bw=5`): 10 channel changes there and back, QUAD - AUTO - QUAD, black and white and back. 20 MHz stayed, the picture was back 2.0 to 3.1 s after a channel change.
+- **No refusal and no `site=5`** in any start.
+
+**Ring memory for four antennas** (`0x732f4000..0x733a7fff`), the open question of §11.4:
+
+- With one antenna running, `0x7330a000..0x733a7fff` did not change in 45 s, twice, the second time with 20 marker words in it. All 20 survived and the radio went on.
+- With four antennas running, `0x732e0000..0x732f3fff` below the ring did not change in six reads.
+- `0x7330a000..0x73370fff` holds an I/Q tone that is new after each radio start, so something writes there **during the start**, before our ring runs. That fits the "collides" of §11.4.
+- Not covered: `0x732f4000..0x73309fff`, where the one-antenna ring ends, and any rare write later on. Four recordings folded at the ring length show no damage that repeats at one address.
+
+**Picture, strong signal.** Still scene, mean of the recordings (`tn.py`, `tips.py`):
+
+| | Picture, mean / worst 1 % | Sync and blanking | Torn lines |
+|---|---|---|---|
+| 10 MHz QUAD / DUAL / AUTO (no `exp_iq_dc`) | 33.9 / 35.3 / 35.5 dB, mean | 27 / 30.5 / 42.2 dB | 0.53 / 0.33 / 0 % |
+| 20 MHz, one antenna, older detector | 34.9 / 24 to 27 dB | 36.6 dB | 0.05 % |
+| 20 MHz, two | 35.6 / 33 dB | 44.0 dB | 0 |
+| 20 MHz, four | 35.7 / 34 dB | 45.3 dB | 0 |
+
+**This is not proof that several antennas are better than one.** The rows with two and four antennas also have the new detector, and at -20 dB the noise of the camera limits the mean. The review of the logs traced the torn lines to the radio's DC steps, one every 1 ms. No recording with the new detector had a torn line; 10 MHz AUTO had none without it either.
+
+**Restored:** all 17 files in `/data/dji/analog/` as before the session, no flag file left, `/vendor` stayed `ro`, no reboot.
+
+### 42.10 How this was researched, fixed and tested
+
+For whoever goes on, or doubts a number. File names are in the research folder (§42.8).
+
+| Step | What was done | What came out | Files |
+|---|---|---|---|
+| 1. Question | "20 MHz does not work properly, make it work with two or four antennas without losing performance." No symptom was given, so all of 20 MHz was in scope | Done means: 60 shown frames, flat loss counters, the log and the menu say what runs, and a picture no worse than one antenna | `design.md` |
+| 2. Seven studies side by side | History of old goggles logs, radio hooks, daemon, picture quality, radio memory, CPU load, related projects. Each with its own programs that reproduce a fault | The eight faults of §42.1, and that "four antennas do not fit" rested on two misread numbers (§42.2) | `study_questions`, `find_*.txt`, `sum.txt` |
+| 3. Check of the studies | Two independent checkers tried to refute each claim | Several fell, for example the cost of the DC fit without a carrier (38 cycles, not 56). Only what held went into the design | `ver.txt`, `v-code`, `v-numbers` |
+| 4. Design | Four options of different kind, one chosen: a single i8x4 path for two and four antennas. Three prototypes: signal, hooks, daemon | One new CP op and the existing QUAD code with a double stride, instead of a second set of kernels | `design.md`, `ver2.txt`, `d-signal`, `d-hook`, `d-daemon` |
+| 5. Build | Bench commands taken out of the hook for room, new capability bit, opt-in files, tests first for each fault | §42.3 | `int` |
+| 6. Test on the PC | Linked hook images run in an executor; the read loop in simulated time; whole sessions with refusals; all 10 MHz requests compared with the old files; 768 picture runs; 69 real recordings; faults put back on purpose to see the tests fail | §42.4, §42.5 | `int`, `int/mut.py`, `int/mut3.py` |
+| 7. Two reviews | Reviewers on hooks and daemon, each finding checked by someone else | The two rare orders of events of §42.5, a memory check that could not have worked as written, wrong comments | `rev/result.txt`, `rev2_result.txt` |
+| 8. Goggles, first build | Backup, then one risk at a time: 10 MHz against the old files, one antenna, memory, two, four, switching, 10 minutes | Radio fine. All lines said OK | `goggles_run/results` A10 to G20 |
+| 9. Review of the live logs | Three reviewers looked for what the "OK" could hide | **43 shown frames instead of 60**, in a renderer log that the script did not judge | `goggles_run/review_2026-12-24` |
+| 10. Cause | `scale_us`, `rtdrop` and the CPU limits of the threads; the same signs as in §44.2 at 10 MHz | Not the radio and not the bandwidth: CPU time on Cores 1-2 | §42.9 |
+| 11. Fix | Merge with `test/quad-gain-video` instead of a second fix for the same fault. One conflict in the daemon (both sides had added to the `[perf]` line, both kept); the detector switch of this branch (`IQ_DC_ACTIVE`, 10 and 20 MHz) stayed | 59.8 to 59.9 shown frames in all five modes | `results` M2, M4, M10 |
+| 12. Memory gap | One more read, below the ring, with four antennas running | Quiet | `results/C3_gap` |
+
+**Mistakes made on the way, so that they are not made again:**
+
+- The session script judged decoded frames. It now prints `SHOWN` first and marks a run under 58.
+- One antenna was scored with another detector than two and four, so the first picture table compared two things at once. `weak.sh` uses the new detector in every phase.
+- The first version of the weak-signal plan would have run 10 MHz QUAD with the packaged hook, whose QUAD weights are the old ones. Its rival has to be the best 10 MHz QUAD (§44.6). Since §45 that is the packaged one.
+- `pytest | tail` returns the exit code of `tail`: a failed test of the script did not stop the next command. Use `set -o pipefail`.
+- The goggles with the native menu report `init.svc.dji_glasses=stopped` and `dji.glasses_service=0` in their normal state, because the menu's supervisor runs the UI. One `0x1c00` socket and the supervisor's PID file are the sign that all is well.
+
+---
+
+## 43. 8-bit samples, gain steps and the picture (2026-12-23, PC only)
+
+**Nothing in this section ran on goggles.** Models and saved recordings from one transmitter. Branch `test/quad-gain-video`, on top of §41. Full study with patches and pictures: `C:\Development\OpenN3Display-quad-research-2026-12`, `findings/7_bits_speed_video.md` and `video_and_bits_2026-12-23` (not in git).
+
+### 43.1 Do 8-bit samples hold QUAD back?
+
+- **Not at the range limit** `[MODEL]`: 12 bits would add at most 0.2 dB there, once the gain has settled.
+- **They do for about 10 to 15 s after a transmitter leaves fast.** The gain climbs too slowly and the samples sit at 1 to 3 codes. That is the gain loop, not the format.
+- The slow antenna weights and DC correction are the subject of §41.
+
+### 43.2 What changed
+
+| Step | Before | Now | Effect on the PC |
+|---|---|---|---|
+| Gain, down | Quick only without a lock | Also quick with a lock, from level 850 | Overloaded time in a fast approach, QUAD of §41: 14.6 to 3.4 % |
+| Gain, up, int8 QUAD | Raise under 70 to 115 | Raise under 150 below index 12; under 50 with a picture no 2.5 s wait, except after a step down | Leaving at 20 m/s, first 25 s, QUAD of §41: 29.8 to 31.7 dB |
+| Deinterlacer | Compared with one older field | The woven row must also fit the field before | 25 to 35 % less error in fast motion |
+| Sync depth | Mean of the lines | Deepest 10 % of the lines | Over-white on two overexposed recordings: 12.7 to 1.9 % and 9.2 to 0.9 % |
+| Comb | Took part of the brightness off twice | Exact blend | 9 % less detail error on recordings |
+| Vertical detail | Averaged away with the colour | Kept above the noise | With the comb fix 14.5 % less detail error, 6 % more flicker in flat areas |
+| `set-sideband 2` | - | QUAD colours matched to DUAL, off by default | QUAD mid-tones are about 1.3 times as strong as DUAL |
+| Auto level (off by default) | Could only brighten | Peak-white guard, can darken | Only with auto level on |
+
+- **The gain rules belong together.** The quick step down alone, or with the 150 limit only, makes the shipped QUAD worse in laps of 6 to 10 s (30 runs per flight). For DUAL and AUTO the quick step down alone is a gain. `[MODEL]`
+- **A level that swings by 10 dB or more can still move the gain back and forth**: 12 dB lower for 1 s in every 4 s gives 7 reversals a minute on average and 30 at worst, against none before. In exchange the time under 7 codes falls from 3.0 to 0.5 %. `[MODEL]`
+- **Cost** `[MODEL]` (llvm-mca for the A55, no cache misses): the main colour path costs about 4 % more, the deinterlacer 12 % less. QUAD has no room to spare (§41.10), so `dec_us` and `di_us` decide.
+
+### 43.3 Comparing old and new at the same spot
+
+`set-fix-off <bits>` in `analog.cmd` runs steps the old way: 1 deinterlacer, 2 sync depth, 4 comb, 8 vertical detail, 16 gain rules; 0 = all new. It is not kept over a restart. `[perf]` shows the mask as `fix=`, the gain index as `gi=` and the input level as `pk=`.
+
+- **Bit 16 restarts the gain at index 2** in auto gain, because the old rules accept every level at which the new ones rest. Wait until `gi=` stops moving, up to about 20 s.
+- Ignore the first `[perf]` line after a change: it covers 128 fields.
+- **Keep auto level off**: its changes have no bit.
+- **Do not judge deinterlacer speed with bit 1.** The new, faster edge search stays, so the old rule looks faster than it was. Compare `di_us` with the daemon of `feat/quad4r-a55-dc`.
+
+### 43.4 Checks
+
+With every fix off, the 649 stored cases of the golden corpus and the 11 picture hashes are identical to before `[OFFLINE]`. The faster edge search can differ by up to 3 codes where the rows above and below are about 251 codes apart; it cannot be seen. Four reviewers and one checker found no fault that had to be fixed. Four smaller ones were fixed: the missing gain restart, the missing `[perf]` fields, gain swings in repeated deep fades (52 to 20 reversals a minute, 12 with the old rules) and an off-switch that slowed the renderer. The ARM vector paths were compiled, not run.
+
+### 43.5 Rejected
+
+Weaker horizontal smoothing (its gain was mostly noise), more than 8 bits for four antennas, full colour correction as a default, a weaker pull on the antenna weights, a faster reaction to the colour burst.
+
+---
+
+## 44. Real-time drops, shown frames and decode cost (2026-12-23 to 2026-12-24)
+
+Branch `test/quad-gain-video`. §44.1 to §44.5 were written before the goggles run; **§44.6 has the live results**. The study starts from the logs of §41.10 (795 `[perf]` lines, `[LIVE]`) and two separate scheduler models that run the daemon's own budget code (`[MODEL]`). Work files: `C:\Development\OpenN3Display-quad-research-2026-12`, `realtime_2026-12-23` (not in git).
+
+### 44.1 Which thread loses real time
+
+- **The decode thread, in every mode** `[MODEL]`. Besides its share of the rows it does all serial steps and the deinterlacer. It needs about 66 % of a core in DUAL, just over its limit of 65 %, and 82 to 88 % in the new QUAD, because with shared rows (§41.7) it also claims rows the helpers would have taken.
+- **Not the I/Q thread.** Its backlog is 64 KB in lines with and without a drop `[LIVE]`. If it lost real time the model gives 220 KB or more.
+- **Why DUAL stays slow for seconds after a drop:** it still needs about 63 % then, so the 200 ms bucket drains at 2 % and takes 5 to 10 s.
+- Proven on goggles with `rtd=` (§44.6). The old logs have one counter for all threads.
+
+### 44.2 The screen gets fewer frames than `fps=` says
+
+`fps=` in `[perf]` counts decoded frames. `fps=` in the renderer's `shm3:` line counts shown ones. The last 18 to 21 `shm3:` lines of each session, some of them during recordings `[LIVE]`:
+
+| Sessions | Shown frames a second, median | `scale_us`, median |
+|---|---|---|
+| Shipped, ending in QUAD (P0, S1, S2, C2, WS1, WS2) | 52 to 55 | 5 to 13 ms |
+| New, ending in QUAD (N1, N2, C1, WN1, WN2) | 42 to 53 | 6 to 15 ms |
+| Ending in DUAL, in motion (MN1, MS1) | 39 to 51 | 12 to 16 ms |
+
+A healthy renderer shows 60 with `scale_us` near 2 ms. Its two scaling helpers run on Cores 1-2 at normal priority and wait behind the decode threads. **So ending the drops is not enough by itself:** a decode thread that never drops leaves the helpers less time. Less decode work is what helps.
+
+### 44.3 What changed
+
+| Change | State | Effect on the PC |
+|---|---|---|
+| Decode thread's limit 75 % / 120 ms (was 65 % / 200 ms) | on | Worst second 883 ms of real time in 3,000 random loads, rule: under 900. The 120 ms is needed: 75 % with 200 ms reaches 960 |
+| Decode thread takes at most a third of the shared rows (coherent QUAD) | on | Both together: no drops. Either one alone still drops in QUAD |
+| Cheaper decoder: despiker skips clean blocks, half-precision row renderer, integer H-sync measurement, vector carrier table | on | 23 to 38 % less work a field. **Same bytes** in 210 fields of emulated ARM with FP16 |
+| Cheaper detector (`sdr/n3_iq_dc.h`): most step fits end early | on | 11 to 14 % fewer cycles. Same bytes in 22.3 million samples. Not a proof: with DC steps every 60 to 300 samples it misses about 1 in 10,000 |
+| `[perf]` `rtd=` and `cpu%=`: decode thread, helper 1, helper 2, I/Q | on | - |
+| `exp_di_par`: deinterlacer on three threads | opt-in (since §47 normal for NTSC, no file) | Same bytes |
+| `exp_iq_lift`: lifts weak sync tips (§44.4) | opt-in, 10 MHz QUAD only, not with `no_iq_dc` | Refused lines on weak recordings 20 to 16 % and 21 to 14 % |
+| `exp_old_rt`: the old limits | opt-in | For comparison only |
+
+All `exp_*` files go in `/data/local/tmp/odji/` and are read once at start. `iqdcfit` now counts full fits only and cannot be compared with older logs. `exp_di_par` must stay the only place that shares the deinterlacer rows: a second one inside the decoder would start a job while another is running.
+
+Second model, shown frames a second at three renderer costs (low / fitted / high), 12 runs of 40 s for each `[MODEL]`:
+
+| Decode work saved | Limits | QUAD, `chroma_smooth=0` | QUAD, `=1` | DUAL, `=1` | QUAD drops a minute, `0` / `1` |
+|---|---|---|---|---|---|
+| none | old | 57 / 54 / 51 | 54 / 50 / 48 | 57 / 57 / 55 | 28 / 29 |
+| none | new | 60 / 53 / 48 | **45 / 40 / 36** | 60 / 60 / 56 | 0 / 0 |
+| half of the estimate | new | 60 / 60 / 57 | 60 / 55 / 49 | 60 / 60 / 60 | 0 / 0 |
+| half of the estimate | new + `exp_di_par` | 60 / 60 / 60 | 60 / 60 / 55 | 60 / 60 / 60 | 0 / 0 |
+| all of the estimate | new | **60 / 60 / 60** | **60 / 60 / 59** | 60 / 60 / 60 | 0 / 0 |
+
+- **The new limits without the cheaper decoder would show fewer frames** with `chroma_smooth=1`. The two belong together.
+- **How much of the saving arrives on the goggles decides the result.** Live CPU use is nearly twice the modelled instruction count, so the saving can differ either way. If it is only half, `exp_di_par` is needed too.
+- `exp_helper_cores` `3 3` gives 52 to 60 in every case: it helps the old decoder with `chroma_smooth=1` and is worse with the new one.
+
+### 44.4 Why QUAD held sync less often on a weak signal
+
+- **The radio's 10 MHz channel filter cuts into the sync tips** `[OFFLINE]`. In the weak recordings the tips sat at -5.2 to -5.26 MHz, where the filter takes 13 to 17 dB off; in the strong ones at -4.75 to -4.88. All four antennas dip along the same curve, so it is not an echo.
+- **QUAD is not worse than DUAL on the same samples:** 9.0 and 11.3 % lost lines against 9.9 to 18.2 %. The live 87-95 against 95-97 % (§41.10) rests on four single readings a mode.
+- **`set-finetune -1` moves the tips into the flat part of the filter.** Model: 0 to 100 % of the lines at 10 to 19 dB, for at most 0.2 dB of picture. A transmitter that already sits high could lose detail in white areas. No new code; this is the first thing to test.
+- `exp_iq_lift` treats the same fault in software, but adds up to 13 % brightness error where an echo puts a dip into the picture. Only worth a test if the fine-tune helps and cannot be used.
+
+### 44.5 Rejected
+
+Decode threads on Cores 1-2 only (the decode thread would need 89 % of a core), 75 % with the old 200 ms bucket, deinterlacer rows shared inside the decoder.
+
+### 44.6 On goggles with a transmitter (2026-12-24)
+
+`[LIVE]`, one N3 on a cable, `A1 5865 MHz`, 10 MHz, NTSC, still camera, one boot, auto level off. "New" is commit 6cd76d2 with `exp_iq_dc` and `s2_ap_hook_quadpi.bin`, "dev" the files of `dev`. `cs` = `chroma_smooth`. Scripts and raw logs: `vtx_session2` in the research folder.
+
+**Speed, strong signal (-20 dB):**
+
+| | dev QUAD cs0 | new QUAD cs0 / cs1 | dev DUAL cs0 | new DUAL cs0 / cs1 |
+|---|---|---|---|---|
+| Shown frames a second | 59.9 | 59.9 / 59.9 | 59.9 | 59.9 / 59.9 |
+| `dec_us` | 12.3 ms | 7.9 / 9.5 ms | 8.7 ms | 6.7 / 7.5 ms |
+| Drops a minute | 0.9 | 0 / 0 | 0 | 0 / 0 |
+| Decode thread CPU | - | 53 / 61 % | - | 52 / 57 % |
+
+- **Cause confirmed:** with `exp_old_rt` all 15 drops of the run were in the decode thread, none in the helpers or the I/Q thread.
+- **`exp_di_par` is not needed.** It works (decode thread 51 instead of 61 %, no drops) and stays an option. (Normal for NTSC since §47: the LCD in step has a deadline for each picture.)
+- **12 minutes of QUAD with cs1:** 59.3 to 60.4 shown frames, sync 100 % in 600 readings, 0 drops, holes, freezes and lost I/Q. The signal was strong, not weak as planned.
+- 14 radio starts (11 new, 3 dev) without a `site=5`. On 2026-12-23 it was 3 of 11 with the new files.
+
+**Weak signal (-45 to -49 dB)**, sync read once a second, two phases of 25 s and two recordings each:
+
+| | Sync held | Torn lines | Picture, mean |
+|---|---|---|---|
+| dev DUAL / QUAD | 89.8 / 95.0 % | 8.0 / 5.8 % | 31.7 / 33.8 dB |
+| new DUAL | 91.3, 89.6 % | 5.9, 6.6 % | 35.0, 33.1 dB |
+| **new QUAD** | **99.6, 99.8 %** | **1.3, 0.8 %** | **36.8, 38.2 dB** |
+| new DUAL, `set-finetune -1` | 98.9, 99.4 % | 1.6, 1.3 % | 34.0, 35.4 dB |
+| **new QUAD, `set-finetune -1`** | **100, 100 %** | **0, 0 %** | **37.7, 37.5 dB** |
+
+- **QUAD now beats DUAL on a weak signal**, by 9 points of sync. This replaces the "not a clear win" of §41.10.
+- **The filter-edge cause of §44.4 is confirmed**: moving the carrier by 1 MHz repairs DUAL too. `exp_iq_lift` was not run: QUAD without it is already above 99.6 %.
+- DUAL had 1 to 11 holes a phase here, QUAD none. Every DUAL phase came after a start in QUAD. Not explained (§41.6).
+
+**Strong signal, picture against DUAL:** mean +0.1 and +0.4 dB, worst 1 % +3.7 and +4.1 dB, no torn lines in either.
+
+**`set-finetune -1` changes the colours.** On a strong signal brightness, sync and noise stay the same, but the colour strength falls to about 0.4. Replaying the recordings gives the reason: the colour burst is 0.35 of the sync depth at 0 and 0.58 at -1, and the standard is 0.5. At 0 the filter weakens the burst and the decoder turns the colour up too far. `set-sideband 2` at 0 gives nearly the strength of -1 (1.5 against 1.2, and 3.4 without either). The saturation default of 100 was chosen with the strong colours, so it has to be judged again by eye if either becomes a default. One transmitter and one scene with little colour.
+
+**Decision (2026-12-24, from side-by-side screenshots): the colours stay as they are**, `set-sideband 0` and `set-finetune 0`. At -1 the picture looked dull; `set-sideband 2` was closer to DUAL with a less yellow white, but the owner prefers the stronger colours. `set-finetune -1` stays a manual choice for a very weak signal, with `set-sat 150` against the dull colours.
+
+**The fixes of §43 on the finished picture**, strong still scene, 40 frames a phase, on and off in turn:
+
+| Fix | With it, against without |
+|---|---|
+| 1 deinterlacer, 2 sync depth | no change, as expected: nothing moved, nothing was overexposed |
+| 4 comb | 2 to 3 % more fine detail, noise the same |
+| 8 vertical detail | no more vertical detail in this scene, noise in flat areas 0.94 against 0.72 codes. Not proven useful yet |
+
+**Not a valid test:** three runs after the transmitter was first moved (W0, W0b, W0c). The sync height was 13 instead of 38 codes, with the `dev` files too; after the wiring was checked it was back. `depth.py` checks this before a session.
+
+**Still open:** motion (QUAD against DUAL, gain rules, deinterlacer), an overexposed and a detailed scene, 10 minutes on a weak signal, PAL, recording. A session started from the PC cannot open a clip (SELinux), and `dmesg` is not readable from `adb`, so RT throttling was only excluded through `rtd=` and the steady frame rate.
+
+---
+
+## 45. One branch, and the repaired QUAD as the normal QUAD (2026-12-24)
+
+**Not proven yet:** the files of this section have not run on goggles. The live results of §41.10 and §44.6 belong to AP hook `411a0d58` with daemon `793bf361`, those of §42.9 to the packaged files of `c7dee46`. Walking, a weak signal at 20 MHz, ten minutes on a weak signal, repeated cold starts, recording and PAL are open (AGENT_KT §7.2 item 11). `[OFFLINE]` unless marked.
+
+`test/quad-gain-video` now holds everything: the QUAD repair (§41), gain and picture (§43), decode cost (§44) and 20 MHz (§42).
+
+### 45.1 What runs without any file
+
+| | Before (v0.6.2, v0.6.3) | Now | Back to the old way |
+|---|---|---|---|
+| 10 MHz QUAD, antenna weights | `sdr/n3_mrc4_iq.h`, ~17 ms | `s2_quad_pi.h`, one step a job | bench only: `build_hooks.ps1 -OldQuad` |
+| 10 MHz QUAD, FM detector | `sdr/n3_iq_demod.h` | `sdr/n3_iq_dc.h` | file `no_iq_dc` in `/data/local/tmp/odji/`, read when Analog starts. Also on a CPU without FP16 |
+| 10 MHz DUAL, AUTO, ANT2, ANT3 | FM on the CP, one DC value for 512 samples | QUAD's ring, weights and detector; the hook leaves the other chains out (request bits 20 to 23, `ODJI_CAP_CHAIN_DROP`). **Not yet on goggles** | file `no_ant_iq`; also with `no_iq_dc`, mixed path modes or a refused ring |
+| 20 MHz | one antenna | the selected antennas out of four chains, detector as at 10 MHz. Four are live with the old option file (§46.2); DUAL and one antenna on this path **not yet** | file `no_bw5_multi`: one antenna, older detector |
+
+Why now: the merged package shipped the old weights and the old detector together with the new gain rules, a mix that nobody had measured and the one QUAD that is known to lose to DUAL (§41.3). A tester has to run the files that will be released.
+
+A leftover `exp_iq_dc` file does nothing. With `no_iq_dc` the hook still runs the new weights, and takes out the DC itself.
+
+### 45.2 Faults found in the review of the merge
+
+| Fault | Effect | Repair |
+|---|---|---|
+| The rule for empty chains (§42.3) also ran at 10 MHz and took live antennas of up to 2.3 codes for empty | One loud antenna with nothing but noise got the whole weight `[MODEL]` | 20 MHz only, limit 0.75 codes (`QUAD_PI_EMPTY`). 10 MHz has the weights of the live tests again |
+| Two antennas at 20 MHz stream 8-bit samples, but rested at the gain of 12-bit ones | Coarser signal than needed | The higher resting level goes with the stream format, not with the menu setting |
+| `exp_iq_lift` also acted at 20 MHz | It corrects a filter that is not there | 10 MHz only |
+
+Share of the best possible carrier-to-noise ratio, 10 MHz, one loud antenna (carrier / noise in codes) beside three faint clean ones, three seeds `[MODEL]`:
+
+| Loud antenna, faint ones | No rule (now) | Limit 0.75 codes | Limit 1.5 codes (`c7dee46`) |
+|---|---|---|---|
+| 0 / 8, 2.2 codes | 0.89 | 0.89 | 0.00 |
+| 8 / 8, 2.2 codes | 0.70 | 0.70 | 0.01 |
+| 0 / 8, 1.5 codes | 0.74 | 0.38 | 0.00 |
+| 8 / 8, 1.5 codes | 0.40 | 0.24 | 0.02 |
+
+At 20 MHz the rule stays, because DUAL leaves two chains empty there. So with four antennas at 20 MHz, signals of 1.5 codes and less beside a loud noisy antenna are still combined badly.
+
+### 45.3 Files
+
+| | |
+|---|---|
+| `s2_ap_hook.bin` | `32a1d897`, 23,565 of 24,576 B |
+| `s2_cp_hook_n3.bin` | `540be1be`, 6,828 of 6,912 B, as in `c7dee46` |
+| `s2_sdr_daemon` | `48b01b55` |
+
+Which weights run shows as in §41.2: `readmem 611809bc 4` is not 0 at 10 MHz with the new ones. `[perf]` always has `iqdc=`, `iqdcst=` and `iqdcfit=` now; `iqdc=1` means that the new detector runs.
+
+### 45.4 Tests
+
+Full suite: **1,590 passed**, none skipped. Five faults put back on purpose (old limit, rule taken out, old gain condition, lift at 20 MHz, inverted file) are each caught. A second review (three reviewers and a checker) found no fault in the code that runs. Its strongest check: over 90,000 random jobs at 10 MHz the hook's weights, DC words and state are identical to those of the hook of the live tests (`7e00544` with `-DODJI_QUAD_PI`), whose machine code for the weight step is the same. Four gaps in tests and comments were closed; since then a test without the ARM compiler also notices an old hook or daemon in the package.
+
+---
+
+---
+
+## 46. Low Latency Mode (pull request 57) joined with the repaired QUAD (2026-12-24)
+
+On goggles since 2026-12-24, §46.2. Branch `test/release-candidate`. The mode itself: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+
+| Place | What was kept |
+|---|---|
+| Decoder (`cvbs_render.inc`, `cvbs_line.c`) | Our `hx` lines. They do what the `half_px` of the pull request does, for the current line as well |
+| NTSC strips 64/64/64/48, six in Low Latency | From the pull request. With `old_way` all 11 hash cases equal its table, and all 3,273 lines of `tools/audit/golden/expected_sdr.txt` too; PAL equals §44 |
+| `iq_cut_at_need` with the look-ahead of `n3_iq_dc.h` | Unchanged. The loop cuts again when the detector held the awaited sample back. No wait ran out and no byte changed, NTSC and PAL, detector on and off (`test_iq_need_cut.py`, now on Windows too) |
+| Quad runs as Dual in Low Latency | Taken out again on 2026-12-24: Quad stays on ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md)). In the runs of §46.2 it was so, only at 10 MHz. At 20 MHz Dual is the same request as Quad, so there the change would only have given it a wrong name |
+| `exp_di_par` with `cfg.rows_done` | The last rows are copied by the thread that finished them: a second parallel job inside the first would have locked up |
+| Row cap of the decoder's own thread (§41) | Not used in the last strip of Low Latency: its threads take single rows until none are left, so a late helper costs less time. Since 2026-12-24 this applies in Low Latency at 10 and 20 MHz in every antenna mode on the four-chain ring; live only at 20 MHz with four antennas |
+| LCD watcher | Changed: with the mode Off it writes nothing, and the link's interrupt stays off while the link fails |
+| Ultra after a change from an NTSC to a PAL drone | Changed: only NTSC fields wait at row 560 for the early start. PAL ones did too, for up to 45 s, and were shown later |
+
+`test_iq_need_cut.py` and `test_tail_workers.py` ran in no CI job; the Linux job runs them now.
+
+Not changed, to know: the low-battery beep (from the lower of DJI's percentage and one estimated from the voltage) is on in every mode, has no switch, and can sound while the HUD still shows a healthy number. In Low Latency the recording dot is hidden with the status line.
+
+### 46.1 Tests
+
+Windows, 2026-12-24: **1,611 passed, 4 skipped** (they need Linux). Checked with the fault put back on purpose: the interrupt on again with a failing link, the watcher at work with the mode Off, PAL rows waiting for Ultra. The simulated display of `test_n3_lcd.c` ran here without its two tests of thread priorities; two of the three skipped thread tests ran once through an adapter and passed, the third depends on short sleeps and fails about one time in four on Windows, with the code of pull request 57 alone as well.
+
+Files, on goggles in §46.2: `s2_ap_hook.bin` `32a1d897`, `s2_cp_hook_n3.bin` `540be1be`, `s2_sdr_daemon` `ed0984fe`, `n3_analog_disp` `fe72f1b9`.
+
+### 46.2 On goggles with a transmitter (2026-12-24)
+
+One N3, one transmitter on A1 (5865 MHz), NTSC, files of §46.1 in `/data/dji/analog` only. Raw logs and every run: `goggles_run/RESULTS.md` and `results/` in the 20 MHz research folder (§42.8). `[LIVE]` unless marked.
+SHOWN = `shm3:` `fps=`. Sync = `hsync_on_time`, read about once a second.
+
+| Test | Result |
+|---|---|
+| QUAD near, 10 minutes | SHOWN 59.9 (lowest 2 s line 58.9), sync 100 %, nothing lost |
+| QUAD, ten radio starts | SHOWN 59.9, sync 98.6 to 99.9 %, no `site=5`, reset or fallback |
+| Weak and still (-55 to -56 dB), one start, DUAL QUAD QUAD DUAL, 60 s each | sync 91.9, **96.3, 98.0**, 95.7 %; seconds under 95 %: DUAL 27, QUAD 14 of 120; holes: DUAL 3, QUAD 0 |
+| QUAD on that signal, one long run | sync 98.9 %, no second under 50 %, nothing lost. **About 6 minutes, not the 10 asked for:** the measuring shell ended early |
+| Walking, switched live, 20 s phases, three pairs | DUAL 98.9 / 70.0 / 40.6, QUAD 99.5 / 99.7 / 87.8 % |
+| Walking, one session each, 80 s (DUAL switched from QUAD at its beginning) | QUAD 78.9, DUAL 66.8 %. At equal level only 2 to 5 points apart (-50s: 92 against 87); DUAL's walk had more seconds without signal |
+| Low Latency Off | no LCD line at all, 59.9, 99.9 %, `lat_us` 4444 (median of the 2 s lines) |
+| Standard and Ultra, 180 s each | 59.9, 98.7 and 98.8 %, locked once, 60 Hz back at the end, `lat_us` 1064 and 1070 |
+| Off to Standard and back, six live changes, **receiver only** | QUAD to DUAL and back, picture there within 5 s each time. The script did not switch the renderer, so the LCD never locked: no test of a live change to Standard |
+| Standard at 20 MHz with four antennas | 59.9, 100 %, stays `QUAD4R` |
+| 20 MHz near: one antenna 2 minutes, four antennas 10 minutes | 59.9 both, 99.1 and 99.9 %, nothing lost |
+| 20 MHz, ten channels, antenna modes, colour, with two and with four antennas | all back after 1.2 to 3.3 s |
+| 20 MHz weak, four antennas against one, two starts | 98.9 99.4 against 86.8 87.3, and 97.1 94.9 against 93.3 92.7 % |
+| Transmitter battery empty, then replaced | no crash or radio reset without a signal; picture back in the same session, 99.7 % |
+
+**What it says.** QUAD was not under DUAL on a strong signal, a weak one, or walking, in any pair with the transmitter on. It lost no radio data in any measured stretch (single holes at some starts and while a raw
+recording was written). DUAL at 10 MHz did in all six weak or walking stretches under about -48 dB. Below about -60 dB both break up. At 20 MHz four antennas beat one on a weak signal; whether 20 MHz beats 10 MHz is open
+(different starts, and half of the 20 MHz recordings could not be scored).
+
+**What it does not say.** Every DUAL stretch at 10 MHz with the mode Off ran in a session that had started in QUAD and was switched by the script. **A start directly in DUAL on a weak signal was not tested**, so the switch is not ruled
+out as the cause of its lost data, nor as a handicap in the comparison. It is how a user gets DUAL, though: every start is in QUAD, and a choice by hand lasts one session (at that time only Low Latency started in DUAL). One unit, one home, one day; the weak comparison is one start at one place. One more walking pair (MV1b) is left out: its QUAD part had 0.5 % sync because the
+transmitter was off, as the owner said; its DUAL part had 50.2 % and SHOWN 52.9. `signal_db` of one antenna read about 10 dB lower than four in one start (W_a4) and the same in the other (W_b4); QUAD and DUAL read the same in W10.
+Not tested: PAL, recording with these files, a start from the goggles menu and a `/vendor` install, two antennas at 20 MHz on a weak signal, a covered antenna, delay from camera to screen, Low Latency on a weak signal.
+
+### 46.3 A start right after a stop was refused
+
+Four starts of §46.2 ended with `another Analog start is in progress`. `start_lock_wait start` failed to take the lock, spent about 100 ms on the stale check, and only then looked for the stop's mark. A stop that ended in between had taken
+lock and mark away, and no mark was read as another start. Older than this branch. Now a lock counts as another start only when it is there without a mark for three looks in a row. The lock functions alone on the goggles: 5 of 40
+starts refused before, 0 of 60 after; a real second start is still refused, after 0.8 s instead of 0.15 s. Known and rare: a menu start that meets the lock between its creation and its mark now waits for that stop instead of being refused, and without the separate helper (after a power-on) the stop may then miss the supervisor's help; and, older than this, `lockdir_stale` can judge a lock stale whose owner changed while it looked (0 of 560 starts and stops on a PC). Then eight real stops and starts of Analog in a row with 0 to 0.9 s between them: none refused. Test: `test_a_start_is_not_refused_when_a_stop_ends_while_it_looks`.
+
+### 46.4 The owner's test from the goggles' menu (2026-12-24)
+
+`[LIVE]` This branch installed in `/vendor`; seven starts from the menu, all worked. Not release worthy yet: delay, lines outside Quad, slow replay. Only the last session's logs exist (each start overwrote them; later builds keep eight more in `old_logs`, `[OFFLINE]`).
+
+- `[LIVE]` **Ultra never ran in the logged session:** about 18 s on, no LCD lock, `early=0` in all nine reports. At 60 Hz the lock can take up to 17 s, and the menu did not say that it was missing (later builds do, `[OFFLINE]`).
+- `[MODEL]` **Antenna to light, from the logs:** Off with Quad about 32 ms, Standard 21, Ultra 18. About 15 of the 32 ms are the wait for an LCD out of step, which `lat_us` does not contain. Not filmed; camera and LCD response are unknown.
+- `[LIVE]` **Drift:** this camera moves 0.50 to 0.53 ms a minute against the locked LCD, so the lock should end after 3 to 4 minutes `[MODEL]`.
+- `[OFFLINE]` **Streaks outside Quad** sit on the radio's 1 ms tick in the owner's recording (2.7 to 5.1 times the average there): light or dotted on grey, black on near-white. The detector on the CP uses one DC value for 512 samples.
+- `[OFFLINE]` **Recording:** 16 % of the pictures are missing, all in one stretch of about 70 s; the time stamps are right. In that stretch, and only there, the pictures come from whole frames of 480 lines, so Low Latency was off; everywhere else they are single fields. The antenna mode is not in the clip.
+  `[MODEL]` A whole frame costs the recorder more, and its three threads (nice 8, cores 1-3) each had a fixed share of the rows, so every picture waited for the one with the least CPU time. `[CODE]` Now they take the next free rows, and when the queue of 8 stays nearly full for 0.25 s, whole frames are recorded from their even lines for 10 s. `AVC:` lines every 2 s say what was lost and why; `/data/local/tmp/odji/no_avc_light` gives the old way for a comparison. **Not yet run on the goggles.**
+- `[CODE]` **Replay** decoded also the pictures it skipped, and restarted its clock after 1 s of lag, so a slow decoder gave slow motion. The "1.0x" of v0.6.3 was never timed; the unit test assumed 14 ms a picture, 19.9 were measured. Now it goes on at a due key picture once it is 250 ms late, without decoding what lies between, and the decoder leaves out deblocking. An AVI leaves out late pictures without decoding them.
+  `[OFFLINE]` On the times of the owner's clip: speed 0.998 at 20, 26 and 31 ms a picture, with 39, 32 and 28 pictures/s shown. `Replay:` lines give speed and decode time. **Not yet run on the goggles.** Smooth replay needs the hardware decoder.
+
+Fix list and evidence: `C:\Development\OpenN3Display-bw20-research-2026-12\owner_test_2026-12-24` (`FIXLIST.md`, `study.json`; the recording is private).
+
+`[OFFLINE]` **First round of fixes, joined on 2026-12-24** (branch `feat/round1`): Quad kept in Low Latency, Quad's detector in every antenna mode, 20 MHz on the selected antennas, the menu's status texts, kept logs, replay and recorder. Whole test suite: 1,660 passed, 4 skipped (they need Linux; one group checks that the recorder's shared rows give the same bytes). Radio hook `418c1975`, 23,705 of 24,576 B. **Nothing of it has run on goggles.**
+
+---
+
+## 47. Low latency without a mode (step 1, 2026-12-24)
+
+**Removed since:** the way this section describes is no longer in the code (§50). Files, tests and switches named here are in the history.
+
+Branch `feat/always-ll`, on top of the first round of fixes (§46.4). Written before it had run on goggles; **the first runs were on 2026-12-25** `[LIVE]`: tethered, 10 and 20 MHz, one camera. Still open: a menu session, a picture that really breaks up, PAL. How it works, numbers and switches: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md). What to check: [AGENT_KT §7.2](AGENT_KT.md), item 12.
+
+The owner wants no separate mode. About 10 of the 32 ms from antenna to light in Off were the wait for an LCD out of step `[MODEL]`, and the LCD in step needs none of the other things the mode did to the picture.
+
+| Before | Now |
+|---|---|
+| Off, Standard, Ultra in the menu, four settings locked | One way of working, nothing locked. The bench file `old_latency_mode` starts the old ones |
+| LCD in step only in Standard and Ultra | With every steady NTSC picture |
+| Six strips and early last rows only with BOB and without filters | With the user's deinterlacer and filters, Chroma smooth too |
+| `exp_di_par` | Normal for NTSC |
+| Phase 3.7 ms before the VSYNC, range 2 to 6, a correction after 120 s at the earliest | Target and range follow the measured drift, lower limit 2.7 ms, corrections from 60 s on, cameras over 33 ppm off stay at 60 Hz |
+| Nothing reacted when the lock did harm, or to a dead watcher | Give-up rule, `n3_lcd_check`, marks for a crash, `--lcd-restore` |
+| Saved Quality decoder ignored at the start, tile in the menu | No tile, `set-preset 0` for the bench |
+
+- **Why the range changed:** with the full picture the p95 of the push lies about 1 ms after the median, with BOB only 0.1 to 0.33 (counted in `[LIVE]` logs). At the old lower limit of 2 ms, 0.75 ms were left. At 2.7 ms the p95 fits in 366 of 369 windows of 2 s near the transmitter, and in 137 of 178 on a weak signal. Some of the last 5 % still miss: at that limit about as many refreshes repeat a picture as at 60 Hz `[MODEL]`. **Since 2026-12-25 the limit is 2.9 ms**, after the first live runs: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md).
+- **Why the drift is measured** `[MODEL]`: a camera 30 ppm off left the old range after 57 s, was too late from 82 s on, and a correction was allowed only at 120 s. All drift numbers come from one camera (-8.4 to -8.9 ppm, `[LIVE]`).
+- **Found when the parts were joined** `[OFFLINE]`: the MP4 recorder is the renderer's binary started again, so it took the lock that tells the restore "a renderer or its watcher still runs". A recorder still closing its file after a `SIGKILL` of the renderer and its watcher would have left the LCD at 59.94 Hz. It takes no lock now.
+- **Repaired after three reviews of the joined branch** `[OFFLINE]`, each with a test that fails without the repair:
+  - Ends before the first picture looked like a crash to the watcher: after one real crash the next start wrote `lcd_step_off`.
+  - The thread that stamps the VSYNCs had the renderer's priority. With the wider range the VSYNC falls into the drawing of the next field's first strip, and a stamp 3 ms late looks like another camera. It now runs above the renderer in every mode.
+  - `missed=` compared each push with the usual one, so when the usual one came too late nothing was missed: 1 of 700 repeated pictures was counted.
+  - A signal that broke for 0.3 s every 4 s never got its correction. A camera with 262 or 263 lines a field used up all 40 changes; now one lock of 4 s, then 60 Hz.
+  - With the display off, start, end and `--lcd-restore` read the panel link's registers. A session that began with the display off changed the timing by the driver to its end.
+  - The end of a session waited for the disk before it gave 60 Hz back. The mark stayed for good with the display off or the watcher gone.
+- **Not changed:** the memory of a crash lasts one session (the contract; the owner decides). The give-up rule does not try a correction first. Goggles whose display words differ still correct the drift by the driver's change, about 24 ms without a VSYNC each time.
+- **Later, or not at all:** early rows for everyone, a race with the scan, and a fast lock by a delayed restart of the output. Each needs a film first; the last could leave a dark LCD that every check calls healthy.
+
+**Tests** `[OFFLINE]`, Windows, 2026-12-24, all test files on the joined branch: **1,681 passed, 5 skipped** (they need Linux or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. **They have not run on Linux yet**; the CI does that. After the repairs all test files that touch the renderer, the LCD, the bundle or these docs ran again: 1,027 passed, 5 skipped, and both display tests through the adapter.
+
+Files, after the reviews: `s2_sdr_daemon` `757dcacb`, `n3_analog_disp` `033e27b3`, `n3_analog_launcher.sh` `35ec3008`. The radio hooks are those of the first round (`418c1975`, `540be1be`).
+
+## 48. Early rows, fast lock and hardware replay joined (2026-12-25, PC only)
+
+**Removed since:** early rows and `fast_lock` are no longer in the code; the hardware replay is (§50), and since §52 it is the normal way: `hw_replay` does nothing any more, `no_hw_replay` is the file that switches it off. Files, tests and switches named here are in the history.
+
+Branch `feat/all`, on top of §47. **Nothing of it has run on goggles**, and no number here is measured on them. Each part is off without its bench file: `early_rows` (and `early_hold`), `fast_lock`, `hw_replay`. How they work: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md) and `n3_vdec.h`. What to check: [AGENT_KT §7.2](AGENT_KT.md), item 14 (only the hardware replay is left).
+
+**The simulation** `[MODEL]`: the whole of `n3_analog_disp.c` and its LCD watcher, compiled for the PC, against a simulated receiver, display controller, `VIDEO0` queue, menu keys and disk. It knows for each refresh which field every row came from. The time for scaling, the time the disk needs and the jitter are assumptions, so it finds faults of order and timing between the parts, and does not predict latency, CPU load or what the panel does. It is a scratch program and not in git.
+
+| Mean time from the end of a field to the VSYNC that shows it, in step `[MODEL]` | |
+|---|---:|
+| Complete frames, as without files | 8 ms |
+| `early_rows` 1 / 2 / 3 | 1.5 / -3 / -7.5 ms |
+
+A negative number: the scan begins before the field ends. These are the phases asked for, reached in the simulation. What they bring from light to light is not known.
+
+**Found when the parts were joined** `[OFFLINE]`, each reproduced first, or with a test that fails without the repair:
+
+- **The wish for a phase was written twice a turn**, 0 and then the one for early rows. A watcher that read in between went back to 60 Hz and early rows did not come back.
+- **Early rows began right at a lock.** The VSYNCs are counted anew for 0.7 s then, and the calculated scan was up to 0.5 ms wrong, 1.4 ms with `fast_lock`. They wait now, and stop before a change, as the old Ultra does.
+- **The status line drawn with the rows was on without a file**, one picture old. The bytes differed from §47 from the first picture on. It comes with `early_rows` only now. The gain it may have without early rows is left for after the goggles test.
+- **A clip begun when a correction was due** would have been met by a delayed restart: up to 6 ms dark in front of it.
+- **The way back to early rows after a weak signal** waited until the menu closed, not behind the open menu.
+
+**Without files as before** `[OFFLINE]`, against `5e3b1c9` (§47):
+
+- LCD: 3,226 simulated sessions of the watcher, 242,952 register writes and driver calls, the same in kind, value and time, and the same log.
+- Renderer: 73 simulated sessions, about 100,000 pictures with random content (480 and 240 lines, menu, message, clip, PAL, loss, noise, late fields, another channel, recording, a killed renderer, `no_lcd_step`, `old_latency_mode`): every picture has the same bytes, every register write and driver call is the same. **One difference:** the first picture with the menu open goes out about 7 ms sooner, because only the rows under it are drawn again.
+- The receiver's picture: the golden hashes of `test_audit_golden.py`.
+
+**With files** `[MODEL]`: 160 sessions of 30 to 50 s, each file alone, each level of `early_rows`, and all three together, with the situations above, weak signal and a killed renderer. No picture with rows of a wrong source, no delayed restart in front of a picture, 60 Hz at every end, longest time from VSYNC to VSYNC 22.5 ms. The simulation notices when the waits for a lock, for the hold at the start or for a field that is late are taken out. It does not reach the restart before a clip: only `test_n3_lcd.c` covers that. With `hw_replay` it only showed that the file changes nothing else; the decoder itself ran against a fake library (`test_n3_vdec.c`).
+
+**Tests** `[OFFLINE]`, Windows, 2026-12-25, all 89 test files on the joined branch, with the repairs below: **1,720 passed, 5 skipped** (they need Linux, host threads or a thread sanitizer). The two skipped display tests, `test_n3_lcd.c` and `test_n3_lcd_restore.c`, passed here through a scratch adapter for Windows. They have not run on Linux yet; the CI does that.
+
+**After three reviews of the joined branch** `[OFFLINE]`, each repair with a test that fails without it:
+
+- **Early rows and the LCD's lock ended in the same report** when a signal turned bad quickly: both rules count five bad reports, and 60 Hz came before complete frames in step had been tried. It had
+  happened in 2 of the 160 sessions "with files" above too, without being noticed. In 60 simulated weak sessions `[MODEL]` 33 before the repair (20, 9 and 4 of 20 at level 1, 2 and 3), 0 after it, all 60 with the one move to complete frames. What was counted at 60 Hz now outlives that move, so the
+  overload rule still works when the new lock comes soon.
+- **`fast_lock` could hold the first picture back for the whole session** if the watcher was killed after its last restart, while it wrote its log. And `lcd_delay` was made and removed while the renderer must not draw, so a slow `/data`
+  kept a picture away that was back. The simulated renderer had hidden the first: it reported without a picture, which the real one does not.
+- **The film script** ended with SIGPIPE when nobody read its output any more, before 60 Hz and DJI's UI came back.
+- The test of the replay decoder accepted wrong settings for DJI's library, and a frame read after it was given back. The code was right. Nine such faults are noticed now.
+
+Without files the renderer still does the same as before the repairs: 13 simulated sessions of it, and 168,635 register writes and driver calls of the watcher, same in kind, value and time `[OFFLINE]`. The 160 sessions "with files" ran again without a fault `[MODEL]`.
+
+Files: `s2_sdr_daemon` `7438417f`, `n3_analog_disp` `b33374f4`, two builds with the same bytes. The launcher and the radio hooks are those of §47.
+
+## 49. Rows ahead of the scan as the normal way (2026-12-26)
+
+Branch `feat/all`, on top of §48. How it works, the switches and the log's words: [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md), "Rows ahead of the scan". **On goggles it passed near, at a weak signal and on a film** (below). It rests on the film of
+the scan `[LIVE]` (rows in memory 0.5 ms ahead of the scan are shown in the same refresh; one unit, rows 60 to 947, `VIDEO0` alone).
+
+**Why.** The film of the LCD's timing changes showed sideways jumps, and how often such a change is due depends on the camera and the goggles. The cause behind both, the wait for whole pictures, goes away when each row is
+drawn just before the LCD reads it. Then the LCD can keep DJI's 60 Hz with any camera.
+
+**Simulator** `[MODEL]` (`test_n3_scan_out.c`, 24 cases): the table is in ANALOG_LCD_TIMING. With faults in it:
+
+| Case | Mean / longest | Pictures of two fields |
+|---|---:|---:|
+| One stamp in 20 up to 14 ms late | 14.9 / 22.6 ms | none |
+| One strip in 200 up to 4 ms late | 16.1 / 26.0 ms | 0.07 a second |
+| Fades: half a field and two more missing, every 4 s | 15.0 / 71.1 ms | 0.7 a second, only at the fades |
+| Drawing held up for up to 8 ms, one block in 2,000 (some two a second) | about 16 / 90 ms | about 1 a second |
+| Drawing slower than the LCD (15.5 and 18 µs a row) | whole pictures after three reports | |
+
+**First runs on goggles** `[LIVE]`, 2026-12-26: one unit, one NTSC camera that stood still, QUAD at 10 MHz, about -20 to -28 dB, started over USB with DJI's UI guarded, 5 minutes each, the same build:
+
+| | Rows ahead | Whole pictures (`no_lcd_step`) |
+|---|---:|---:|
+| Shown pictures, mean / lowest report | 59.9 / 59.4 | 59.9 / 58.9 |
+| Pictures with late rows, rows after the scan | 0 of 18,643, 0 | |
+| Shown twice | 3.7 a minute (3.6 are the two clocks) | not counted reliably: late VSYNC stamps in 16 of 149 reports |
+| End of a field to the VSYNC that shows it, mean | -1.1 ms (-8.5 to 6.2) | 12.8 ms (6.2 to 19.4) |
+| Main loop plus drawing thread, % of core 3 | 69 | 62 |
+| Lost samples, `rt_drops`, ring overruns | 0 | 0 |
+
+- `extra_us` stayed 0, `need_us` was 204 to 596, `clock_lost` 0. No return to whole pictures. A try of 45 s before it and a run the owner stopped after a minute were as clean.
+- **Weak signal** (-59 dB, the same two runs one after the other): 0 of 18,638 pictures with late rows, 3.7 a minute twice, 59.9 shown, sync 99.5 % (whole pictures 99.0 %), wait -0.9 against 12.8 ms, nothing lost, never back to whole pictures. The picture did not break up there, so that case is open.
+- **Film of a turning camera** (120 pictures a second, 56 s, held by hand; the run's log: 0 of 6,850 late): no line where two pictures meet, the first 60 and last 132 rows move like the rest, no sideways jump (status text at most 2 px off its path, screen about 950 px wide). 11 spots looked suspicious and were looked at by eye: straight edges. The check found 240 of 300 tears put into the same film, so a single short tear could be missed. The owner saw none either.
+- The two waits come from different counts: the first from the VSYNC stamps, the second from pushes and the buffers' return `[MODEL]`. Neither is a measurement from light to light.
+- **Open:** a picture that breaks up, menu, clip, recording, another channel, PAL, 20 MHz, other cameras and goggles.
+
+**Found by four independent reviews of the first version** `[OFFLINE]`, each repaired with a test that fails without it:
+
+- `VIDEO0` keeping every surface would have left the last picture on the LCD for good, with 60 fps in the log. The old 250 ms limit applies again.
+- One VSYNC stamp 9 to 13 ms late began the clock anew in a third of the cases: 4.3 s of whole pictures each time. Stamps up to 14 ms late do nothing now, also several in a row.
+- After a stall the drawing went on behind the scan for hundreds of rows. It jumps ahead now.
+- Drawing that is always too slow was not counted, so whole pictures never came.
+- Fades drove the reserve to its 4 ms for minutes.
+- A camera at exactly 60.00 Hz could stay one refresh behind for good, at about a tenth of its phases.
+- `exp_race` left on the goggles would have replaced the new way. The CPU time of the drawing thread was in no number of the log.
+
+**Drawing** takes about 9.5 µs a row on the goggles in earlier logs, the LCD 14.8 µs. With radio and decoder the thread took 66 % of the core and no row came after the scan `[LIVE]`. With a recording at the same time it is open.
+
+Files: `s2_sdr_daemon` `73877915`, `n3_analog_disp` `80ee13f5`. The launcher and the radio hooks are those of §47.
+
+## 50. The old screen timing code is gone (2026-12-26)
+
+Branch `feat/all`, on top of §49. Once rows ahead of the scan had passed near, weak and on film, everything that set the LCD's timing was removed, and all that needed it:
+
+- the LCD in step with the camera (`lcd_step`), its watcher process, the register writes, `fast_lock`, the marks for a crash, and the way back to 60 Hz (`--lcd-restore`, the launcher's `lcd_restore`);
+- the old modes (`old_latency_mode`, `set-low-latency`), Ultra and early rows (`early_rows`, `early_hold`);
+- the film tool that changed the timing (`n3_lcd_film`). `n3_scan_film` stays, it never did.
+
+**Nothing has to be given back on anyone's goggles:** no release up to v0.6.3 has any of this code, and the timing was volatile: a power cycle ends it.
+
+Left: rows ahead of the scan, and whole pictures at 60 Hz as its fallback. The bench file for whole pictures is now `no_rows_ahead` (was `no_lcd_step`). `exp_race` of v0.6.3 stays; it changes no timing and works only with that file.
+
+Three small things changed with it `[OFFLINE]`: whole pictures at NTSC still use six strips; the thread that stamps the VSYNCs raises its own priority at the first one (it was done from outside); a report no longer has `why=`, `phase_us=`, `drift_ppm=` and `lcd_changes=`, and `timing=stock60` is called `whole`.
+
+**Near the transmitter `[LIVE]`, 2026-12-26:** 5 minutes, QUAD at 10 MHz, guarded, camera still, -20 dB. As in §49: 18,151 pictures, 0 with late rows, 19 shown twice (3.8 a minute), 0 rows after the scan, 59.9 shown a second (lowest 59.4), sync 99.7 %, nothing lost, 42 °C. End of a field to its VSYNC -1.2 ms on average, both threads 65 % of the core. The stop took 11.8 s and DJI's side came back.
+
+**Everyday use `[LIVE]`, the same day and place, over USB:**
+
+| | Result |
+| --- | --- |
+| Transmitter off, 7 s and 69 s | rows ahead at once and 1 s after the picture; one picture with late rows, at the first switch off |
+| Menu open for 27 s | whole pictures meanwhile, rows ahead in the next report after it |
+| A1 to A2 and back | sync lost on A2, rows ahead again with the picture |
+| 20 MHz, QUAD, 45 s | 59.9 shown a second (lowest 59.2), sync 99.9 %, nothing lost, 1 picture with late rows |
+| 20 MHz, DUAL, 45 s | 59.9 shown (lowest 59.5), sync 100 %, nothing lost, 0 late |
+
+**Colours at 20 MHz are weaker `[LIVE]`** (the owner saw it; three starts, 10, 20 and 10 MHz, camera still, saturation 100, -36 to -40 dB, 22 to 24 pictures each, against the first start at 10 MHz):
+
+| | Colour strength at 20 MHz | The second start at 10 MHz | Burst, 10 / 20 MHz |
+| --- | ---: | ---: | --- |
+| QUAD | 0.63 | 1.06 | 0.40 / 0.55 |
+| DUAL | 0.65 | 0.97 | 0.41 / 0.53 |
+| AUTO | 0.69 | 1.45 | 0.39 / 0.54 |
+
+Brightness and contrast are the same within 2 %, the hue turns by 4 to 6 degrees, the colour noise is about half. The likely reason is that of `set-finetune -1` (§44): at 10 MHz the filter weakens the burst (the standard is 0.5) and the decoder turns the colour up too far; at 20 MHz it does not. AUTO's second start at 10 MHz was stronger with the same burst, cause unknown. One scene with little colour, one camera.
+
+**Fixed: 20 MHz gets the colours of 10 MHz** (the owner's choice; `CVBS_SBC[4]` in `cvbs_int.h`, NTSC, FM on the A55). Passed on goggles the same day.
+
+- **A plain 1.5 would be wrong.** At 10 MHz the filter cuts one half of the colour where the picture is far from the channel centre, as it does with the burst, and little near the centre. So the difference depends on the brightness and on where the transmitter sits. The rule is the gain of the 10 MHz channel over that of 20 MHz, at blanking and at each pixel, from the filter curve measured earlier (§43). Nothing in it is fitted to the screenshots.
+- `[MODEL]` One signal through FM, both channels, the A55 detector and the decoder, colour at 20 MHz over 10 MHz from dark to bright, blanking at -2.4 MHz: without the rule 0.63 to 1.02, with it 0.95 to 1.02. With blanking at -1.5, -2.0 and -2.75 MHz, and with 0.7 times the deviation: 0.89 to 1.10. A plain 1.5 gives 0.97 to 1.65 at -2.4 MHz. `tests/test_colour_20mhz.py`.
+- `[OFFLINE]` The rule applied to the 20 MHz screenshots above, against the first start at 10 MHz: QUAD 1.00, DUAL 1.04, AUTO 1.09 (blanking taken as -2.4 MHz, not logged in that session).
+- Cost: none. The decoder already does this sum for every pixel with a table of ones; the compiled code of the renderer is the same (review). 10 MHz, PAL, black and white: output byte for byte as before.
+- Colour noise at 20 MHz rises with the colours, to about that of 10 MHz or a little below.
+- `set-sideband 1` or `2` at 20 MHz shows the colours as received, for a comparison in one start.
+- PAL at 20 MHz stays as received: the two filter curves we have disagree there, and no PAL camera was ever tested.
+- The menu said "Stronger colour, good signal" for 20 MHz. That was never so; now "For a strong signal".
+- Files with this change: `s2_sdr_daemon` `ab979c3d`, `n3_analog_disp` `033f51bc` (menu text only). The files at the end of this section are those of the runs above.
+- `[LIVE]` 2026-12-26, two starts, 10 and 20 MHz, -20 dB, 21 to 24 pictures each, a scene with more colour. Colour at 20 MHz over 10 MHz: QUAD 0.93, DUAL 0.97, AUTO 1.03; QUAD in the same start with `set-sideband 1` (as before) 0.58. Single objects 0.79 to 1.16, but a TV was running in the scene and its light changed, and at 10 MHz alone QUAD, DUAL and AUTO differ as much (0.73 to 1.01). In QUAD the brightest places (above 200 of 255) stayed at 0.62; they are next to the TV and a lamp, not explained further. The hue turns by 5 to 10 degrees, as before the fix. Speed: `dec` 10.0 ms with and without the rule, 59.9 shown a second, nothing lost. Not tested: a weak signal.
+
+**Open `[LIVE]`:** once in the 10 MHz session with the menu and the channels, about 95 s in, with a steady picture, the drawing was overtaken: 76 rows of one refresh showed an older picture. In §49's film session the same happened once with 364 rows, in the seconds when DJI's UI attached. The log has no cause for the first. **It is not that rare:** a later look at every log of the day found it in 4 sessions, about half an hour of running in all, each time one single refresh: 364 rows (§49's film) and 410 (`SHOT_5_20`) in the report where DJI's UI attached, 76 (`CLEAN_REC`) and 534 (`SHOT_3_10`, 10 MHz) in a steady picture. Load and clock were as always. So the drawing thread stood still for some milliseconds; the log does not say which step it was in. The suspect is in §51.
+
+**Not run with this build:** a picture that breaks up (a hand on the antenna was not enough at -20 dB), weak signal, film, whole pictures (`no_rows_ahead`) for longer, recording and replay (the USB cable hands the SD card to the PC, so they need a session from the menu without the cable), PAL. The change to whole pictures because of late rows has never happened on goggles. The code that draws ahead of the scan (`n3_scan.h`, `n3_scan_out.h`) is the same as in §49; the main loop around it is shorter.
+
+**Tests `[OFFLINE]`:** all 87 test files: 1,702 passed, 3 skipped (`test_tail_workers.py` needs Linux; its two C programs compile for a Linux target, and the tail test ran on Windows with a stand-in for the futex call). An independent review compared the renderer, the receiver and the launcher with the build before, with and without the bench file, and found no fault. It found two gaps in the tests, closed since: `test_prestage.py` compares the rows that are scaled early with a picture drawn in one go, and `test_session_logs.py` has the rule for `missed=`.
+
+Files: `s2_sdr_daemon` `510bbd2f`, `n3_analog_disp` `4f5d74dc`, `n3_analog_launcher.sh` `ef6ab38b`. The radio hooks are those of §47.
+
+## 51. Rows overtaken by the LCD: the log held the drawing up (2026-12-26)
+
+**Proven on goggles `[LIVE]`:** a write to the log can hold the push up, and with the change below it no longer does. **Not proven:** that this was the cause of each hiccup of §50. None came during the runs below, only a push of 1.9 ms that ended too close to its VSYNC; to be seen it has to take about 3 ms. The hiccup of `SHOT_5_20` probably has another cause.
+
+What the logs of the four sessions in §50 say `[LIVE]`:
+
+- In three of the four (`CLEAN_REC`, `ROWS_FILM`, `SHOT_3_10`) one push ended less than 1.25 ms before its VSYNC (`close=1`), although it begins 3 ms before it. The rows that were lost fit a standstill of about 2, 8 and 10 ms that starts in the push. The push is DJI's `duss_hal_display_push_frame`.
+- That call prints: `DUSS26 :DISPSRVW: last 2016ms plane4 get ...` every 2 s, with the number of our drawing thread. Another thread of the library prints its `recycle_fb` lines every 5 s.
+- stdout and stderr of the renderer were a file on `/data`. A write there was seen to take up to 147 ms (§30). The receiver has had a ring for its log since then, the renderer never got one.
+- The library's `recycle_fb` lines come in pairs, one VSYNC apart. Of 390 pairs in 10 sessions 389 are 16 or 17 ms apart, one 66 ms: in `CLEAN_REC`, in the very report with the 76 rows.
+- The fourth (`SHOT_5_20`, 410 rows) is different: `close=0`, and `extra_us` rose to 480, so the decoder's rows were late, while DJI's UI attached. The log may not be its cause.
+
+**The change `[OFFLINE]`** (`n3_log_pipe.h`): stdout and stderr go into a pipe that never makes a writer wait, and a thread of ordinary priority on cores 0 to 2 copies it to the file. A full pipe (64 KB, minutes of log) loses lines. The last lines are written before the program ends; a kill or a crash can lose those of the last moment. Processes started from the renderer (recorder, replay decoder, buzzer) get the file itself. The bench file `/data/local/tmp/odji/log_direct` brings the old way back for a comparison, read at start.
+
+**New in the `state:` line:** `slow_us=push/draw/wake/lock`, how long the drawing thread took at the longest since the last report: for a push, for a block of rows, beyond the longest wait it asked for, to get the main loop's lock. And `log_us=`, the longest write to the log file.
+
+**On goggles `[LIVE]`, 2026-12-26, near, QUAD at 10 MHz, guarded:**
+
+1. A line of 100 bytes appended to a file on `/data` every 25 ms, without Analog: 0.8 ms at the longest in 20 s. With another program that forces 8 MB and 4 KB to the disk again and again: 242 ms at the longest, 8 of 767 lines above 10 ms.
+2. Analog for 30 s as it is, 40 s with such writes (1 MB and 4 KB, 210 to 220 MB in all), 20 s after:
+
+| | Old way (`log_direct`) | Log through the pipe |
+| --- | ---: | ---: |
+| Longest push, calm | 0.18 ms | 0.15 ms |
+| Longest push, with the writes | **1.95 ms** (a second one 1.53 ms) | **0.15 ms** |
+| Pushes too close to their VSYNC | 1 | 0 |
+| Longest write to the log | not measured | 6.3 ms, and 7.6 ms within seconds after |
+| Rows overtaken | 0 | 0 |
+| Shown a second, lowest | 59.5 | 59.5 |
+
+Without other writes the log took up to 1.9 ms with Analog running. So the disk is slow at times by itself. 2.8 minutes of the old way without other writes: longest push 0.2 ms, nothing overtaken.
+
+3. `test_n3_log_pipe.c` on the goggles: a file that takes 60 ms for a write holds no line up for longer than 0.5 ms, a full pipe loses the last lines only, and the lines before `_exit()` and `exit()` are there.
+
+**Tests `[OFFLINE]`:** all 89 test files, 1,713 passed, 4 skipped (they need Linux). `test_n3_log_pipe.c`, which runs the log thread against a slow file and a full pipe, is one of those: it ran on the goggles, see above. Two independent reviews: no fault in the way of the log except that lines were lost when DJI's library ends the program itself, and a standstill of 60 ms or more in the drawing was missing in `slow_us=`; both closed.
+
+File: `n3_analog_disp` `44e562c2`. Everything else is that of §50.
+
+## 52. The owner's recordings: replay, recorder, and 20 MHz as the default (2026-12-26)
+
+Two sessions from the goggles' menu without a cable, with the build of §51: 10 MHz (clips 0059, 0060) and 20 MHz (0061). QUAD at each start, DUAL for more than half of the time, because the owner stepped through the antennas. The signal never fell below -29 dB in QUAD and -35 dB in DUAL, so **nothing here says how 20 MHz does on a weak signal**.
+
+**The live picture `[LIVE]`:** 59.5 to 60 shown a second, sync 100 %, no lost data, `rtdrop=0`, `behind_rows=0` in every report. Writes to the log took up to 52 ms, and the longest push stayed at 0.2 ms (§51). In whole-picture mode (menu open, UI attaching) a few standstills of 31 to 101 ms; the log does not say in which step.
+
+### 52.1 Replay
+
+The owner saw slow playback. `Replay total:` of two clips `[LIVE]`: speed 0.976 and 0.978, 580 of 991 pictures decoded, 411 skipped, up to 446 ms late. One picture takes the software 20 ms, and there are 16.7.
+
+The hardware decoder (§48) was there behind a bench file. Run with the rights of a menu session (`dji_services`, the `/vendor` binary) it refused: `vdec: memory failed (103656)`. That was our own limit of 128 MB of `MemAvailable`. The goggles have 100 MB then, and over ADB the file cannot be read, so the earlier checks never met the limit. Measured while `--vdec-check` ran: **the hardware decoder takes 6 MB of it, the software one 28 MB**. Its frames come from memory outside Linux' 460 MB. The limit protected from the smaller of the two and is gone.
+
+It is the normal way now; `no_hw_replay` is the bench file for the software one, which still goes on at any error. `[LIVE]` over USB, 20 MHz QUAD, DJI's UI under the guard, no transmitter, opened with the menu's keys (`replay_run.py`):
+
+| Clip | Speed | Shown | Skipped | Latest |
+| --- | ---: | ---: | ---: | ---: |
+| 0060, first 41 s | 1.000 | 2,003 of 2,003 | 0 | 8 ms |
+| the same again at once, 7 s | 1.001 | 345 of 345 | 0 | 2 ms |
+| 8 s, to its end | 1.000 | 467 of 467 | 0 | 1 ms |
+
+`[LIVE]` 2026-12-27, session from the menu without the cable, `/vendor` build 6aa1724, clip 0061 for 28 s: speed 1.000, 1,315 of 1,315 pictures, latest 2 ms, hardware decoder. The owner saw normal speed too.
+
+**Not run:** the decoder without the limit in a menu session. That needs the next `/vendor` install.
+
+### 52.2 The recorder lost a fifth of the pictures
+
+`[LIVE]` 19.2, 19.6 and 21.1 % of the pictures of the three clips, all because the queue of 8 was full, and nearly every picture had only half its lines. The time stamps are right. A picture took 9.3 ms of CPU and 16 to 17 ms of time: the recorder (nice 8) waited for other programs. NatasFX found the same in [pull request 74](https://github.com/nitinbngowda/OpenN3Display/pull/74) and measured 16 to 19 % lost at nice 8, 3.5 % at 0 and 0.1 % at -4, with the same live picture. With the menu open that build still lost 21 % in QUAD, and a clip on the SD card 1.85 %. Taken over from there:
+
+- **nice -4**: ahead of DJI's programs, behind the live picture (its helpers have -10, decoder and drawing are real time).
+- **Half the lines stay** once the recorder fell behind for 15 pictures in a row (one long stall is not that), for as long as the pictures keep their size. It went back after 10 s before, which would now lose pictures and change the sharpness every 10 s.
+
+`[OFFLINE]` with this build. **Not run on these goggles:** it needs the SD card, so a session without the cable.
+
+### 52.3 20 MHz is the default
+
+Asked for by the owner after this test. Without a saved choice both the receiver (`menu_conf_rf_bw()`) and the menu (`MENU_RF_BW_DEFAULT`) take 20 MHz. Up to v0.6.3 every conf said `rf_bw=4`, as the default and not as a choice, so 10 MHz counts only from `conf_v=4` on. Since 2026-12-27 nothing else from before `conf_v=4` counts either (§54.7). Radio hooks without 20 MHz run at 10 as before. QUAD was the default already; an antenna picked in the menu lasts for one session.
+
+As a default 20 MHz must not cost anybody the picture. Two holes, found by review and closed `[MODEL]` (`tests/test_bw20_antennas.py`):
+
+- When the radio did not start at 20 MHz for another reason than a refused rate (L1C stops in the first tune, the DMA does not arm), all three setups ran at 20 and Analog ended without a picture, at every start. Now the third setup runs at 10 MHz with the same antennas. In flight too.
+- When the ring of several antennas was refused before the first picture, one antenna went on at 20 MHz. Now all antennas run at 10. In flight one antenna at 20 MHz stays the first step, because a radio reset takes the picture away for longer.
+
+The menu then says `10 MHz, 20 failed`, and the next start tries 20 MHz again. None of this was ever seen on the goggles here: 20 MHz started each time.
+
+### 52.4 Black lines in the clips
+
+Every picture of the three clips was checked by a script (12,441 pictures), and the worst ones by eye. `[LIVE]` for the counts, the causes are inferred. No raw I/Q exists of these sessions.
+
+| What | 0059, QUAD 10 MHz | 0060, DUAL 10 MHz | 0061, 20 MHz | Cause |
+| --- | ---: | ---: | ---: | --- |
+| Pictures with short dashes (one line high, about 3 % of the width) | 24 % | 37 % | 33 % | our receiver: the offset jumps of the radio (§27.6) |
+| Pictures with a line dashed across | 10 | 48 | 73 | probably the same jump, larger; often near a gain step |
+| Pictures with a band of coloured noise (0.25 to 2 ms) | 1 | 37 | 3 | short signal drops indoors, normal for analog video |
+
+- The short dashes sit at two times of the radio's 1 ms clock, 0.3 ms apart, in all three clips. That is where §27.6 found the offset jumping. `n3_iq_dc.h` corrects it, and the 1 to 2 us after some jumps stay visible. The percentages contain some chance hits.
+- **QUAD has far fewer than DUAL:** 0.08 against 0.76 dotted dashes a picture in the same unchanged scene at 20 MHz, with the same gain.
+- 20 MHz does not take them away. The clips show different scenes, so they do not say which bandwidth is better.
+- The recorder stored half the lines, so each dash looks twice as high in a clip as in the live picture.
+- No black picture, none repeated, no line torn sideways, no loss of colour.
+
+**Open:** a smaller rest after a jump. It needed raw I/Q with the dashes in it, in DUAL, where they are most frequent. That was recorded the next day: §53.
+
+**The build:** `s2_sdr_daemon` `8b575a8c`, `n3_analog_disp` `98622c5e`; hooks and launcher as in §51. All 89 test files, 1,728 passed, 4 skipped (they need Linux). With these files the replay ran once more on goggles: speed 1.002, 1,043 of 1,043 pictures, and the radio started at 20 MHz on four antennas `[LIVE]`.
+
+## 53. The radio's quick DC correction, a cause of the short dashes (2026-12-26, on goggles 2026-12-27)
+
+**Not proven:** 10 MHz, a weak signal, range, a flight. On goggles at 20 MHz with a strong signal the disturbance is gone (table below) `[LIVE]`.
+
+L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one that sets a new value every millisecond. The quick one leaves its correction out for the first 32 samples of each millisecond. At 15.36 MSPS that is 2.08 us, and the raw offset stays in the signal for that long. After it the new value is a small step.
+
+- This has the length and the clock of the short dashes in the clips (§52.4). It also fits the ones that `n3_iq_dc.h` leaves over: it works in blocks of 64 samples and cannot follow a pulse of 32.
+- §27.6 found that the switch in the calibration tables (`0x731d1b24`) does nothing here. On the N3 the program does not take it from there.
+- The word that does: L1C `0x710152c8`, stock `735df36e` = `bfi r3, lr, #29, #1`, which copies the switch into bit 29 of the receiver's descriptor. `735df36f` = `bfc r3, #29, #1` always clears that bit `[OFFLINE]` (both decoded with `objdump`).
+
+**What the code does.** `n3_lk_load` and the shell path in `s2_rf_switch.sh` read the word before the radio starts, change it only when it is stock, and read it back. It is radio RAM, gone at the next radio reset. Opt-out for comparisons: an empty file `/data/local/tmp/odji/no_quick_dc_off`, made before Analog starts.
+
+**On goggles** (one N3, one camera, A1 at -20 dB, still scene, 20 MHz) `[LIVE]`. The start log says `quick DC correction off`, so the stock word was there. Raw FM of 272 ms, each block of 16 samples compared with two lines before and averaged over all milliseconds, in units of the noise (about 3 is chance):
+
+| | Correction on, as before | Off |
+| --- | ---: | ---: |
+| Highest place of the ms, QUAD, three dumps | 27, 26, 19 | 2.7, 2.6, 3.0 |
+| The same, DUAL | 9, 10, 10 | 2.6, 2.9, 2.7 |
+| Series of 64 pictures with visible dashes on the radio's clock | 8 of 20 | 0 of 14 |
+
+- It is one place of the millisecond, 32 samples long. The second place 0.3 ms away that a fold of pictures shows can come from the fold itself: one field is 16 ms and 10,494 samples, so two fields folded with separate starts show one place twice. §27.6 and §52.4 should be read with that in mind.
+- The dashes come and go. One start with the correction on had none that could be seen, so a count of a still scene proves little.
+- 10 MHz: nothing stood out with it on (at most 4.0) or off (at most 3.0).
+
+**Open:** 10 MHz with visible dashes, a flight, and range: without the quick correction the slow one alone must hold the offset, also right after a gain step and when warm.
+
+## 54. DJI's own recorder during Analog (2026-12-27)
+
+**Not proven:** a recording longer than 138 s (§54.6), and a longer time on a weak signal. From the goggles' menu: §54.2.
+
+Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
+
+- **Live picture:** 60.0 shown a second with the service on, 59.9 while recording, no late rows, no lost data. Decoding 10.6 ms instead of 10.0, cores 61/56/24/47 % instead of 58/52/24/46.
+- **Clip:** 1080p H.264, 18.3 Mbit/s, all lines. 3,585 pictures, 35 lost (1.0 %), 3 repeated, 2 torn. A lost picture shows as one in which both fields are new; two lost in a row cannot be told.
+- **Speed:** it plays about 20 % too slowly. The recorder is set to 50 a second, and the test client cannot change that. The 152 jumps in the clip's times are not lost pictures.
+- Our own recorder lost 19 to 21 % and stored half the lines on the same goggles (§52), before its priority was raised.
+- DJI's `test_record_script.sh` formats the SD card. Never run it.
+
+### 54.1 The clip was listed in DJI's album but did not play until a restart
+
+- **What happened `[LIVE]`, DJI's log:** the album opened DJI_0062 and queued "play", but the player thread of `dji_glasses` never handled it. After a restart the same clip played. Card and clip were fine both times.
+- **Cause:** `dji_media_player`, a service of its own, had frozen at 00:18:06, eight minutes earlier, while it cleaned up after a `dji_glasses` that our stop had ended. Its last log line is `removeClient:96`; the next step is taking the service's lock. `binderDied` in `libDjiMediaPlayerServer.so` holds the same lock (+0x28) while it can drop the last reference to that client, and dropping it calls `removeClient` `[OFFLINE]`. Every `dji_glasses` started later waited for it in vain. 1 of the 15 stops of that power-on froze it.
+- **Fix `[OFFLINE]`; one session on goggles 2026-12-27 `[LIVE]`:** after Analog, DJI's album played a clip at normal speed without a restart (the owner). The fault came in 1 of 15 stops, so one good session does not prove the fix. `media_player_refresh` in the launcher and in the menu supervisor restarts the service (`dji.media_player` 0, then 1) while the UI is down, before each UI start of ours. It leaves the service alone while the Analog picture runs. UI starts by init itself, such as after a crash, are not covered.
+
+### 54.2 DJI's recorder against ours, from the goggles' menu; Clips and AVI removed (2026-12-27)
+
+`[LIVE]` Three clips of the owner, QUAD at 20 MHz, a session from the menu without the cable, `/vendor` build 6aa1724. The clips were read picture by picture on the PC:
+
+| Clip | Recorder | Pictures | Lost |
+| --- | --- | ---: | ---: |
+| 0063 | ours (DJI was picked during Analog, so ours took over), menu open all the time | 1,590 | 415, 21 % |
+| 0064 | DJI's, 70.4 s, 21.4 Mbit/s | 4,132 | about 2 % (58.7 a second; two lost in a row cannot be told) |
+| 0065 | ours | 2,869 | 174, 6 % |
+
+The live picture did not stutter while DJI's recorder ran, and DJI's album played all three well. Our own player on the goggles stuttered with two clips (speed 0.974 and 0.875). It lists MP4 only, so DJI's MOV was not there.
+
+**The owner's decisions:** DJI's recorder is the default for everyone, also after an upgrade. Our MP4 recorder stays as the automatic backup. Our clip player and the AVI recorder are gone, with their code. DJI's album plays the clips.
+
+`[OFFLINE]` That build passed the tests on the PC. **It was not on goggles yet.** The older `dvr_mode=` in `analog.conf` is not read, which is what moves everyone to DJI's recorder.
+
+**Later the same day the owner removed the setting** (`rec_mode`, the Recording rows of both menus, `--format` of `analog-dvr`): every recording starts with DJI's recorder, and our MP4 with the HUD follows by itself when that fails. It now also follows when DJI's side ends the recording four times, or refuses a card or its room although both are there; those two only gave a message before `[OFFLINE]`.
+
+**Why our own player stuttered `[LIVE]`, read from its log:** it gave the hardware decoder 0.9 s to open. With `dji_media_server` on it was not open by then, 2 of 2 times, and the slow software decoder took over. With the service off it opened in 183 to 504 ms, 4 of 4.
+
+**The build without the setting on the goggles `[LIVE]`** (2ec4160 in `/vendor`, 2026-12-27, one session from the menu after a power-on, no cable, QUAD and DUAL at 20 MHz, -20 dB). The owner found the menus right and all clips playing in DJI's album. DJI's recorder made all four clips, the backup was never needed:
+
+| Clip | Real length | Pictures | Lost | |
+| --- | ---: | ---: | ---: | --- |
+| 0066 | 34.5 s | 1,942 | 6.1 % | menu open at the start and the end |
+| 0067 | 26.8 s | 1,550 | 3.6 % | menu open at the start and the end |
+| 0068 | 6.1 s | 315 | 13.7 % | menu open for most of the clip |
+| 0069 | 6.2 s | 369 | none seen | menu closed at once; ended by leaving Analog, closed and repaired properly |
+
+The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`, `holes=0`.
+
+- **Fault:** 0068 kept DJI's times and plays 17 % too slowly (7.1 s for 6.1 s). `n3_mov_fix.h` took more than 10 % lost pictures for the length of another clip. With the menu open DJI's recorder loses many pictures, and a recording is started and stopped in the menu, so every short clip can pass that limit.
+- **Fix `[OFFLINE]`:** the limit is now the length DJI's own times give, which is always longer than the recording. The repaired copy of 0068 has 6.09 s and the same pictures; the other three stay byte for byte the same.
+- **The fix on the goggles `[LIVE]`** (0599478 in `/vendor`, the same day, one session from the menu after a power-on, QUAD at 20 MHz, -20 dB). All three clips passed the old limit, so the build before would have left them slow. All three have the length the recorder reported, and the owner found them right in DJI's album:
+
+| Clip | Real length | Pictures | Lost |
+| --- | ---: | ---: | ---: |
+| 0070 | 6.16 s | 284 | 23 % |
+| 0071 | 2.73 s | 120 | 27 % |
+| 0072 | 3.27 s | 163 | 17 % |
+
+- **The open menu costs pictures `[LIVE]`:** while it is open, whole pictures are drawn (13 to 15 ms each, that core 63 to 69 % busy) instead of rows ahead of the scan, and DJI's recorder loses up to a quarter of the pictures. The live picture then showed 55 to 60 a second. With the menu closed (0069) no loss was seen.
+- **DJI's own recording in O4 after Analog** worked: 0073, 21 s, 30 a second.
+- **Not tested:** a recording without a card, the backup taking over.
+
+### 54.3 Flights with this build, and why DJI's recorder then made 30 pictures a second (2026-12-27)
+
+`[LIVE]` 0599478, the owner flew indoors, four clips (0074 QUAD and 0075 DUAL at 20 MHz, 0076 QUAD and 0077 DUAL at 10 MHz), signal -20 to about -45 dB.
+
+- **Live picture:** about 60 shown a second, sync 100 % in every report. **Rows ahead of the scan did not run in these flights** (§54.4), so they say nothing about it. No white-out in the clips, also in front of bright windows.
+- **Short dashes** (a dark run in one line that is gone in the next pictures): 4 in the 5,431 pictures of these clips, none of them a dash of the radio when looked at. The clips of 2026-12-26, without the fix, have 23 in 12,441; three of those pictures were looked at, and two show plain dashes on the walls. The recorders and rates differ, so this is a comparison by eye with a count, not a measured ratio.
+- **Not seen:** a really weak signal, so 20 against 10 MHz there stays open.
+- **All four clips have 30 pictures a second.** The speed is right (0074 was left alone because its times were right already).
+- **Cause, from DJI's log:** at 11:20:04.595 the owner's O4 air unit linked, in standby, with 30 pictures a second. `dji_media_server` then set its screen source to "drop frame type 1", which leaves out every second picture, and the rate to 60. The write-back rate went from 60.0 to 30.0 at that moment and stayed there, through every later UI start and Analog session, until the log was read at 11:41. After a power-on without a drone it was 60.0.
+- **Who is hit:** whoever had an O4 drone linked at 30 pictures a second and then starts Analog without a restart of the goggles. Other rates of the drone were not seen. **No fix is built** (owner's decision, 2026-12-27: a known limit for the release text). Restarting the goggles helps `[LIVE]`: after a power-on without a drone DJI_0078 has 59.6 pictures a second (§54.6).
+
+### 54.4 After an O4 drone the LCD runs at 59.94 Hz, and rows ahead of the scan stayed off (2026-12-27)
+
+`[LIVE]` Found in the logs of the flights of §54.3, which first were read as fine: every report says `rows=no_clock`, and at the start `the LCD is not at 60 Hz: whole pictures`.
+
+- **Since when:** up to 11:19 every session ran rows ahead. At 11:20:04 the owner's O4 air unit linked. From 11:21 on DJI's log gives the LCD 59 instead of 60 pictures a second, and no session after that ran rows ahead. From the VSYNC counts: 59.999 Hz before, 59.940 Hz after.
+- **What DJI does:** `/proc/display/timing` shows a second timing of the same panel, 2214 x 1119 at the same 148.5 MHz, so 59.940 Hz (ANALOG_LCD_TIMING, "LCD facts"). It stayed for every Analog session until the end of the day's tests.
+- **Effect:** pictures were complete and none was lost, but each waited for the next refresh as before the change of 2026-12-26. Whoever used an O4 drone before Analog got no benefit from it, without any message.
+- **Fix:** the renderer knows both of DJI's timings and takes the one that the VSYNCs show (`scan_lcds`, `scan_lcd_follow()`). It writes nothing to the LCD. `[OFFLINE]` Eight more cases in the simulator (NTSC in four phases, 60 Hz camera, PAL, slow strips, real pictures) and the thread at both rates.
+- `[LIVE]` With the fix (LCD59_2, files only in `/data` for that run, QUAD at 10 MHz, -61 dB, the LCD still at 59.94 Hz): `the LCD runs at 59.94 Hz`, then rows ahead in 49 of 51 reports, the first two being the start. 2,400 pictures in 40 s, none with late rows, none shown twice, the clock never lost, core 65 %. From the end of a field to the VSYNC that shows it -1.8 ms, against 6 to 15 ms in the sessions of §54.5 without the fix. One start, 40 s measured.
+- `[LIVE]` The same from the goggles' own menu with the fix installed (FINAL2, QUAD at 20 MHz, the O4 drone linked earlier in the same power-on): rows ahead in every report after the start until our menu was opened, 3,135 pictures, none with late rows, 60 a second, sync 100 %.
+
+### 54.5 A very weak signal: 10 against 20 MHz, QUAD against DUAL (2026-12-27)
+
+`[LIVE]` 0599478, transmitter and goggles not moved, four starts in the order 10, 20, 20, 10 MHz, 30 s for each antenna setting, order turned round in the last two. Level about -64 dB by the status line. Sync as the mean of 30 readings:
+
+| | 10 MHz | 20 MHz |
+| --- | --- | --- |
+| QUAD | 80 %, 93 % (first 19 s; then the transmitter went silent) | 79 %, 76 % |
+| DUAL | **no picture, 0 % in both starts** | 79 %, 46 % |
+
+- **QUAD gives a picture that can be flown at both widths**, about 60 shown a second, nothing lost. Sync moves between 0 and 100 % within each run, so the difference between 10 and 20 MHz is within the scatter. 20 MHz as the default costs nothing that can be seen here.
+- **DUAL is worse than QUAD** at 20 MHz in one of two starts, and has no picture at 10 MHz, both after QUAD and as the first choice of a start. Right after the second time QUAD locked at once, so the transmitter was on. The radio lost no data. The snow shows slowly rolling light and dark bands, so the signal is there and the line sync is not found.
+- **Likely cause** `[ASSUMPTION]`: the 10 MHz filter cuts the sync pulses at the edge of the channel (§42.4 has the same effect with a transmitter that sits low).
+- **Against v0.6.3**, the same place at -64 dB, 10 MHz, 25 s each, one start per version from the PC without DJI's UI: 0599478 DUAL 22 %, QUAD 51 %; v0.6.3 DUAL 0 %, QUAD 0 %, no picture at any time. So DUAL is not worse than in the release. In that start v0.6.3's QUAD had fallen back to one antenna (`ring rate still wrong after 2 retunes`), so it is no fair test of its QUAD.
+
+### 54.6 From a weak signal to right in front of the goggles: no white-out (2026-12-27)
+
+`[LIVE]` Issue 59 describes a picture that fills with white when a drone comes back from a weak corner. Repeated without flying: QUAD at 20 MHz, 0599478, the transmitter at the far spot (-55 to -67 dB, sync 62 to 99 %), then carried to the goggles.
+
+- The level went from -62 to -26 dB between two readings about a second apart, before the camera moved, and to -20 dB when the transmitter was carried over. The receiver took its gain down from step 12 to 1.
+- 280 pictures, two about every second for 137 s: at most 8 % of a picture near full white, all of it windows and lamps; sync 100 % from the jump to the end, no field lost.
+- **Again as a video:** started from the goggles' menu without the cable, QUAD at 10 MHz, DJI's recorder, 138 s with 8,241 pictures (59.6 a second), from -20 dB to about -60 dB (-64 at the lowest) and back to -20 dB within about 20 s. Every picture was measured: at most 21 % at full white, a bright wall next to the goggles; none over 30 %, none flat. The largest changes from one picture to the next were looked at: windows, sun and the camera's exposure.
+- **The same session, after a restart of the goggles without a drone:** the LCD ran at 60 Hz, 9,553 pictures were drawn ahead of the scan, none with late rows, none overtaken by the LCD; whole pictures only at the start and in 17 reports of the menu.
+- **Limits:** in the first run a flash shorter than about a second can fall between the pictures, in the video it cannot. v0.6.3 was not tried the same way, so this does not show that the reporter's fault was there before and is gone now. One transmitter.
+- One place, one transmitter, one unit.
+
+### 54.7 New defaults, and all earlier settings dropped once (2026-12-27)
+
+Decided by the owner: the defaults of earlier versions were not good enough to carry on, so everybody starts from this version's, once, and from here on what a user saves stays.
+
+- **Defaults:** channel R5, 4:3 (was 16:9), Auto level on (was off), Chroma smooth on (was off), 20 MHz, QUAD, colour 100 %, the other three filters on, everything else neutral.
+- **The reset** (`conf_start_fresh()` in `n3_conf.h`): an `analog.conf` with `conf_v` below 4 or without one, or none at all, is replaced by a file with only `conf_v=4`, and `choice.conf` (the channel) is removed. Released versions wrote 3 or less, 4 was never in a release. It runs in DJI's menu process at its start, before a choice made there is saved, and in the renderer before it reads its settings. A file with 4 or more is never touched. If the new file can't be written, the renderer uses the defaults all the same and the next start tries again.
+- **For later versions:** changing a default no longer needs a new `conf_v`. Raising it drops everybody's settings again.
+- `[OFFLINE]` Files as v0.3.3 to v0.6.3 wrote them, no file, an empty one, one that can't be read whole, a failed write, three save and start rounds with every setting off its default, and a `conf_v=4` and a `conf_v=5` file.
+- `[LIVE]` Only the settings themselves: the owner's goggles ran 4:3, Auto level, Chroma smooth, QUAD and 20 MHz together in FINAL2 (§54.4) at 60 pictures a second with none late. One N3, one NTSC camera, so not with PAL.
+- `[LIVE]` The reset, 4849ca3, installed with the app's own update over an `analog.conf` (F4, every setting off the new defaults, 10 MHz) and `choice.conf` as v0.6.3 writes them: right after the update the file held only `conf_v=4` and the channel file was gone, before Analog was started. The first start then sent `set-auto-level 1`, `set-aspect 4:3`, `set-chroma-smooth 1`, and ran QUAD at 20 MHz. After that a `conf_v=4` file with other choices (F4, 16:9, 10 MHz, two filters and Auto level off) was used as saved and stayed the same to the byte over a start, a stop and the restarts of DJI's UI. Started from the PC and without a transmitter; DJI's page was not looked at, and the settings were put in as files, not picked with the joystick.
+- **Known limits:** an update that fails after DJI's menu has started with the new library is rolled back, but the old settings are gone by then. Going back to v0.6.3 and saving there writes `conf_v=3` again, so the next update resets again.

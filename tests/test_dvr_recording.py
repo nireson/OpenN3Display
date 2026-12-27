@@ -78,61 +78,67 @@ def test_nothing_records_without_an_sd_card() -> None:
     avc, dvr = _source("n3_avc.h"), _source("n3_dvr.h")
     present = _function(avc, "sd_card_present")
     assert "SD_ROOT" in present and "st_dev !=" in present  # a bare folder is not a card
-    control = _function(dvr, "record_control")
+    control = _function(dvr, "record_start")  # DJI's recorder and ours both go through it
     refuse = control.index("if (!sd_card_present()) {")
     assert '"NO SD CARD - NOT RECORDING", 1, "No SD card, not recording"' in control[refuse:] and refuse < control.index("AVC_REQUEST, O_CREAT")
-    assert refuse < control.index('"record-start')
-    # A card pulled out while recording must not continue as AVI somewhere else.
-    poll = _function(dvr, "dvr_poll")
-    assert re.search(r"int again = [^;]*sd_card_present\(\)", poll)
     # Only the colour-bar bench (--avc-synth) may write to /data.
     assert "int internal = synth;" in _function(avc, "avc_run")
 
 
-def test_avi_recorder_has_no_internal_folder() -> None:
-    daemon = _source("s2_sdr_daemon_n3.c")
-    clip = _function(daemon, "dvr_open_clip")
-    assert "dvr_sd_mounted()" in clip
-    for path in ("/sdcard/", "emulated", "ODJI_DIR"):
-        assert path not in clip, path
-    # A new card has no DCIM folder yet.
-    assert clip.index('sys_mkdir("/mnt/media_rw/sdcard0/DCIM", ') < clip.index("sys_mkdir(root, ")
+def test_there_is_no_avi_recorder_and_no_player() -> None:
+    """The owner's decision (2026-12-27): DJI's recorder, our MP4 behind it, and DJI's album to watch the clips."""
+    for name in ("s2_sdr_daemon_n3.c", "n3_analog_disp.c", "n3_dvr.h", "n3_avc.h", "n3_menu.h", "n3_ui_draw.h",
+                 "mod_n3_menu.c", "n3_analog_launcher.sh"):
+        text = _source(name)
+        for gone in ("AVI", "mjpeg", "MJPEG", "record-start", "record-stop", "MP_CLIPS", "TILE_CLIPS", "replay_"):
+            assert gone not in text, (name, gone)
 
 
-def test_format_label_names_one_format() -> None:
-    control = _function(_source("n3_dvr.h"), "record_control")
-    assert "if (mode != 1) {" in control
-    assert '"MP4 CLEAN / AVI"' not in _source("n3_analog_disp.c")
+HALF = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "n3_scale_yuv.h"
+static uint8_t frame[480 * 1280], half[240 * 1280], a[1920 * 1620], b[1920 * 1620];
+int main(void)
+{
+    static cubic_geometry g[2];
+    static cubic_rows c[2];
+    for (int y = 0; y < 480; y++) for (int x = 0; x < 1280; x++) frame[y * 1280 + x] = (uint8_t)(20 + y * 210 / 480);
+    for (int y = 0; y < 240; y++) memcpy(half + y * 1280, frame + 2 * y * 1280, 1280);
+    for (int i = 0; i < 2; i++) { g[i].vlinear = 1; cubic_setup(&g[i], i ? 240 : 480, 1, i, 0); cubic_cache_reset(&c[i]); }
+    cubic_render_rows(&g[0], &c[0], frame, 1280, a, 1920, 0, 1080, NULL, NULL);
+    cubic_render_rows(&g[1], &c[1], half, 1280, b, 1920, 0, 1080, NULL, NULL);
+    for (int y = 4; y < 1076; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("luma row %d: %d %d\n", y, a[y * 1920 + 900], b[y * 1920 + 900]); return 1; }
+    for (int y = 1082; y < 1618; y++) if (abs(a[y * 1920 + 900] - b[y * 1920 + 900]) > 1) { printf("chroma row %d\n", y); return 1; }
+    return 0;
+}
+"""
 
 
-def test_mp4_replay_keeps_real_time_speed() -> None:
-    """Issue #46: 1080p60 MP4 clips replayed at ~20 fps (1/3 speed) on one A55 core."""
-    play, disp = _source("n3_play.h"), _source("n3_analog_disp.c")
-    # Frame threads by name through an AVDictionary (no AVCodecContext offsets); without
-    # av_dict_set the decoder still opens, single-threaded.
-    opened = _function(play, "h264_open")
-    assert '"av_dict_set"' in opened and '"av_dict_free"' in opened
-    assert '"threads", REPLAY_DECODE_THREADS' in opened and '"thread_type", "frame"' in opened
-    assert "threaded ? &opts : NULL" in opened
-    assert opened.index("dict_free(&opts); /* avcodec_open2") > opened.index("int rc = start(")
-    # Its threads would inherit the display thread's single core.
-    assert opened.index("sched_setaffinity(0, sizeof wide") < opened.index("int rc = start(")
-    assert opened.index("sched_setaffinity(0, sizeof pinned") > opened.index("int rc = start(")
-    assert "CPU_SET(0," not in opened
-    sym = _function(play, "av_util_sym")
-    assert "RTLD_DEFAULT" in sym and '"libavutil.so"' in sym
-    # Frame threads answer got == 0 at first; the end of the clip drains them.
-    frame = _function(play, "replay_frame")
-    assert "for (int got = 0; !got;)" in frame and "(!len && !got)" in frame
-    # 1920x1080 4:2:0 straight into the NV12 surface: no 640x360 ARGB round trip for MP4.
-    assert "play_to_nv12(v->data, v->stride, 1920, 1080, nv12" in frame
-    assert "mjd_clamp8" not in frame and "canvas[" not in frame
-    assert "vst2q_u8" in _function(play, "play_uv_row")
-    # The loop draws only pictures that are on time and leaves AVI on its 640x360 path.
-    loop = disp[disp.index("        if (playing) {"):disp.index("channel_follow(&ic, shm->freq_mhz")]
-    pace = loop.index("replay_pace(now, &next_frame, replay_period, &replay_dropped)")
-    assert pace < loop.index("replay_frame(&player, show,") < loop.index("if (!show) continue;")
-    assert "if (got == 1) render_nv12(work_canvas" in loop
-    assert loop.index('ui_banner(&ui, "Playing a clip') < loop.index("replay_frame(")
-    assert "usleep(5000); continue;" not in loop
-    assert "replay_dropped = replay_period = 0;" in _function(_source("n3_dvr.h"), "dvr_collect")
+def test_half_the_lines_sit_where_the_whole_frame_has_them(tmp_path: Path) -> None:
+    """Behind, the recorder takes a frame's even lines as a field: the picture must not move up or down."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    (tmp_path / "half.c").write_text(HALF, encoding="utf-8")
+    subprocess.run([compiler, "-O2", "-I", str(SDR), str(tmp_path / "half.c"), "-o", str(tmp_path / "half.exe")],
+                   check=True, timeout=60)
+    run = subprocess.run([str(tmp_path / "half.exe")], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout
+
+
+def test_recorder_threads_share_the_rows_and_report() -> None:
+    """The owner's clip lost 16 % of its pictures, all while whole frames (Low Latency off) were recorded."""
+    avc = _source("n3_avc.h")
+    render, run = _function(avc, "avc_render"), _function(avc, "avc_run")
+    # no picture waits for the fixed share of the helper with the least CPU time (test_tail_workers.py: same bytes)
+    assert "render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, !cap.raws.whole);" in render
+    assert 'cap.raws.whole = access(DVR_DIR "no_avc_light", F_OK) == 0;' in run
+    assert run.index("avc_log(now, submitted);") < run.index("avc_raw_head(&cap.raws)")
+    line = _function(avc, "avc_log")
+    for field in ("taken=", "submitted=", "written=", "lost=", "full=", "late=", "half=", "queue=", "scale_us=", "cpu=",
+                  "enc_wait_ms=", "write_max_us="):
+        assert field in line, field
+    # Before DJI's programs (nice 8 lost a fifth of the pictures), behind the live picture's helpers, never real time, never core 0.
+    assert "SCHED_FIFO" not in avc and "if (setpriority(PRIO_PROCESS, 0, -4))\n        fprintf(" in run
+    assert int(re.search(r"#define RENDER_HELPER_NICE \(?(-\d+)", _source("n3_analog_disp.c"))[1]) < -4 and "for (int i = 1; i <= 3; ++i)" in run

@@ -5,14 +5,12 @@ ODJI_DIR/no_<name> at start, or for the session with analog.cmd set-<name> 0 (th
 set-chroma-smooth / set-weak-adapt).
 
 The decoder library itself is unchanged by them: its cvbs_cfg_t fields stay 0 unless a caller sets them (and are
-ignored without the ext magic), and with both off its output stays byte-identical to main, apart from the noisy
-cases the v0.6.2 despiker moved on purpose (V062_DESPIKER_CASES) and the NTSC strip cut (NTSC_STRIP_CASES). The identity itself is the
-golden-hash check in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in test_analog_native.py). This file checks
-the wiring and, when the main ref is there, rebuilds main's decoder and compares hashes. Offline checks only."""
+ignored without the ext magic). That the picture stays the same with both off is checked against the stored tables
+GOLDEN and GOLDEN_OLD in sdr/cvbs/test_cvbs_quality.c (suite cvbs_quality in test_analog_native.py). This file checks
+the wiring. Offline checks only."""
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -119,12 +117,13 @@ int main(void)
     assert out == want
 
 
-def test_menu_defaults_match_the_receiver() -> None:
-    """The menu matches the receiver defaults (weak_adapt on, chroma_smooth off), and sends them at start only when
-    the saved choice differs from the default."""
-    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 0" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
+def test_menu_defaults_reach_the_receiver() -> None:
+    """The receiver starts with weak_adapt on and chroma_smooth off. The renderer sends at its start what differs from
+    that: Chroma smooth, on by default in the menu since 2026-12-27, always unless it was turned off."""
+    assert "static int g_chroma_smooth = 0;" in DAEMON and "static int g_weak_adapt    = 1;" in DAEMON
+    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 1" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
     tuning = _function(DISP, "send_picture_tuning")
-    assert "if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)" in tuning
+    assert "if (ic->chroma_smooth)" in tuning
     assert "if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)" in tuning
     setting = _function(DISP, "apply_setting")
     for kind, field, cmd in (("SET_CHROMA_SMOOTH", "chroma_smooth", "set-chroma-smooth"),
@@ -147,7 +146,7 @@ def test_raw_decoder_defaults_stay_off() -> None:
 def test_decoder_config_gets_the_flags_as_0_or_1() -> None:
     cfg = _function(DAEMON, "demod_ensure_config")
     assert "c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);" in cfg
-    assert "c.chroma_smooth = !low_latency && g_chroma_smooth;" in cfg    # Low Latency Mode forces it off
+    assert "c.chroma_smooth = g_chroma_smooth;" in cfg
     assert cfg.index("c.ext_magic") < cfg.index("c.weak_adapt")
 
 
@@ -163,80 +162,3 @@ def test_closed_library_sources_do_not_include_the_decoder() -> None:
                 "device/video0-rx/n3_video0_rx.c", "host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp"):
         text = (REPO / rel).read_text(encoding="utf-8", errors="replace")
         assert not re.search(r'#\s*include\s*"[^"]*(sdr/|cvbs|s2_|atan2_)', text), rel
-
-
-def _git(*args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", *args], cwd=REPO, capture_output=True, timeout=30)
-
-
-def test_default_output_hashes_match_main(tmp_path: Path) -> None:
-    """Build the bench against main's decoder sources and against this tree: the 'hash' lines must be equal."""
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if not compiler or not shutil.which("git"):
-        pytest.skip("Host C compiler or git unavailable")
-    assert compiler
-    if _git("rev-parse", "--verify", "--quiet", "main^{commit}").returncode:
-        pytest.skip("No main ref in this checkout")
-    main_dir = tmp_path / "main"
-    main_dir.mkdir()
-    names = ("cvbs.c", "cvbs_sync.c", "cvbs_line.c", "cvbs_field.c", "cvbs_yuv.c", "cvbs.h", "cvbs_int.h",
-             "cvbs_math.h", "cvbs_render.inc", "cvbs_std.h", "cvbs_yuv_neon.h", "channel.h", "test_cvbs.c")
-    for name in names:
-        blob = _git("show", f"main:device/analog-sdr/sdr/cvbs/{name}")
-        if blob.returncode:
-            pytest.skip(f"main has no {name}")
-        (main_dir / name).write_bytes(blob.stdout)
-    sdr = tmp_path / "sdr"  # test_cvbs.c includes ../video_lock.h
-    sdr.mkdir()
-    shutil.copy(ROOT / "sdr" / "video_lock.h", sdr / "video_lock.h")
-    shutil.move(str(main_dir), str(sdr / "cvbs"))
-    main_cvbs = sdr / "cvbs"
-    for name in ("test_cvbs_quality.c", "test_neon_shim.h"):
-        shutil.copy(CVBS / name, main_cvbs / name)
-    extra = os.environ.get("N3_TEST_CFLAGS", "").split()
-    inc = ["-I", str(ROOT.parent / "pc-display" / "include")]
-    outs = []
-    for tag, d in (("main", main_cvbs), ("tree", CVBS)):
-        exe = tmp_path / f"q_{tag}.exe"
-        srcs = [str(d / n) for n in ("test_cvbs_quality.c", "cvbs.c", "cvbs_sync.c", "cvbs_line.c", "cvbs_field.c", "cvbs_yuv.c")]
-        subprocess.run([compiler, "-O3", *extra, *inc, *srcs, "-lm", "-o", str(exe)], check=True, timeout=120)
-        run = subprocess.run([str(exe), "hash"], cwd=tmp_path, capture_output=True, check=True,
-                             timeout=300 if extra else 120)
-        outs.append([ln for ln in run.stdout.decode().splitlines() if ln.startswith("hash case")])
-    main_h, tree_h = _hashes(outs[0]), _hashes(outs[1])
-    assert main_h and sorted(main_h) == sorted(tree_h)
-    assert not any("garbage" in ln for ln in outs[1])
-    # Every case matches the stored v0.6.2 table, the one the cvbs_quality suite enforces in-binary
-    assert tree_h == _stored_golden()
-    # and stays byte-identical to main, except the noisy cases the v0.6.2 despiker moved on purpose and the NTSC
-    # cases (empty once main has both)
-    moved = {i for i in tree_h if tree_h[i] != main_h[i]}
-    allowed = V062_DESPIKER_CASES | NTSC_STRIP_CASES
-    assert moved <= allowed, sorted(moved - allowed)
-
-
-# Noisy cases whose output the v0.6.2 despiker (DSP_MIN 0.14f, DSP_RUN 4, cvbs_int.h) changed, as listed at GOLDEN[]
-# in test_cvbs_quality.c. The quiet PAL cases 1/7 must still equal main's decoder byte for byte; the hash
-# fixture keeps sat_pct 60, and the lone burst outlier rule flags no line in any case.
-V062_DESPIKER_CASES = {2, 3, 4, 5, 8, 9}
-# NTSC: the field is cut 64/64/64/48 and the line grid is refitted after each strip, which moves the rounding.
-NTSC_STRIP_CASES = {0, 2, 4, 6, 8, 10}
-
-
-def _hashes(lines: list[str]) -> dict[int, tuple[int, int]]:
-    out = {}
-    for ln in lines:
-        m = re.match(r"hash case\s+(\d+): ([0-9a-f]{16})\s+(\d+) fields", ln)
-        assert m, ln
-        out[int(m[1])] = (int(m[2], 16), int(m[3]))
-    return out
-
-
-def _stored_golden() -> dict[int, tuple[int, int]]:
-    src = (CVBS / "test_cvbs_quality.c").read_text(encoding="utf-8")
-    h = re.search(r"static const uint64_t GOLDEN\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
-    f = re.search(r"static const int GOLDEN_FIELDS\[NHCASE\] = \{(.*?)\};", src, re.S)[1]
-    hs = [int(v, 16) for v in re.findall(r"0x([0-9a-f]+)ull", h)]
-    fs = [int(v) for v in re.findall(r"\d+", f)]
-    assert len(hs) == len(fs) == 11
-    return {i: (hs[i], fs[i]) for i in range(len(hs))}

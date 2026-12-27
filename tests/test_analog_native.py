@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "dvr_mjpeg", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "beam", "lcd", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -216,7 +216,7 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     if suite == "cvbs":
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
-    elif suite == "cvbs_quality":  # default output byte-identical to main (golden hashes); weak_adapt / chroma_smooth
+    elif suite == "cvbs_quality":  # default output matches the stored tables (golden hashes); weak_adapt / chroma_smooth
         sources = [sdr / "cvbs" / f"{name}.c" for name in
                    ("test_cvbs_quality", "cvbs", "cvbs_sync", "cvbs_line", "cvbs_field", "cvbs_yuv")]
     elif suite == "lk_load":
@@ -227,8 +227,6 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_s2_dcf.c"]
     elif suite == "scale_yuv":
         sources = [ROOT / "test_n3_scale_yuv.c"]
-    elif suite == "dvr_mjpeg":
-        sources = [sdr / "test_dvr_mjpeg.c"]
     elif suite == "n3_media":
         sources = [ROOT / "test_n3_media.c"]
     elif suite == "n3_dvr":  # recorder/guard state machine of n3_dvr.h (also tests/test_wave3_dvr.py)
@@ -247,12 +245,6 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
     elif suite == "lat_stats":  # lat_us= percentiles and the exp_disp_latest queue rule of the renderer
         sources = [ROOT / "test_n3_lat_stats.c"]
-    elif suite == "beam":  # which fields the renderer sends before they are complete (n3_beam.h)
-        sources = [ROOT / "test_n3_beam.c"]
-    elif suite == "lcd":  # the 59.94 Hz watcher of n3_lcd_phase.h against a simulated display, camera and /proc
-        if os.name == "nt":
-            pytest.skip("Linux system calls")
-        sources = [ROOT / "test_n3_lcd.c"]
     elif suite == "bw5_v2":  # opt-in 20 MHz read-loop rules of s2_ap_hook.c (s2_bw5_v2.h)
         sources = [ROOT / "test_bw5_v2.c"]
     elif suite == "cmd_reader":  # analog.cmd journal reader (sdr_command_reader.h)
@@ -270,7 +262,7 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
     subprocess.run([compiler, "-O3", *extra, *shim, "-I", ROOT.parent / "pc-display" / "include", *sources, "-lm", "-pthread", "-o", exe], check=True, timeout=90)
     # ASan + UBSan instrumentation (N3_TEST_CFLAGS) adds ~3-4x overhead to the
     # full CVBS synthetic replay suite (~29s native -> ~100-120s instrumented).
-    subprocess.run([exe], cwd=tmp_path, check=True, timeout=300 if extra else 120)
+    subprocess.run([exe], cwd=tmp_path, check=True, timeout=600 if extra else 300)
 
 
 

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* s2_bw5_v2.h - opt-in read-loop rules for the 20 MHz ring (bw=5, 30.72 MSPS, one antenna) of s2_ap_hook.c.
+/* s2_bw5_v2.h - read-loop rules for the 20 MHz rings (bw=5, 30.72 MSPS x 8 B a slot) of s2_ap_hook.c: one antenna
+ * or the i8x4 slots of DUAL and QUAD, on the 2.30 ms ring (0x8a000) or the 3.00 ms ring of the 4-chain layout (0xb4000).
  *
- * Off unless the daemon sets FM flag BW5V2_FM_FLAG in a3 of CMD_IQ_FIELD_FM, which it does only for a hook that
- * reports ODJI_CAP_BW5_V2 and only with /data/local/tmp/odji/exp_bw5_v2 (or analog.cmd set-bw5-v2 1). Without
- * the flag the hook runs the shipped loop unchanged.
+ * On when the daemon sets FM flag BW5V2_FM_FLAG in a3 of CMD_IQ_FIELD_FM: by default for every hook that reports
+ * ODJI_CAP_BW5_V2. Opt out with the file /data/local/tmp/odji/no_bw5_v2 or analog.cmd set-bw5-v2 0.
  *
  * Why (tools/overnight/sim_bw5_ring.py, docs/overnight/2026-12-20-analog-limits-report.md):
  * at x2 the reader is always caught up (jobs of ~512 outputs, CP at ~63 %), and the shipped 25-tick yield
@@ -16,16 +16,18 @@
  *     for a backlog of at most BW5V2_YIELD_LOW; at BW5V2_YIELD_EVERY it is due whatever the backlog (the AP soft
  *     watchdog needs it, s2_ap_hook.c), after a guard snap down to BW5V2_YIELD_LOW if the backlog is above
  *     bw5v2_yield_guard(). The gap between two yields never exceeds that of the shipped loop.
- *  2. Snap later. With no sleep above the low backlog, the snap threshold only has to keep one tick of drain
- *     margin: ring_snap_short_v2() = ring - 2 chunks - 1/2 tick (311,296 B, 1.267 ms for 0x8a000), which leaves
- *     ring - threshold = 1.033 ms before the writer can reach the oldest unread byte while the reader drains,
- *     and (threshold - BW5V2_YIELD_LOW - 1 tick) = 200 us of wake latency after a yield.
+ *  2. Snap later. No sleep starts above the guard, so the threshold only has to keep the time in which the reader
+ *     cannot move: the CP job in flight and the fit of the next one, one chunk each. ring_snap_short_v2() =
+ *     ring - 2 chunks (434,176 B, 1.77 ms for 0x8a000; 606,208 B, 2.47 ms for 0xb4000) leaves 0.53 ms before the
+ *     writer reaches the oldest unread byte, and 0.70 ms of wake latency after a yield. The threshold before it
+ *     (1/2 tick lower) cut about ten blocks a second out of a noise-only signal, where the DC fit takes 38 of the
+ *     40.6 cycles an output has. The price is up to 0.5 ms more backlog, only while the reader is behind.
  *  3. Measure the rate again after a cold arm that gave no rate class (antenna change, docs section 34.7): up to
  *     BW5V2_PROBES probes of 3 ms before 0xe0000006.
  *  4. The 512-word gain template sweep runs in BW5V2_SWEEP_STEP-word pieces inside the request, each on a low
  *     backlog, instead of in one piece before the warm resume, where it added to the start lag.
- *  5. After a wait for a free TX slot (whole ticks), poll and snap again before reading: the ring holds 2.30 ms,
- *     so one tick on top of a backlog at the threshold is within ~30 us of a lap and two ticks lap silently.
+ *  5. A wait for a free TX slot sleeps one tick at a time through the forced yield of rule 1 (guard snap, sleep,
+ *     poll): one tick on top of a backlog at the threshold, or two ticks in a row, would lap the ring silently.
  */
 #ifndef S2_BW5_V2_H
 #define S2_BW5_V2_H
@@ -44,7 +46,7 @@
 /* Snap threshold of the short ring under rule 2. */
 static inline uint32_t ring_snap_short_v2(uint32_t ring_len)
 {
-    return ring_len - 2u * (RING_SHORT_CHUNK << 4) - (BW5V2_TICK_B >> 1);
+    return ring_len - 2u * (RING_SHORT_CHUNK << 4);
 }
 
 /* Highest backlog at which a forced 1-tick sleep keeps two chunks of margin to the writer. */

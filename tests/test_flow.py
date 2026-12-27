@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +15,7 @@ from openn3display.compat import CompatibilityResult
 from openn3display.flow import Live, Model
 from openn3display.install import Goggles, Outcome, steps
 from openn3display.stream_checks import ANALOG_IS_ON, CHECKS
+from openn3display.update import version_key
 
 
 def goggles(data: Any = "same", menu: Any = "same", persist: Any = "on", battery: int | None = 78, version: str = "",
@@ -61,6 +63,55 @@ def test_new_goggles_get_install_and_old_ones_get_update() -> None:
     offer = flow.offer(model(OLD))
     assert offer is not None and offer.title == f"Update to {__version__}" and "0.3.3" in offer.sub
     assert offer.button == ("Update now", "install")
+
+
+def test_every_release_says_what_is_new() -> None:
+    """The list written for 0.4.0 was still shown in 0.6.3. A new version needs its own entry, or () for nothing to say."""
+    assert next(iter(flow.WHATS_NEW)) == __version__
+    keys = [version_key(v) for v in flow.WHATS_NEW]
+    assert keys == sorted(keys, reverse=True)
+
+
+def test_an_update_lists_only_what_the_goggles_do_not_have_yet() -> None:
+    def points(version: str) -> tuple[str, ...]:
+        offer = flow.offer(model(goggles("older", "older", version=version)))
+        assert offer is not None
+        return offer.points
+
+    news = {"0.3": ("c1", "c2"), "0.2.1": (), "0.2": ("b1", "b2"), "0.1": ("a1",)}
+    with patch.object(flow, "WHATS_NEW", news):
+        assert points("0.2.1") == points("0.2") == ("c1", "c2")
+        assert points("0.3rc1") == ("c1", "c2")  # a prerelease comes before its release
+        assert points("0.1") == ("c1", "c2", "b1", "b2")
+        assert points("0.0.9") == points("") == ("c1", "c2", "b1", "b2")  # the newest four; "" is an old install
+    assert points(__version__) == ()  # other files of the same version: nothing new to promise
+
+
+def test_the_card_says_when_the_goggles_settings_start_fresh() -> None:
+    """The first update after 0.6.3 drops what the goggles had saved (conf_start_fresh). Later updates keep it."""
+    assert flow.LAST_WITH_OLD_SETTINGS == "0.6.3"
+    with patch.object(flow, "LAST_WITH_OLD_SETTINGS", "0.3.3"):
+        for how in ("older", "damaged"):
+            for version, fresh in (("", True), ("0.2.1", True), ("0.3.3", True), ("0.3.4", False), ("0.6.2", False)):
+                offer = flow.offer(model(goggles(how, how, version=version)))
+                assert offer is not None and "recordings" in offer.note
+                assert ("start fresh" in offer.note, "Keeps your channel" in offer.note) == (fresh, not fresh), version
+    assert "kept" not in flow._done_view(model(OLD)).sub  # true after every update
+
+
+def test_without_the_goggles_menu_the_strip_says_it() -> None:
+    """With the files for use with this PC only, the next start replaces them and there is no update card."""
+    with patch.object(flow, "LAST_WITH_OLD_SETTINGS", "0.3.3"):
+        for data, version, fresh in (("older", "", True), ("older", "0.3.3", True), ("older", "0.3.4", False),
+                                     ("same", "0.3.3", False)):
+            m = model(goggles(data, "none", "off", version=version))
+            strip = flow.version_strip(m)
+            assert flow.offer(m) is None and strip is not None
+            assert ("start fresh" in strip.text) == fresh, (data, version)
+            assert [a for _t, a in strip.buttons] == ["review", "uninstall"]
+    m = model(goggles())
+    m.app_updated = True
+    assert "The app's settings were kept" in flow.update_banner(m).text
 
 
 def test_same_version_offers_no_update() -> None:

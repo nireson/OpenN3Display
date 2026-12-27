@@ -64,13 +64,6 @@ dcf.update k2/n2/ws2/long f0a58a4fd2b971ca -106496
 dcf.update2 k2/n2/ws2/long ab35e61c58517eb3 -106496
 dcf.update k2/n2/ws2/lean 8a064238a3c3a262 -116288
 dcf.update2 k2/n2/ws2/lean 07e1a3a48f8ec0f3 -116288
-mjpeg pic0 589e5877196d8140 9805
-mjpeg pic1 ab071a520a142ca9 140302
-mjpeg pic2 0cf8301d112c5be8 4577
-mjpeg pic3 2ca02e73132a7937 1583
-avi header b371dc42882dc3cb 240
-avi grid 51f6b73f467d7239 2393
-avi chunks 37f5bcf4b95fb99a 429706
 dec.field ntsc/s0/cnr0/ship daaf89d7e988c64a 16
 dec.native ntsc/s0/cnr0/ship 757af348e5ebc89a 16
 dec.canvas ntsc/s0/cnr0/ship bad30b305b2ce0eb 16

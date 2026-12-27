@@ -58,15 +58,29 @@ def test_corners_fall_back_to_one_line_in_4_3(tmp_path: Path) -> None:
 
 def test_settings_rows_in_order() -> None:
     define = _function(_source("mod_n3_menu.c"), "hook_define_menu")
-    titles = ["Start Analog", "Band", "Channel", "Before you fly", "Picture shape", "Recording",
+    titles = ["Start Analog", "Band", "Channel", "Before you fly", "Picture shape",
               "Status line", "Test picture"]
     at = [define.index(f'"{t}"') for t in titles]
-    assert at == sorted(at)
+    assert at == sorted(at) and "Recording" not in define
+
+
+def test_old_settings_go_before_anything_reads_them() -> None:
+    menu, disp = _source("mod_n3_menu.c"), _source("n3_analog_disp.c")
+    init = _function(menu, "mod_n3_menu_init")
+    assert init.index('"dji_glasses"') < init.index("check_crash_guard()") < init.index("settings_ready();") < init.index("load_choice();")
+    # A choice made on DJI's pages must not land in a file that the next start drops.
+    for setter, write in (("set_shape", "conf_set_int("), ("set_status", "conf_set_int("), ("save_choice", "open(")):
+        body = _function(menu, setter)
+        assert body.index("settings_ready();") < body.index(write), setter
+    load = _function(disp, "load_and_apply_analog_conf")
+    assert load.index("conf_start_fresh(ANALOG_CONF_PATH, CHOICE_CONF_PATH, ANALOG_CONF_VERSION)") < load.index("fopen(")
+    assert 'conf_get_int(PATH_ANALOG_CONF, "aspect169", CONF_ASPECT169_DEFAULT)' in menu
+    assert "ic->aspect_16_9 = CONF_ASPECT169_DEFAULT;" in _function(disp, "input_init")
 
 
 def test_settings_write_one_conf_key_each() -> None:
     src = _source("mod_n3_menu.c")
-    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "dvr_mode", "osd"]
+    assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "osd"]
     assert '#define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"' in src
     for forbidden in ("fopen(", "fscanf(", "fprintf("):
         assert forbidden not in _source("n3_conf.h")
@@ -151,24 +165,21 @@ def test_settings_send_what_the_old_menu_sent() -> None:
     disp = _source("n3_analog_disp.c")
     setting = _function(disp, "apply_setting")
     assert set(re.findall(r'"(set-[^"]+)\\n"', setting)) == {
-        "set-standard %d", "set-vmode fast", "set-vmode quality", "set-preset %d", "set-auto-level %d",
+        "set-standard %d", "set-vmode fast", "set-vmode quality", "set-auto-level %d",
         "set-ntsc-vflip %d", "set-aspect 16:9", "set-aspect 4:3", "set-sat %d",
         # Phase 1B picture tuning (levels neutral, Streak and Mono comb filter on, until changed in the menu)
         "set-brightness %d", "set-contrast %d", "set-gamma %d", "set-sharpness %d", "set-despike %d",
         "set-mono-comb %d",
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
-        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d",
-        # Low Latency Mode
-        "set-low-latency 0", "set-low-latency 1"}
+        "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
-    assert re.search(r"if \(!worker && !avi_active\) dvr_mode = ", setting)
-    for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
-                 "SET_DECODER", "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
+    for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE",
+                 "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",
                  "SET_WEAK_ADAPT"):
         assert f"case {kind}:" in setting, kind
     action = _function(disp, "run_action")
-    assert r'"search common\n"' in action and "record_control(ic, !worker && !avi_active, dvr_mode)" in action
+    assert r'"search common\n"' in action and "record_control(ic, !worker);" in action
     assert r'"set-mode analog band %c ch %c freq %u\n"' in _function(disp, "send_tune")
 
 
@@ -179,7 +190,6 @@ def test_no_key_tunes_or_leaves_by_accident() -> None:
     assert "(now - ic->back_down_us) >= 1200000ULL" in poll
     assert "menu_stick(&ic->menu, guard_on && ic->fds[3] >= 0, now);" in poll
     # A key during a clip ends it and does nothing else.
-    assert poll.index("if (playing && ev.value == 1)") < poll.index("menu_key(")
     # Nothing is drawn before the live picture, so nothing may act there either.
     assert poll.index("if (!ic->live)") < poll.index("run_action(")
 
@@ -209,15 +219,6 @@ def test_nothing_is_changed_during_a_scan() -> None:
     assert "ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;" in disp
 
 
-def test_receiver_strip_is_hidden_while_it_records() -> None:
-    """The strip holds the receiver's own red time; the HUD shows it already."""
-    disp = _source("n3_analog_disp.c")
-    assert "const uint32_t *strip = (shm->hud_meta & (1u << 10)) ? NULL : shm->ovl;" in disp
-    live = disp[disp.index("const uint32_t *strip"):]
-    live = live[:live.index("rc = disp_push(")]
-    assert live.count("shm->ovl") == 1
-
-
 def test_menu_tune_says_now_on_unless_a_red_notice_shows() -> None:
     run = _function(_source("n3_analog_disp.c"), "run_action")
     tune = run[run.index("case ACT_TUNE:"):run.index("case ACT_SCAN:")]
@@ -240,8 +241,8 @@ def test_battery_is_unknown_until_the_first_read() -> None:
 def test_screen_takes_the_new_readings() -> None:
     now = _function(_source("n3_analog_disp.c"), "ui_now")
     for part in ("read.goggles_pct", "read.ant_active", "read.wide_radio", "hud_trend_step(", "hud_left_shown(",
-                 "menu_ant_label(", "clip_window(", "scan_hit_bits(", ".tall", ".picture_adjusted",
-                 ".filters_on", ".trying", ".clip_name", ".left_shown"):
+                 "menu_ant_label(", "scan_hit_bits(", ".tall", ".picture_adjusted",
+                 ".filters_on", ".trying", ".left_shown"):
         assert part in now, part
     # the trend compares readings of one picture: none, and no history, while there is none
     assert "ic->trend.n = 0" in now and "picture ? hud_trend_step(" in now
@@ -252,9 +253,9 @@ def test_menu_and_hud_are_drawn_at_display_resolution_on_every_path() -> None:
     disp = _source("n3_analog_disp.c")
     live = disp[disp.index("static ui_list ui;"):]
     assert "draw_osd_banner(" not in disp and "draw_text(" not in disp
-    assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 5  # test picture, start-up, clip, no picture, live
+    assert len(re.findall(r"ui_(?:draw|banner)\(&ui", live)) == 4  # test picture, start-up, no picture, live
     calls = re.findall(r"render_nv12\(([^;]*)\);", live)
-    assert len(calls) == 7 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui }" in live
+    assert len(calls) == 6 and all(", &ui, ion_va[" in call for call in calls) and ".ui = &ui" in live
     assert "ui_compose(out, y, chroma, overlay->ui);" in _function(disp, "compose_live_row")
 
 
@@ -296,14 +297,20 @@ def test_timing_line_reports_the_slowest_frame() -> None:
     src = _source("n3_analog_disp.c")
     assert "blit_max_us=%u work_max_us=%u" in src
     # Each window starts again from zero, like the means.
-    assert src.count("blit_max = work_max = 0") == 3
+    assert src.count("blit_max = work_max = 0") == 1
 
 
 def test_picture_tile_counts_the_video_system() -> None:
     """Review, 2026-12-20: NTSC or PAL picked on the Picture page still read "As it comes"."""
     now = _function(_source("n3_analog_disp.c"), "ui_now")
     adjusted = now[now.index(".picture_adjusted ="):]
-    assert "ic->std_mode" in adjusted[:adjusted.index(",\n")]
+    adjusted = adjusted[:adjusted.index(",\n")]
+    # Colour, Auto level and NTSC V-sign are on that page since 2026-12-27; their defaults are not a change.
+    for part in ("ic->std_mode", "ic->saturation != 100", "ic->auto_level != MENU_AUTO_LEVEL_DEFAULT", "!ic->vsign_pos"):
+        assert part in adjusted, part
+    start = _source("n3_analog_disp.c")
+    for default in ("ic->saturation = 100;", "ic->auto_level = MENU_AUTO_LEVEL_DEFAULT;", "ic->vsign_pos = 1;"):
+        assert default in start, default
 
 
 def test_drawing_header_has_no_unused_constants() -> None:

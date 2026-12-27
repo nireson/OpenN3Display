@@ -11,6 +11,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
+#ifndef SPAWN_ACTIONS /* n3_log_pipe.h: where the new process writes its log */
+#define SPAWN_ACTIONS NULL
+#endif
 typedef struct { pid_t pid; int error; uint64_t last; } buzzer_state;
 
 /* interval: time between beeps, 0 for none (batt_alarm_interval_us). */
@@ -24,7 +27,7 @@ static void buzzer_step(buzzer_state *b, uint64_t interval, uint64_t now)
     if (!interval || b->pid || (b->last && now - b->last < interval)) return;
     extern char **environ;
     char *args[] = { "/system/bin/test_buzzer", "-c", "2500", "30", "240", NULL };
-    const int err = posix_spawn(&b->pid, args[0], NULL, NULL, args, environ);
+    const int err = posix_spawn(&b->pid, args[0], SPAWN_ACTIONS, NULL, args, environ);
     if (err) {
         b->pid = 0;
         if (!b->error) fprintf(stderr, "Battery buzzer start failed: %s\n", strerror(err));

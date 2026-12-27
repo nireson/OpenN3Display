@@ -82,7 +82,7 @@ def test_opt_out_file_masks_the_cap_at_every_connect() -> None:
     assert a < probe.index("if ((g_hook_caps & ODJI_CAP_IQ_MRC) && path_exists(PATH_NO_IQ_MRC)) {") \
         < probe.index("g_hook_caps &= ~ODJI_CAP_IQ_MRC;")
     # nothing else reads the file: everything goes through the masked cap
-    assert DAEMON.count("PATH_NO_IQ_MRC") == 3
+    assert DAEMON.count("path_exists(PATH_NO_IQ_MRC)") == 1
 
 
 ANT = r'''
@@ -90,15 +90,18 @@ ANT = r'''
 typedef unsigned int u32;
 #define ODJI_CAP_QUAD   (1u << 5)
 #define ODJI_CAP_IQ_MRC (1u << 6)
+#define ODJI_CAP_MRC4_30M (1u << 8)
 static int g_dual_fallback, g_video_mode, g_quad_pa_fallback;
-static u32 g_rf_bw, g_hook_caps, g_cp_ready;
+static u32 g_rf_bw, g_hook_caps, g_cp_ready, g_bw5_multi, g_tune_quad4r;
 '''
+TWO_CHAINS = "static int ant_iq_on(void) { return 0; }\n"      # DUAL and one antenna on their own paths
 
 
-def test_quad_and_dual_never_run_at_20_mhz(tmp_path: Path) -> None:
-    """20 MHz is always one antenna (AUTO): QUAD i8x4 at 30.72 MSPS is 491.52 MB/s and laps the 2.3 ms ring."""
+def test_quad_and_dual_do_not_run_at_20_mhz_by_default(tmp_path: Path) -> None:
+    """20 MHz is one antenna (AUTO) with every hook that cannot combine there, and with no_bw5_multi
+    (test_bw20_antennas.py has the rest)."""
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
-    use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n") + "\n}\n"
+    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n" + TWO_CHAINS
     out = _run(tmp_path, ANT + defines + "\n" + use + r'''
 int main(void)
 {
@@ -131,9 +134,9 @@ def test_stream_request_asks_for_iq_for_quad_and_for_20_mhz() -> None:
     # 10 MHz QUAD (coherent MRC) and 20 MHz one antenna (pair average); never a diversity probe, never B/W FAST
     # (20 MHz only from a hook that reports ODJI_CAP_IQ_PAIR: an older one refuses it and costs a radio reset)
     assert ("if (!is_probe && cp_on && cur_vmode != 1 &&\n"
-            "                (sel_ant == ANT_QUAD || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&\n"
+            "                (sel_ant == ANT_QUAD || drop || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&\n"
             "                (g_hook_caps & ODJI_CAP_IQ_MRC))\n"
-            "                fm_flags |= FM_FLG_IQ_OUT;") in loop
+            "                fm_flags |= FM_FLG_IQ_OUT | (drop << FM_FLG_DROP_SHIFT);") in loop
     assert "const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;" in loop
     # the pipelined request and the one sent compare equal: both carry the I/Q byte count
     assert "struct odji_req want = { ODJI_MAGIC, CMD_IQ_FIELD_FM, req_bytes, asel, gain_word(), fm_flags };" in DAEMON
@@ -217,6 +220,35 @@ int main(void)
         push_split(iq, 2u * N, b, t & 1);
         splits_ok &= (g_out_n == na);
         for (u32 k = 0; k < na; k++) splits_ok &= (a[k] == b[k]);
+    }
+    /* Exercise every alignment relative to the window probe. Hold the
+       trailing part of a split run until it reaches the 32-sample cutoff. */
+    for (u32 start = 32; start < 64; start++) {
+        for (u32 len = 31; len <= 33; len++) {
+            for (u32 k = 0; k < 128; k++) {
+                const int marker = k >= start && k < start + len;
+                iq[2*k] = marker ? 0x7f : 60;
+                iq[2*k+1] = marker ? 0x80 : 0;
+            }
+            g_iq_restart = 1; g_out = a; g_out_n = 0;
+            bb_ring_push(iq, 256);
+            if (g_out_n != 128) abort();
+            if (len < 32) {
+                n3_iq_demod_reset(&g_iq_dem);
+                n3_iq_demod_block(&g_iq_dem, (const s8 *)iq, (s8 *)fresh, 128);
+                for (u32 k = 0; k < 128; k++) if (fresh[k] != a[k]) abort();
+            } else {
+                for (u32 k = 0; k < len; k++)
+                    if (a[start+k] != (k & 1u ? 0x80 : 0x7f)) abort();
+            }
+            for (u32 split = 2*start; split <= 2*(start+len); split++) {
+                g_iq_restart = 1; g_out = b; g_out_n = 0;
+                bb_ring_push(iq, split);
+                bb_ring_push(iq + split, 256 - split);
+                if (g_out_n != 128) abort();
+                for (u32 k = 0; k < 128; k++) if (a[k] != b[k]) abort();
+            }
+        }
     }
     printf("%u %d %d %d %ld %d %u\n", na, marks_ok, sig_ok, restart_ok, s / 8000, splits_ok, click_diff / 20u);
     return 0;
@@ -310,7 +342,7 @@ int main(void)
 {
     static uint32_t w[2048 * 2];   /* 8 B a slot */
     for (unsigned k = 0; k < 2048u * 2u; k++) w[k] = 0x10203040u * (k + 1u);
-    const uint32_t dc[4] = { 0, 0, 0, 0 };
+    uint32_t dc[8] = { 0, 0, 0, 0 };   /* the DC words, then the weights */
     unsigned seq[12];
     for (int i = 0; i < 12; i++) {   /* chunk 0 unseeded, chunk 6 a cold seed */
         mrc4_iq_weights(w, 2048u, dc, i == 6);
@@ -396,7 +428,7 @@ def test_ap_hook_probes_the_ring_rate_for_10_mhz_quad_too() -> None:
     assert "} while ((v2_req || quad_mrc) && bw5v2_probe_again(cls, ++done));" in gate
     # 30.72 MSPS only at bw=5, and one refusal path that stops the DMA and the seize suppress first
     assert "x2 = (cls == 2u) ? 1 : 0;" in gate
-    assert "rate_bad = cls == 0u || (x2 && (!bw5 || !use_cp || dual_mrc || decim2_bw" in gate
+    assert "rate_bad = cls == 0u || x2 != iq5 ||" in gate
     refuse = gate[gate.index("if (rate_bad ||"):]
     assert (refuse.index("rxdfe_stop_dma(base);") < refuse.index("n3_set_seize_suppress(0);")
             < refuse.index("send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);") < refuse.index("return;"))
@@ -406,7 +438,7 @@ def test_ap_hook_rate_gate_decisions(tmp_path: Path) -> None:
     """The probe loop and the refusal expression, compiled verbatim from s2_ap_hook.c, on scripted readings."""
     gate = _cold_rate_gate()
     loop = _between(gate, "            uint32_t meas, cls, done = 0u;", "            g_diag[7] = meas;")
-    x2 = _between(gate, "            x2 = (cls == 2u) ? 1 : 0;", "\n        }\n")
+    x2 = _between(gate, "            const int iq5 = bw5 && iq_out;", "\n        }\n")
     rate = _between(_read("sdr/s2_rate.h"), "#define RATE_NOM_Q20", "/* 1/8 moving average")
     bw5v2 = _read("s2_bw5_v2.h")
     again = re.search(r"#define BW5V2_PROBES.*$", bw5v2, re.M)[0] + "\n" + \
@@ -418,12 +450,14 @@ def test_ap_hook_rate_gate_decisions(tmp_path: Path) -> None:
 ''' + rate + again + r'''
 static uint32_t g_bw5v2_diag[4], g_seq[3], g_n, g_caps;
 static uint32_t hook_caps(void) { return g_caps; }
+static int g_dup;
+static const volatile uint16_t *g_dup_at;
+static int quad_ring_dup(const volatile uint16_t *p) { g_dup_at = p; return g_dup; }
 static uint32_t iq_probe_rate(uint32_t b, uint32_t rb, uint32_t rl, uint32_t *w)
 { (void)b; (void)rb; (void)rl; (void)w; return g_seq[g_n < 2u ? g_n++ : (g_n++, 2u)]; }
 static void run(const char *name, int bw5, int quad_mrc, int v2_req, int iq_out, uint32_t m0, uint32_t m1, uint32_t m2)
 {
-    const uint32_t base = 0u, ring_base = 0u, ring_len = 0u;
-    const int use_cp = 1, dual_mrc = 0, decim2_bw = 0;
+    const uint32_t base = 0u, ring_base = 0u, ring_len = 0x1000u;
     uint32_t prev_wr = 0u;
     int x2 = 0, rate_bad = 0;
     g_seq[0] = m0; g_seq[1] = m1; g_seq[2] = m2; g_n = 0u; g_caps = ODJI_CAP_BW5;
@@ -441,10 +475,18 @@ int main(void)
     run("q10_half",     0, 1, 0, 0, 103244u, 103244u, 103244u);   /* 7.68 MSPS x 8 B: refused */
     run("q10_dead",     0, 1, 0, 1, 0u, 0u, 0u);            /* no flow: refused after three probes */
     run("q10_ramp",     0, 1, 0, 0, 0u, 103244u, 206489u);  /* still ramping: the third probe finds the rate */
-    run("q20_x2",       1, 1, 0, 0, 2u * N, 0u, 0u);        /* QUAD at 20 MHz: x2 (refused by the QUAD rule) */
+    run("q20_fm",       1, 1, 0, 0, 2u * N, 0u, 0u);        /* QUAD FM at 20 MHz: no such op, refused */
+    run("q20_iq",       1, 1, 0, 1, 2u * N, 0u, 0u);        /* mask 0x0f I/Q at 30.72 MSPS x 8 B: op 10 starts */
+    g_dup = 1;
+    run("q20_iq_dup",   1, 1, 0, 1, 2u * N, 0u, 0u);        /* the same byte rate, but every beat twice: refused */
+    run("q10_iq_dup",   0, 1, 0, 1, 206489u, 0u, 0u);       /* 10 MHz never asks for the repeat check */
+    g_dup = 0;
+    run("q20_iq_16b30", 1, 1, 0, 1, 4u * N, 4u * N, 4u * N); /* mixed path modes at 30.72 MSPS x 16 B: refused */
+    run("q20_iq15",     1, 1, 0, 1, N, 0u, 0u);             /* 15.36 MSPS at bw=5: no kernel for it, refused */
     run("one20_nov2",   1, 0, 0, 0, 0u, N, N);              /* single chain, no v2: one probe as before */
     run("one20_v2",     1, 0, 1, 0, 0u, 0u, 2u * N);        /* single chain, v2: re-probes as before */
     run("one20_15",     1, 0, 0, 0, N, 0u, 0u);             /* single chain FM, 20 MHz request at 15.36 MSPS */
+    run("one20_fm",     1, 0, 0, 0, 2u * N, 0u, 0u);        /* single chain FM at 30.72 MSPS: op 5 is gone, refused */
     run("one20_iq",     1, 0, 0, 1, 2u * N, 0u, 0u);        /* single chain I/Q at 30.72 MSPS: op 9 starts */
     run("one20_iq15",   1, 0, 0, 1, N, 0u, 0u);             /* single chain I/Q at 15.36 MSPS: no kernel, refused */
     run("one20_iq_v2",  1, 0, 1, 1, 0u, 0u, 2u * N);        /* I/Q with v2: re-probes, then starts */
@@ -457,19 +499,71 @@ int main(void)
     assert rows["q10_mixed"]  == rows["q10_mixed_iq"] == [2, 1, 1, 1, 0, 0]
     assert rows["q10_half"]   == rows["q10_dead"] == [0, 3, 0, 1, 2, 0]
     assert rows["q10_ramp"]   == [1, 3, 0, 0, 2, 1]
-    assert rows["q20_x2"]     == [2, 1, 1, 0, 0, 0]
+    assert rows["q20_fm"]     == [2, 1, 1, 1, 0, 0]
+    assert rows["q20_iq"]     == [2, 1, 1, 0, 0, 0]
+    assert rows["q20_iq_dup"] == [2, 1, 1, 1, 0, 0]
+    assert rows["q10_iq_dup"] == [1, 1, 0, 0, 0, 0]
+    assert rows["q20_iq_16b30"] == [0, 3, 0, 1, 2, 0]
+    assert rows["q20_iq15"]   == [1, 1, 0, 1, 0, 0]
+    assert rows["one20_fm"]   == [2, 1, 1, 1, 0, 0]
     assert rows["one20_nov2"] == [0, 1, 0, 1, 0, 0]
-    assert rows["one20_v2"]   == [2, 3, 1, 0, 2, 1]
+    assert rows["one20_v2"]   == [2, 3, 1, 1, 2, 1]
     assert rows["one20_15"]   == [1, 1, 0, 0, 0, 0]
     assert rows["one20_iq"]   == [2, 1, 1, 0, 0, 0]
     assert rows["one20_iq15"] == [1, 1, 0, 1, 0, 0]
     assert rows["one20_iq_v2"] == [2, 3, 1, 0, 2, 1]
 
 
+def test_ap_hook_checks_the_quiet_half_for_repeats(tmp_path: Path) -> None:
+    """The repeat check of a 20 MHz mask 0x0f ring must not read where the writer is: the other half, from its start."""
+    gate = _cold_rate_gate()
+    call = "quad_ring_dup(" + _between(gate, "(const volatile uint16_t *)(uintptr_t)(ring_base +", ";")
+    call = call[:call.rindex(")")]          # without the bracket that closes rate_bad's last term
+    out = _run(tmp_path, r'''
+#include <stdio.h>
+#include <stdint.h>
+static uint32_t at;
+static int quad_ring_dup(const volatile uint16_t *p) { at = (uint32_t)(uintptr_t)p; return 0; }
+int main(void)
+{
+    const uint32_t ring_base = 0x732f4000u, ring_len = 0xb4000u, wr[4] = { 0u, 0x59ff8u, 0x5a000u, 0xb3ff8u };
+    for (int i = 0; i < 4; i++) { const uint32_t prev_wr = wr[i]; (void)''' + call + r'''; printf("%x ", at); }
+    return 0;
+}''')
+    assert out.split() == ["7334e000", "7334e000", "732f4000", "732f4000"]
+
+
+def test_ap_hook_job_length_of_quad(tmp_path: Path) -> None:
+    """Jobs of 2048 for fresh DC and weights. At 20 MHz a reader that is 4096 behind takes them in one job: the fixed
+    cost of a job counts once, so it catches up. 10 MHz has the time and keeps 2048."""
+    fn = HOOK[HOOK.rindex("void run_iq_field_fm("):]
+    code = _between(fn, "        const int quad_short = ", "        if (take > max_take) take = max_take;")
+    out = _run(tmp_path, r'''
+#include <stdio.h>
+#include <stdint.h>
+#define RING_SHORT_CHUNK 4096u
+int main(void)
+{
+    const uint32_t behind[4] = { 2048u, 4095u, 4096u, 40000u };
+    const int use_cp = 1, short_ring = 1;
+    for (int quad_mrc = 0; quad_mrc < 2; quad_mrc++) for (int x2 = 0; x2 < 2; x2++) {
+        for (int i = 0; i < 4; i++) {
+            const int dc_fit = 1; const uint32_t avail_samps = behind[i];
+''' + code + r'''
+            printf("%u ", max_take);
+        }
+    }
+    return 0;
+}''')
+    assert re.search(r"#define RING_SHORT_CHUNK 4096u", _read("s2_ring_snap.h"))
+    got = list(map(int, out.split()))
+    assert got == [4096] * 8 + [2048] * 4 + [2048, 2048, 4096, 4096]
+
+
 def test_ap_hook_refusal_expression(tmp_path: Path) -> None:
-    """The shared 0xe0000006 condition and iq_out, compiled verbatim, over every flag: QUAD is refused at 20 MHz
-    (FM and I/Q alike), one-antenna I/Q only runs at 20 MHz, DUAL never as I/Q, and an I/Q request that cannot
-    run as one is refused instead of being sent as FM."""
+    """The shared 0xe0000006 condition and iq_out, compiled verbatim, over every flag: QUAD (mask 0x0f) runs at 20 MHz
+    as I/Q only, one-antenna I/Q only runs at 20 MHz, mask 0x0c never as I/Q, and an I/Q request that cannot run as one
+    is refused instead of being sent as FM."""
     fn = HOOK[HOOK.rindex("void run_iq_field_fm("):]
     iq = _between(fn, "    const int      iq_out         = (iq_req", ": 0;") + ": 0;"
     cond = _between(_cold_rate_gate(), "        if (rate_bad ||", ") {\n            rxdfe_stop_dma(base);")
@@ -500,12 +594,12 @@ int main(void)
     for ln in out.splitlines():
         bw5, ants, iq_req, use_cp, d2, caps, iq_out, refused = map(int, ln.split())
         assert iq_out == int(bool(iq_req and use_cp and not d2 and caps and (ants == 4 or (bw5 and ants == 1))))
-        quad_bad = ants == 4 and (bw5 or not use_cp or d2 or not caps)
+        quad_bad = ants == 4 and ((bw5 and not iq_out) or not use_cp or d2 or not caps)
         assert refused == int(bool(quad_bad or iq_req != iq_out)), ln
         if ants == 4 and bw5:
-            assert refused                                            # never QUAD at 20 MHz
-        if bw5 and ants == 1 and use_cp and not d2 and caps:
-            assert not refused                                        # 20 MHz AUTO runs, as I/Q or as lag-2 FM
+            assert refused == int(not (iq_req and use_cp and not d2 and caps))   # as I/Q or not at all
+        if bw5 and ants == 1 and iq_req and use_cp and not d2 and caps:
+            assert not refused                                        # 20 MHz AUTO runs as I/Q
 
 
 def test_daemon_quad_rate_action(tmp_path: Path) -> None:
@@ -536,10 +630,10 @@ int main(void)
 def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None:
     err = _between(DAEMON, "                    int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);",
                    "                    } else {\n                        if (g_stream_err_site == 5u) g_ant_probe_rem = 0u;")
-    assert ("quad_rate_action(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw,\n"
+    assert ("quad_rate_action(g_stream_err_site, g_stream_err_rc, ring_ant, g_rf_bw,\n"
             "                                                           quad_rate_tries);") in err
     # bw=5 keeps its own branch (back to 10 MHz); the QUAD branches come before the generic site=5 ones
-    i_bw5, i_retune = err.index("0xe0000006u && g_rf_bw == 5u"), err.index("} else if (quad_rate == 1) {")
+    i_bw5, i_retune = err.index("if (bw5 != BW5_NONE) {"), err.index("} else if (quad_rate == 1) {")
     i_fb, i_frozen = err.index("} else if (quad_rate == 2) {"), err.index("} else if (site5 && !site5_reclock && q_frozen != 0) {")
     assert i_bw5 < i_retune < i_fb < i_frozen
     retune, fallback = err[i_retune:i_fb], err[i_fb:i_frozen]
@@ -551,6 +645,9 @@ def test_daemon_retunes_a_10_mhz_quad_rate_refusal_before_falling_back() -> None
     # Cold start (start_wait && g_start_tries < START_TRIES_MAX) resets Sparrow2 to recover QUAD4R;
     # mid-flight (else) falls back without resetting the radio.
     assert "if (start_wait && g_start_tries < START_TRIES_MAX) {" in fallback
+    # fewer antennas on QUAD's path go back to their own path first, never to a reset
+    drop_br, fallback = fallback.split("} else if (start_wait", 1)
+    assert "if (drop) {" in drop_br and "g_ant_iq_off = 1;" in drop_br and "close_sparrow2_bulk10" not in drop_br
     reset_br, mid_br = fallback.split("} else {", 1)
     assert "close_sparrow2_bulk10(fd);" in reset_br and "dead_streak = 1u;" in reset_br
     assert "close_sparrow2_bulk10" not in mid_br and "g_dual_fallback = 1;" in mid_br
@@ -598,7 +695,7 @@ int main(void)
 
 def test_quad_path_mode_fallback_runs_quad_as_dual(tmp_path: Path) -> None:
     defines = "\n".join(re.findall(r"^#define ANT_\w+.*$", DAEMON, re.M))
-    use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n") + "\n}\n"
+    use = _between(DAEMON, "static int bw5_multi_on(void)\n{", "    return (ant >= ANT_DUAL && g_dual_fallback)") + "    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;\n}\n" + TWO_CHAINS
     out = _run(tmp_path, ANT + defines + "\n" + use + r'''
 int main(void)
 {
@@ -625,19 +722,19 @@ def test_quad_path_mode_check_wiring() -> None:
     # a failed read returns before the fallback is set (fail-open: QUAD4R stays)
     i_fail, i_fb = chk.index("keeping QUAD4R"), chk.index("g_quad_pa_fallback = 1;")
     assert chk.index("return;", i_fail) < i_fb
-    assert chk.index("if (quad_path_modes_aligned(tab)) return;") < i_fb
+    assert chk.index("if (quad_path_modes_aligned(run_tab)) return;") < i_fb
     assert '"[quad] path mode mismatch (m0..m3="' in chk and '"), falling back to DUAL\\n"' in chk
     assert "CMD_W32" not in chk and "PA_WR" not in chk  # reads only
     # called before sel_ant is chosen, so the first request of the tune already runs as DUAL
     loop = _between(DAEMON, "            int is_probe = 0;\n            u32 asel;\n", "            if (sel_ant >= 1u && sel_ant <= 4u) {")
-    assert "if (!g_quad_pa_checked && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(fd);" in loop
-    assert loop.index("quad_path_mode_check(fd)") < loop.index("const u32 run_ant = ant_in_use(cur_ant);")
+    assert "if (!g_quad_pa_checked && (ant_in_use(cur_ant) == ANT_QUAD || ant_iq_on())) quad_path_mode_check(fd);" in loop
+    assert loop.index("quad_path_mode_check(fd)") < loop.index("const u32 sel_ant = ant_in_use(cur_ant);")
     # cleared by every tune (before the 4R request) and by set-antenna quad
     tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
     assert tune.index("g_quad_pa_fallback = 0;") < tune.index("const u32 ta1 =")
     assert "g_quad_pa_checked = 0;" in tune
     handler = _between(DAEMON, '} else if (starts_with(line, "set-antenna ")) {', "g_ant_set = cur_ant;")
-    assert "if (cur_ant == ANT_QUAD) {" in handler
+    assert "if (cur_ant == ANT_QUAD || (cur_ant == ANT_DUAL && g_rf_bw == 5u)) {" in handler
     assert "g_quad_pa_fallback = 0;" in handler and "g_quad_pa_checked = 0;" in handler
     # ant_in_use: QUAD -> DUAL only (never AUTO) on this fallback
     use = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "\n}\n")
@@ -703,7 +800,8 @@ int main(void)
 def test_quad_path_align_wiring() -> None:
     """Daemon aligns 4-ant QUAD path modes before CMD_TUNE_5G and restores on revert (0 hook bytes)."""
     tune = _between(DAEMON, "static int n3_tune_and_clock(int fd, u32 nf)", "\n}\n")
-    assert "int pa_recheck = (ta1 & ODJI_TUNE_QUAD4R) && quad_path_align(fd) == PA_ALIGN_UNSET;" in tune
+    assert ("int pa_recheck = ((ta1 & ODJI_TUNE_QUAD4R) || bw5_multi_on()) && quad_path_align(fd) == PA_ALIGN_UNSET;"
+            in tune)
     assert tune.index("quad_path_align(fd)") < tune.index("CMD_TUNE_5G")
     align = _between(DAEMON, "static int quad_path_align(int fd)\n{", "\n}\n")
     # Plans all mode-3 chains before writing any, verifies readback, and rolls back on failure
@@ -754,8 +852,10 @@ typedef unsigned long long u64; typedef long long s64;
 #include "n3_path_align.h"
 @DEFINES@
 struct odji_rsp { u32 magic, cmd, status, len; };
-static int g_dual_fallback, g_video_mode;
-static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_cp_ready = 1u;
+static int g_dual_fallback, g_video_mode, g_radio_new = 1, g_bw5_say, g_bw5_drop;
+static u32 g_rf_bw = 4u, g_hook_caps = ODJI_CAP_QUAD, g_cp_ready = 1u, g_bw5_multi;
+static int g_no_ant_iq, g_iq_dc = 1;
+static const char *g_bw_note = "ok";
 static u64 t_ms = 9000u;
 static u32 hold = 0x7320e040u, cur_nf = 0x0a00u;
 static u32 tab[4][7], res[4][9], measure[4], live[4];
@@ -831,11 +931,11 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
 
 
 def _pa_receiver() -> str:
-    defines = "\n".join(re.findall(r"^#define (?:CMD_(?:PING|R32|W32|TUNE_5G|SET_BW)|ODJI_TUNE_\w+|ODJI_CAP_QUAD|ANT_\w+)\b.*$",
+    defines = "\n".join(re.findall(r"^#define (?:CMD_(?:PING|R32|W32|TUNE_5G|SET_BW)|ODJI_TUNE_\w+|ODJI_CAP_(?:QUAD|IQ_MRC|MRC4_30M|CHAIN_DROP)|ANT_\w+)\b.*$",
                                    DAEMON, re.M))
     helpers = _between(DAEMON, "static char *buf_str(char *p, const char *s)", "static u32 parse_hex(const char *s)")
     first = _between(DAEMON, "static const u32 k_phy_arg1_ms[]", "/* Release/re-apply the N3")
-    quad = _between(DAEMON, "static u32 ant_in_use(u32 ant)", "/* 10 MHz QUAD4R refused at a cold start")
+    quad = _between(DAEMON, "static int bw5_multi_on(void)\n{", "/* 10 MHz QUAD4R refused at a cold start")
     return (PA_RADIO.replace("@DEFINES@", defines) + helpers
             + _between(DAEMON, "static int g_start_trace;", "\n") + "\n"
             + _between(DAEMON, "static void start_trace(int fd, const char *step)", "\n}\n") + "\n}\n"

@@ -58,7 +58,7 @@ def test_flags_are_opt_in() -> None:
 def test_probe_stops_itself_and_stays_off_the_rt_budget_of_other_cores() -> None:
     probe = _function(DISP, "vsync_probe_main")
     assert "CPU_SET(3, &cores);" in probe                      # the display core, never the daemon's 1-2
-    assert ".sched_priority = DISPLAY_FIFO_PRIO + 1" in probe
+    assert ".sched_priority = SCAN_FIFO + 1" in probe
     assert "if (n3_vs_dead(&vs)) break;" in probe              # a wait that does not block
     assert "if (++errs >= 32u) break;" in probe                # a wait that keeps failing
     assert "usleep(2000);" in probe                            # never spins on errors
@@ -86,8 +86,8 @@ def test_race_push_is_gated_and_a_raced_surface_is_never_pushed_twice() -> None:
     assert "g_rc.surf >= 0 ? g_rc.gen : 0u, g_rc.slot);" in main
     stage = _function(DISP, "try_prestage_yuv")
     assert "if (only_gen && (gen != only_gen || b != only_slot)) return 0;" in stage
-    # dropped fields, replays and stale draws give the raced surface up before drawing elsewhere
-    assert main.count("g_rc.aborts++;") == 4
+    # dropped fields and stale draws give the raced surface up before drawing elsewhere
+    assert main.count("g_rc.aborts++;") == 3
 
 
 def test_prestage_chunks_change_no_pixel_and_finish_on_all_cores() -> None:
@@ -103,8 +103,8 @@ def test_restage_counts_frames_scaled_from_row_zero() -> None:
     main = _function(DISP, "main")
     assert main.index("int y_from = staged_ok ? staged.done_y : 0;") < main.index("if (!staged_ok) restage_n++;")
     report = main[main.index('"shm3: frames=%u'):]
-    assert "(unsigned)restage_n, dl, vs);" in report
-    assert report.index("(unsigned)restage_n, dl, vs);") < report.index("restage_n = 0;")
+    assert "(unsigned)restage_n, dl, vs," in report
+    assert report.index("(unsigned)restage_n, dl, vs,") < report.index("restage_n = 0;")
 
 
 def test_experiment_fields_only_reach_the_line_when_on() -> None:

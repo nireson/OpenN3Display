@@ -22,7 +22,7 @@ the upper end of the unpipelined start lag. Both are fitted to the 34.7 table on
 
 Policies:
   v1         the shipped loop
-  snap_only  the later snap threshold (ring_snap_short_v2, 311,296 B) with the shipped yield
+  snap_only  the later snap threshold (ring_snap_short_v2, 434,176 B) with the shipped yield
   gate_only  the yield gate (sleep only at <= BW5V2_YIELD_LOW from tick 20 on, due at 25 behind a guard snap)
              with the shipped threshold
   sweep_only the shipped loop with the 512-word gain sweep run in 64-word pieces inside the request
@@ -49,7 +49,7 @@ CHUNK_B = RING_SHORT_CHUNK * SAMP_B
 TICK_US = 1000.0
 CPU_HZ_PER_US = 624.0
 SNAP_V1 = RING_LEN - CHUNK_B - 245760            # ring_snap_short(): 253,952 B, 1.033 ms
-SNAP_V2 = RING_LEN - 2 * CHUNK_B - 122880        # ring_snap_short_v2(): 311,296 B, 1.267 ms
+SNAP_V2 = RING_LEN - 2 * CHUNK_B                 # ring_snap_short_v2(): 434,176 B, 1.767 ms
 YIELD_LOW = 16384                                # BW5V2_YIELD_LOW: 1,024 outputs, 0.067 ms
 YIELD_GUARD = RING_LEN - 245760 - 2 * CHUNK_B    # bw5v2_yield_guard(): 188,416 B
 YIELD_EARLY = 5                                  # BW5V2_YIELD_EARLY: window opens at tick 20
