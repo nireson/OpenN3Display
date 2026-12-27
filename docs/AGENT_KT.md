@@ -262,7 +262,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 
 ### 7.2 Open live hardware tests
 
-What is ticked was seen on goggles, on one N3, with NTSC or without a transmitter. Open boxes go into the release notes of v0.7.0 as not tested. Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
+What is ticked was seen on goggles, on one N3, with NTSC or without a transmitter. Open boxes are in the changelog of v0.7.0 as not tested. Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
 
 1. **Gone:** the clip player on the goggles (#46, `n3_play.h`, `n3_vdec.h`) and the AVI recorder were removed on 2026-12-27, the owner's decision. DJI's album plays the clips. Results in ANALOG_RESEARCH §48, §52, §54.2.
 2. **#25 recovery and boot-loop guards** (`n3_menu_supervisor.sh`, `device.py` `PERSIST_SCRIPT`, `n3_analog_launcher.sh`) — **LIVE-VERIFIED on N3 (2026-12-22)**
@@ -341,7 +341,7 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
    - [ ] With the strongest antenna covered: QUAD against DUAL in the same start.
    - [ ] The open points of item 10.
    - [ ] With the owner's OK (`/vendor`): menu from this branch, start without a cable, recording, update from v0.6.3.
-   - [ ] What is left goes into the release notes as "Not tested on goggles".
+   - [ ] What is left goes into the changelog as "Not tested on goggles".
 12. **Gone:** the LCD in step with the camera, the modes Standard and Ultra, early rows and `fast_lock` were removed on 2026-12-26 with their checks ([why](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)). Their results are in ANALOG_RESEARCH §46 to §48 and §50.
 13. **Rows ahead of the scan: the normal way since 2026-12-26** (branch `feat/all`; ANALOG_LCD_TIMING, "Rows ahead of the scan"). Near, weak signal and film passed on 2026-12-26, results in ANALOG_RESEARCH §49. The LCD's timing is not touched. No run over 5 minutes. Settings > Analog runs `/vendor/odji_*`, so a
    menu session needs the native menu reinstalled (`/vendor`, ask the owner). Until then it runs the old renderer. All in one session, the same transmitter, camera and place:
@@ -367,7 +367,7 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
    - [ ] **PAL**, if there is a camera: 50.0 fps, 10 pictures a second shown twice.
    - [x] (2026-12-27, 4849ca3) **Film of the delay** from light to light: 29.6 ms on average over 42 flashes at 120 pictures a second (95 % 27.7 to 31.4), one camera, one N3. Quad and 20 MHz were asked for, but no log confirms the mode.
    - [ ] The same against v0.6.3 in one setup.
-   - [ ] **A second N3 and a second camera:** there are none (owner, 2026-12-25). The release notes say so.
+   - [ ] **A second N3 and a second camera:** there are none (owner, 2026-12-25). The changelog says so.
    - [ ] The low-battery beep: no `Battery buzzer start failed`. `old_logs` after a start over USB and one from the menu. The `menu:` lines.
 14. **Gone:** the hardware replay, with the clip player (item 1).
 15. **Defaults and recorder of 2026-12-26** (ANALOG_RESEARCH §52).

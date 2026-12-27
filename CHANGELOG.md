@@ -30,7 +30,8 @@ Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was
 - **PC app:** a bar on every page announces a new version (#72); **Update now** lists only what is new for the goggles; the single .exe no longer calls itself damaged in the user's folder or a drive's root; an empty clip list over USB no longer claims that there are no recordings. The Portable app now always uses its own OpenDJI files. Before, a different folder in its settings or in `OPENDJI_ROOT` stopped Install and Uninstall with "missing or damaged OpenDJI files".
 - **Persistent Root: Analog could be gone after a restart with the USB cable in.** The goggles then start into charging mode first. DJI's program clears our start-up entry twice at every start, and switching on again within a second of that lost it for good. The entry now comes back within about 0.2 s, and the install asks to unplug the cable for the restart. `[LIVE]`, the fix in one restart (§22.8)
 - **Unchanged:** PC streaming and connecting.
-- **Known limits and what is not tested on goggles:** see the [release notes](https://github.com/nitinbngowda/OpenN3Display/releases/tag/v0.7.0). Above all: PAL, other goggles, outdoor range, runs of 10 minutes or more, and power loss while recording.
+- **Known limits:** see the [release notes](https://github.com/nitinbngowda/OpenN3Display/releases/tag/v0.7.0). Not fixed yet: on some PCs the app can't turn ADB on (#51), and some antivirus warnings (#61).
+- **Not tested on goggles:** PAL; other goggles, including those where Quad never started in v0.6.3; outdoor flights and range; runs of 10 minutes or more; power loss while recording; our MP4 recorder taking over; the fallback from 20 to 10 MHz; the low-battery beep; many starts in a row without the USB cable. PC streaming was not run again with this version.
 
 ## [0.6.3] — (2026-12-21)
 
