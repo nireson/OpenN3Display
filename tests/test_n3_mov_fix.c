@@ -301,11 +301,11 @@ static void test_layouts(void) {
     CHECK(card.nread < 5u << 20);
 }
 static void test_length_must_fit(void) {
-    /* 3585 pictures at 59.94 Hz are 59809 ms */
+    /* 3585 pictures at 59.94 Hz are 59809 ms, and DJI's own times say 74660 ms */
     static const struct {
         uint64_t ms;
         uint32_t scale;
-    } t[] = {{0, 0}, {1, 0}, {58000, 0}, {59000, 59941}, {59809, 59941}, {65789, 54492}, {65790, 0}, {120568, 0}, {UINT64_MAX, 0}, {UINT64_MAX - 900, 0}};
+    } t[] = {{0, 0}, {1, 0}, {58000, 0}, {59000, 59941}, {59809, 59941}, {65790, 54492}, {74660, 48018}, {74662, 0}, {120568, 0}, {UINT64_MAX, 0}, {UINT64_MAX - 900, 0}};
     for (unsigned i = 0; i < sizeof t / sizeof *t; ++i) {
         make(&dji);
         CHECK(run(t[i].ms, -1) == !!t[i].scale);
@@ -314,6 +314,20 @@ static void test_length_must_fit(void) {
         else
             alone();
     }
+}
+/* DJI_0068.MOV of 2026-12-27: 6 s, most of it with our menu open, 50 pictures lost. */
+static void test_short_clip_with_many_lost(void) {
+    struct shape s = dji;
+    s.entries = 82, s.samples = 315;
+    make(&s);
+    CHECK(run(6092, -1) == 1);
+    expect(&s, 51707);
+    CHECK(run(6092, -1) == 1 && card.writes == 0);
+    /* nothing lost at all: DJI's table is as even as ours, only its speed gives it away */
+    s.entries = 1;
+    make(&s);
+    CHECK(run(5255, -1) == 1);
+    expect(&s, 59943);
 }
 static void test_left_alone(void) {
     struct shape s[] = {dji, dji, dji, dji, dji, dji, dji, dji, dji, dji, dji, dji, dji, dji};
@@ -434,6 +448,7 @@ int main(int argc, char **argv) {
     test_repair();
     test_layouts();
     test_length_must_fit();
+    test_short_clip_with_many_lost();
     test_left_alone();
     test_cut_and_hostile_sizes();
     test_card_fails_in_the_middle();

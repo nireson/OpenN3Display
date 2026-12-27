@@ -32,6 +32,7 @@
 
 #define MOV_FIX_READ (4u << 20) /* enough of the moov for more than 3 h */
 #define MOV_FIX_DELTA 1000u     /* length of one picture in timescale units */
+#define MOV_FIX_DJI 50000u      /* DJI's timescale: with it that is 50 pictures a second */
 #define MOV_FIX_MARK_AT 80      /* 44, where our MP4 has it, is DJI's pointer to its preview picture */
 
 typedef struct {
@@ -153,31 +154,34 @@ static int mov_retime(int fd, uint64_t clip_ms) {
     uint32_t entries = mov_get(b + stts.at + 4), samples = mov_get(b + stsz.at + 8), table = stts.end - stts.at;
     if (!samples || samples > UINT32_MAX / MOV_FIX_DELTA || stts.end > have || (uint64_t)entries * 8 + 8 != table)
         goto out;
-    uint64_t sum = 0;
+    uint64_t sum = 0, ticks = 0;
     int even = 1;
     for (uint32_t i = stts.at + 8; i < stts.end; i += 8) {
         sum += mov_get(b + i);
+        ticks += (uint64_t)mov_get(b + i) * mov_get(b + i + 4);
         even &= mov_get(b + i + 4) == MOV_FIX_DELTA;
         mov_put(b + i + 4, MOV_FIX_DELTA);
     }
     if (sum != samples)
         goto out;
     /* DJI writes one picture per LCD refresh, so a clip cannot be shorter than its pictures at
-     * 59.94 Hz; up to 10 % longer is lost pictures. A little shorter only means that the length was
-     * read up to a second before the end. Any other length is not the one of this clip. */
+     * 59.94 Hz. Longer means lost pictures: a 6 s clip lost 14 % while our menu was open. It cannot
+     * be longer than DJI's own times say, they are always too slow. A little shorter only means that
+     * the length was read up to a second before the end. Any other length is not the one of this clip. */
     uint32_t span = samples * MOV_FIX_DELTA, scale = mov_get(b + mdhd.at + 12);
-    uint64_t least = (uint64_t)samples * 1001 / 60, most = least * 11 / 10;
-    uint64_t now = scale ? samples * 1000000ull / scale : 0;
-    if (even && mov_get(b + mvhd.at + 12) == scale && mov_get(b + mvhd.at + 16) == span &&
+    uint64_t least = (uint64_t)samples * 1001 / 60, most = scale ? ticks * 1000 / scale : 0;
+    if (even && scale != MOV_FIX_DJI && mov_get(b + mvhd.at + 12) == scale && mov_get(b + mvhd.at + 16) == span &&
         mov_get(b + tkhd.at + 20) == span && mov_get(b + elst.at + 8) == span && mov_get(b + mdhd.at + 16) == span &&
-        now + 1 >= least && now <= most + 1) {
-        done = 1; /* repaired before; at DJI's 50 fps it would be 20 % longer */
+        most + 1 >= least) {
+        done = 1; /* repaired before */
         goto out;
     }
-    if (!clip_ms || clip_ms > most || clip_ms + 1000 + least / 100 < least)
+    if (!clip_ms || clip_ms > most + 1 || clip_ms + 1000 + least / 100 < least)
         goto out;
     uint64_t ms = clip_ms > least ? clip_ms : least;
     scale = (uint32_t)((samples * 1000000ull + ms / 2) / ms);
+    if (!scale)
+        goto out;
     mov_put(b + mdhd.at + 12, scale);
     mov_put(b + mdhd.at + 16, span);
     mov_put(b + mvhd.at + 12, scale);

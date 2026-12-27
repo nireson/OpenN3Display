@@ -3662,3 +3662,18 @@ The live picture did not stutter while DJI's recorder ran, and DJI's album playe
 **Later the same day the owner removed the setting** (`rec_mode`, the Recording rows of both menus, `--format` of `analog-dvr`): every recording starts with DJI's recorder, and our MP4 with the HUD follows by itself when that fails. It now also follows when DJI's side ends the recording four times, or refuses a card or its room although both are there; those two only gave a message before `[OFFLINE]`.
 
 **Why our own player stuttered `[LIVE]`, read from its log:** it gave the hardware decoder 0.9 s to open. With `dji_media_server` on it was not open by then, 2 of 2 times, and the slow software decoder took over. With the service off it opened in 183 to 504 ms, 4 of 4.
+
+**The build without the setting on the goggles `[LIVE]`** (2ec4160 in `/vendor`, 2026-12-27, one session from the menu after a power-on, no cable, QUAD and DUAL at 20 MHz, -20 dB). The owner found the menus right and all clips playing in DJI's album. DJI's recorder made all four clips, the backup was never needed:
+
+| Clip | Real length | Pictures | Lost | |
+| --- | ---: | ---: | ---: | --- |
+| 0066 | 34.5 s | 1,942 | 6.1 % | menu open at the start and the end |
+| 0067 | 26.8 s | 1,550 | 3.6 % | menu open at the start and the end |
+| 0068 | 6.1 s | 315 | 13.7 % | menu open for most of the clip |
+| 0069 | 6.2 s | 369 | none seen | menu closed at once; ended by leaving Analog, closed and repaired properly |
+
+The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`, `holes=0`.
+
+- **Fault:** 0068 kept DJI's times and plays 17 % too slowly (7.1 s for 6.1 s). `n3_mov_fix.h` took more than 10 % lost pictures for the length of another clip. With the menu open DJI's recorder loses many pictures, and a recording is started and stopped in the menu, so every short clip can pass that limit.
+- **Fix `[OFFLINE]`:** the limit is now the length DJI's own times give, which is always longer than the recording. The repaired copy of 0068 has 6.09 s and the same pictures; the other three stay byte for byte the same.
+- **Not tested:** a clip of about 3 s, a recording without a card, the backup taking over, a recording in O4 afterwards.
