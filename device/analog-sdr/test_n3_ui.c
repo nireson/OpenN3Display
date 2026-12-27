@@ -42,13 +42,43 @@ static const char *conf_text(void)
     buf[n] = 0;
     return buf;
 }
+/* The settings of every earlier version go once, with the channel; from this version on nothing goes. */
+static void suite_fresh(void)
+{
+    static const char choice[] = "ui_choice.conf";
+    static const struct { const char *conf; int resets; } cases[] = {
+        { NULL, 1 }, { "", 1 }, { "aspect169=1\nosd=0\n", 1 }, { "conf_v=1\nosd=0\n", 1 }, { "conf_v=2\nosd=0\n", 1 },
+        { "conf_v=3\nband=F\nch=4\nosd=0\nrf_bw=4\n", 1 }, { "conf_v=x\nosd=0\n", 1 },
+        { "conf_v=4\n", 0 }, { "conf_v=4\nosd=0\nrf_bw=4\n", 0 }, { "conf_v=5\nosd=0\nnew=1\n", 0 } };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        conf_put(cases[i].conf);
+        FILE *f = fopen(choice, "wb");
+        fputs("1 3\n", f);
+        fclose(f);
+        CHECK(conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) == cases[i].resets);
+        CHECK(!strcmp(conf_text(), cases[i].resets ? "conf_v=4\n" : cases[i].conf));
+        CHECK((access(choice, F_OK) != 0) == cases[i].resets);
+        CHECK(!conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION)); /* once */
+        CHECK(conf_set_int(CONF, "osd", 0) && !conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !conf_get_int(CONF, "osd", 1));
+    }
+    remove(choice);
+    /* No saved channel, and a file that can't be read whole: that one stays. */
+    conf_put("conf_v=3\n");
+    CHECK(conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !strcmp(conf_text(), "conf_v=4\n"));
+    static char big[6000];
+    memset(big, 'a', sizeof big - 1);
+    conf_put(big);
+    CHECK(!conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !strcmp(conf_text(), big));
+    conf_put(NULL);
+}
 static void suite_conf(void)
 {
+    suite_fresh();
     conf_put("conf_v=2\nosd=1\nfuture=9\n");
     CHECK(conf_set_int(CONF, "osd", 0));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\n"));
-    CHECK(conf_set_int(CONF, "dvr_mode", 2)); /* key absent: added at the end */
-    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\ndvr_mode=2\n"));
+    CHECK(conf_set_int(CONF, "ch", 2)); /* key absent: added at the end */
+    CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\nch=2\n"));
     conf_put("conf_v=2\nosd=1"); /* last line without a line end */
     CHECK(conf_set_int(CONF, "aspect169", 1));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=1\naspect169=1\n"));
@@ -79,11 +109,11 @@ static void suite_conf(void)
 /* ---- menu ---- */
 #define S 1000000ULL
 #define MS 1000ULL
-static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER,
-                                          MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
+static const menu_page_t OPEN_PAGES[] = { MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
+                                          MP_ASK_SCAN, MP_ASK_LEAVE };
 enum { N_OPEN = sizeof OPEN_PAGES / sizeof OPEN_PAGES[0] };
 /* The keys after the first OK that reach each of them: D down, R right, O OK. */
-static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDDO", "DDDDOO", "DDDDORO", "DDDDODO", "DDDRO", "DRO", "DDDDRO" };
+static const char *const OPEN_PATH[N_OPEN] = { "", "O", "DDDO", "DDDOO", "DDDORO", "DRO", "DDDRO" };
 
 /* Joystick ready, menu closed, tuned to A1 (band 4), time 10 s. */
 static n3_menu ready(void)
@@ -108,6 +138,26 @@ static n3_menu at_page(menu_page_t page)
 }
 static menu_act_t act(n3_menu *m, menu_key_t k, uint64_t now) { return menu_key(m, k, now).act; }
 static int tile(const n3_menu *m) { return menu_tile(m->page, m->row, m->col); }
+
+/* The codes a push sends on the goggles (issue 75), and where the cursor of the channel page must go. */
+static void menu_directions(void)
+{
+    static const struct { unsigned code; int band, ch; } push[] = {
+        { 108, -1, 0 }, { 103, 1, 0 }, { 106, 0, -1 }, { 105, 0, 1 }, /* up, down, left, right */
+    };
+    menu_key_t key = MK_BACK; /* no push gives this one; some compilers warn without it */
+    for (unsigned i = 0; i < 4; i++) {
+        n3_menu m = at_page(MP_CHANNEL);
+        m.band = 2;
+        m.ch = 3;
+        CHECK(menu_key_of(push[i].code, &key));
+        menu_key(&m, key, 11 * S);
+        CHECK(m.band == 2 + push[i].band && m.ch == 3 + push[i].ch);
+    }
+    CHECK(menu_key_of(28, &key) && key == MK_OK);
+    CHECK(menu_key_of(158, &key) && key == MK_BACK);
+    CHECK(!menu_key_of(116, &key)); /* power */
+}
 
 static void menu_opening(void)
 {
@@ -182,34 +232,33 @@ static void menu_no_stick(void)
 /* The pages as tiles, and moving between them. */
 static void menu_tiles(void)
 {
-    static const int main_tiles[5][2] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
-                                          { SET_ASPECT, SET_SATURATION }, { SET_STATUS_LINE, TILE_CLIPS },
+    static const int main_tiles[4][2] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RECORD, TILE_FIND },
+                                          { SET_ASPECT, SET_STATUS_LINE },
                                           { TILE_MORE, TILE_LEAVE } };
-    CHECK(menu_rows(MP_MAIN) == 5);
-    for (int r = 0; r < 5; r++)
+    CHECK(menu_rows(MP_MAIN) == 4);
+    for (int r = 0; r < 4; r++)
         for (int c = 0; c < 2; c++) {
             CHECK(menu_tile(MP_MAIN, r, c) == main_tiles[r][c]);
             CHECK(menu_cols(MP_MAIN, r) == (main_tiles[r][1] == TILE_NONE ? 1 : 2));
         }
-    CHECK(menu_tile(MP_MAIN, 5, 0) == TILE_NONE && menu_tile(MP_MAIN, -1, 0) == TILE_NONE);
-    CHECK(menu_rows(MP_MORE) == 3 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
-    CHECK(menu_tile(MP_MORE, 1, 0) == TILE_RECEIVER && menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
-    CHECK(menu_tile(MP_MORE, 2, 0) == TILE_BACK && menu_cols(MP_MORE, 2) == 1);
-    CHECK(menu_rows(MP_PICTURE) == 4 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
+    CHECK(menu_tile(MP_MAIN, 4, 0) == TILE_NONE && menu_tile(MP_MAIN, -1, 0) == TILE_NONE);
+    CHECK(menu_rows(MP_MORE) == 4 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
+    CHECK(menu_tile(MP_MORE, 1, 0) == SET_ANTENNA && menu_cols(MP_MORE, 1) == 1);
+    CHECK(menu_tile(MP_MORE, 2, 0) == SET_RF_BW && menu_cols(MP_MORE, 2) == 1);
+    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_cols(MP_MORE, 3) == 1);
+    CHECK(menu_rows(MP_PICTURE) == 5 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
     CHECK(menu_tile(MP_PICTURE, 1, 0) == SET_SHARPNESS && menu_tile(MP_PICTURE, 1, 1) == SET_GAMMA);
-    CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_BW && menu_tile(MP_PICTURE, 2, 1) == SET_STANDARD);
-    CHECK(menu_tile(MP_PICTURE, 3, 0) == TILE_BACK);
+    CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_SATURATION && menu_tile(MP_PICTURE, 2, 1) == SET_AUTOLEVEL);
+    CHECK(menu_tile(MP_PICTURE, 3, 0) == SET_BW && menu_tile(MP_PICTURE, 3, 1) == SET_STANDARD);
+    CHECK(menu_tile(MP_PICTURE, 4, 0) == TILE_BACK && menu_tile(MP_PICTURE, 4, 1) == SET_VSIGN);
     CHECK(menu_rows(MP_FILTERS) == 3 && menu_tile(MP_FILTERS, 0, 0) == SET_DESPIKE && menu_tile(MP_FILTERS, 0, 1) == SET_MONO_COMB);
     CHECK(menu_tile(MP_FILTERS, 1, 0) == SET_CHROMA_SMOOTH && menu_tile(MP_FILTERS, 1, 1) == SET_WEAK_ADAPT);
-    CHECK(menu_rows(MP_RECEIVER) == 4 && menu_tile(MP_RECEIVER, 0, 0) == SET_ANTENNA && menu_tile(MP_RECEIVER, 0, 1) == SET_DECODER);
-    CHECK(menu_tile(MP_RECEIVER, 1, 0) == SET_AUTOLEVEL && menu_tile(MP_RECEIVER, 1, 1) == SET_VSIGN);
-    CHECK(menu_tile(MP_RECEIVER, 2, 0) == SET_RF_BW && menu_cols(MP_RECEIVER, 2) == 1);
     CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
-    CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_CLIPS) == 0 && menu_rows(MP_LOADING) == 0);
+    CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_LOADING) == 0);
 
-    /* Defaults the menu shows are the receiver's (n3_menu.h, read when built) */
+    /* The menu's defaults (n3_menu.h, read when built); Chroma smooth and Auto level on, 4:3: the owner, 2026-12-27 */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
-    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 4);
+    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 1 && MENU_AUTO_LEVEL_DEFAULT == 1 && CONF_ASPECT169_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 5);
     CHECK(ANT_DEFAULT == ANT_QUAD);
 
     n3_menu m = at_page(MP_MAIN);
@@ -219,7 +268,7 @@ static void menu_tiles(void)
     menu_key(&m, MK_RIGHT, 11 * S);
     CHECK(tile(&m) == TILE_FIND);
     menu_key(&m, MK_DOWN, 11 * S);
-    CHECK(tile(&m) == SET_SATURATION);
+    CHECK(tile(&m) == SET_STATUS_LINE && m.col == 1); /* stays in its column */
     for (int i = 0; i < 2; i++) menu_key(&m, MK_UP, 11 * S);
     CHECK(tile(&m) == TILE_CHANNEL && m.col == 0); /* a one-tile row */
     menu_key(&m, MK_UP, 11 * S);
@@ -232,6 +281,13 @@ static void menu_tiles(void)
     menu_key(&m, MK_DOWN, 11 * S);
     CHECK(tile(&m) == TILE_CHANNEL && m.col == 0);
     CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && tile(&m) == TILE_CHANNEL);
+
+    m = at_page(MP_MAIN);
+    m.row = 2;
+    m.col = 1;
+    CHECK(tile(&m) == SET_STATUS_LINE && act(&m, MK_OK, 11 * S) == ACT_SET); /* no setting is ever locked */
+    CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && tile(&m) == SET_ASPECT);
+    CHECK(act(&m, MK_OK, 11 * S) == ACT_SET);
 
     /* every setting is a tile somewhere, and OK steps it to its next value */
     unsigned found[SET_COUNT] = { 0 };
@@ -255,9 +311,9 @@ static void menu_tiles(void)
 static void menu_groups(void)
 {
     static const struct { menu_page_t page, parent; int tile; } up[] = {
-        { MP_CHANNEL, MP_MAIN, TILE_CHANNEL }, { MP_MORE, MP_MAIN, TILE_MORE }, { MP_CLIPS, MP_MAIN, TILE_CLIPS },
+        { MP_CHANNEL, MP_MAIN, TILE_CHANNEL }, { MP_MORE, MP_MAIN, TILE_MORE },
         { MP_ASK_SCAN, MP_MAIN, TILE_FIND }, { MP_ASK_LEAVE, MP_MAIN, TILE_LEAVE },
-        { MP_PICTURE, MP_MORE, TILE_PICTURE }, { MP_FILTERS, MP_MORE, TILE_FILTERS }, { MP_RECEIVER, MP_MORE, TILE_RECEIVER },
+        { MP_PICTURE, MP_MORE, TILE_PICTURE }, { MP_FILTERS, MP_MORE, TILE_FILTERS },
     };
     for (unsigned i = 0; i < sizeof up / sizeof up[0]; i++) {
         n3_menu m = at_page(up[i].page);
@@ -273,7 +329,7 @@ static void menu_groups(void)
     CHECK(m.page == MP_MAIN && tile(&m) == TILE_CHANNEL); /* opens on Channel again */
 
     /* the Back tile does what the Back key does */
-    static const menu_page_t with_back[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
+    static const menu_page_t with_back[] = { MP_MORE, MP_PICTURE, MP_FILTERS };
     for (unsigned i = 0; i < sizeof with_back / sizeof with_back[0]; i++) {
         n3_menu key = at_page(with_back[i]), by_tile = key;
         menu_key(&key, MK_BACK, 11 * S);
@@ -281,11 +337,12 @@ static void menu_groups(void)
         CHECK(tile(&by_tile) == TILE_BACK);
         CHECK(act(&by_tile, MK_OK, 11 * S) == ACT_NONE && by_tile.page == key.page && tile(&by_tile) == tile(&key));
     }
-    /* Receiver: the Bandwidth row holds one tile */
-    m = at_page(MP_RECEIVER);
-    menu_key(&m, MK_DOWN, 11 * S);
+    /* More: the Bandwidth row holds one tile, its long texts need the width */
+    m = at_page(MP_MORE);
     menu_key(&m, MK_RIGHT, 11 * S);
-    CHECK(tile(&m) == SET_VSIGN);
+    CHECK(tile(&m) == TILE_FILTERS);
+    menu_key(&m, MK_DOWN, 11 * S);
+    CHECK(tile(&m) == SET_ANTENNA && m.col == 0);
     menu_key(&m, MK_DOWN, 11 * S);
     CHECK(tile(&m) == SET_RF_BW && m.col == 0);
     menu_key(&m, MK_LEFT, 11 * S);
@@ -313,21 +370,9 @@ static void menu_questions(void)
     CHECK(tile(&m) == TILE_YES && act(&m, MK_OK, 11 * S) == ACT_LEAVE && m.page == MP_CLOSED);
 }
 
-/* Clips: opening lists them; up and down step, OK plays. */
-static void menu_clips(void)
+static void menu_record(void)
 {
     n3_menu m = at_page(MP_MAIN);
-    for (int i = 0; i < 3; i++) menu_key(&m, MK_DOWN, 11 * S);
-    menu_key(&m, MK_RIGHT, 11 * S);
-    CHECK(tile(&m) == TILE_CLIPS && act(&m, MK_OK, 11 * S) == ACT_CLIPS_LIST && m.page == MP_CLIPS);
-    menu_action a = menu_key(&m, MK_DOWN, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == 1);
-    a = menu_key(&m, MK_UP, 11 * S);
-    CHECK(a.act == ACT_CLIP_STEP && a.delta == -1);
-    CHECK(act(&m, MK_LEFT, 11 * S) == ACT_NONE && act(&m, MK_RIGHT, 11 * S) == ACT_NONE);
-    CHECK(act(&m, MK_OK, 11 * S) == ACT_CLIP_PLAY && m.page == MP_CLIPS);
-    /* Record and the other actions of the first page */
-    m = at_page(MP_MAIN);
     menu_key(&m, MK_DOWN, 11 * S);
     CHECK(act(&m, MK_OK, 11 * S) == ACT_RECORD && m.page == MP_MAIN && tile(&m) == TILE_RECORD);
 }
@@ -401,12 +446,13 @@ static void menu_channel(void)
 
 static void suite_menu(void)
 {
+    menu_directions();
     menu_opening();
     menu_no_stick();
     menu_tiles();
     menu_groups();
     menu_questions();
-    menu_clips();
+    menu_record();
     menu_channel();
 }
 
@@ -466,8 +512,8 @@ static void suite_hud(void)
     left = (hud_left){ 0 };
     for (uint64_t at = 0; at <= 8 * S; at += S) {
         char key[32], label[8];
-        const int waves = menu_ant_label(ANT_AUTO, (at / S) & 1 ? "ANT3" : "ANT2", label);
-        snprintf(key, sizeof key, "%s|%d|%d|%d", "R5", ANT_AUTO, 0, waves);
+        const int kind = menu_ant_label(ANT_AUTO, (at / S) & 1 ? "ANT3" : "ANT2", label);
+        snprintf(key, sizeof key, "%s|%d|%d|%d", "R5", ANT_AUTO, 0, kind);
         CHECK(hud_left_shown(&left, key, 0, 0, at) == (at < 6 * S));
     }
     /* A drone that is on can need 8 s to lock (logs of 2026-12-14, -35 to -30 dB): ask later then. */
@@ -622,6 +668,15 @@ static void suite_readings(void)
     CHECK(batt_pct_from_mv(8400) == 100 && batt_pct_from_mv(8000) == 85 && batt_pct_from_mv(7800) == 73);
     CHECK(batt_pct_from_mv(7000) == 15 && batt_pct_from_mv(6600) == 0 && batt_pct_from_mv(9000) == 100);
     CHECK(batt_pct_from_mv(6000) == 0 && batt_pct_from_mv(0) == -1 && batt_pct_from_mv(7600) == 60);
+    /* the low-battery beep: DJI's percentage or the voltage curve, whichever is lower, and only a fresh reading */
+    static const struct { int pct, mv; unsigned at, every; } beep[] = {
+        { 10, 7500, 51, 0 }, { 9, 7500, 51, 30 }, { 6, 7500, 51, 30 }, { 5, 7500, 51, 10 }, { 5, 7500, 62, 0 },
+        { 80, 6800, 51, 30 }, { 80, 6700, 51, 10 }, { 80, 0, 51, 0 },
+    };
+    for (unsigned i = 0; i < sizeof beep / sizeof beep[0]; i++) {
+        const batt_state b = { .mv = beep[i].mv, .pct = beep[i].pct, .changed_at = 50 * S };
+        CHECK(batt_alarm_interval_us(&b, beep[i].at * S) == beep[i].every * S);
+    }
     CHECK(batt_pct_step(80, 70) == 79 && batt_pct_step(80, 80) == 80 && batt_pct_step(70, 80) == 71);
     CHECK(batt_pct_step(-1, 70) == 70 && batt_pct_step(70, -1) == -1);
     /* the backup moves 1 % a new log line, from the first reading on */
@@ -642,7 +697,7 @@ static void suite_readings(void)
     CHECK(status_ant("ant_active=DUAL2+3", ant) && !strcmp(ant, "DUAL2+3"));
     CHECK(!status_ant("fps=60\n", ant) && !status_ant("ant_active=\n", ant));
     CHECK(!status_ant("ant_active=AN_EXTREMELY_LONG_NAME\n", ant));
-    static const struct { int set; const char *active, *label; int waves; } map[] = {
+    static const struct { int set; const char *active, *label; int kind; } map[] = {
         { ANT_AUTO, "ANT2", "Auto 2", 0 }, { ANT_AUTO, "ANT3", "Auto 3", 0 }, { ANT_AUTO, "RX0", "Auto", 0 },
         { ANT_AUTO, "QUAD4R", "Auto", 0 }, { ANT_AUTO, "", "Auto", 0 },
         { ANT_QUAD, "QUAD4R", "Quad", 2 }, { ANT_DUAL, "DUAL2+3", "Dual", 1 }, { ANT_2, "ANT2", "Ant 2", 0 },
@@ -652,7 +707,59 @@ static void suite_readings(void)
     };
     for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) {
         char label[8] = "x";
-        CHECK(menu_ant_label(map[i].set, map[i].active, label) == map[i].waves && !strcmp(label, map[i].label));
+        CHECK(menu_ant_label(map[i].set, map[i].active, label) == map[i].kind && !strcmp(label, map[i].label));
+    }
+    /* the antennas lit on the drawing: what runs, else the setting; Auto without a reading lights none */
+    static const struct { int set; const char *active; unsigned ants; } lit[] = {
+        { ANT_QUAD, "QUAD4R", 15 }, { ANT_QUAD, "DUAL2+3", 3 }, { ANT_QUAD, "ANT2", 1 }, { ANT_AUTO, "ANT3", 2 },
+        { ANT_AUTO, "RX0", 4 }, { ANT_QUAD, "RX1", 8 }, { ANT_AUTO, "", 0 }, { ANT_2, "", 1 }, { ANT_3, "", 2 },
+        { ANT_DUAL, "", 3 }, { ANT_QUAD, "GARBLED", 15 }, { ANT_QUAD, NULL, 15 },
+    };
+    for (unsigned i = 0; i < sizeof lit / sizeof lit[0]; i++) CHECK(menu_ants(lit[i].set, lit[i].active) == lit[i].ants);
+    /* named from the picture itself: ant_sel 1..6, or Auto's chain when the word that holds it is valid */
+    static const char *const live[] = { "ANT2", "ANT3", "RX0", "RX1", "DUAL2+3", "QUAD4R" };
+    for (unsigned i = 0; i < 6; i++) CHECK(!strcmp(menu_ant_live(i + 1, i & 3), live[i]));
+    for (unsigned i = 0; i < 4; i++) CHECK(!strcmp(menu_ant_live(0, 1u << 27 | 0xf0 | i), live[i]) && !*menu_ant_live(0, i));
+    CHECK(!*menu_ant_live(7, 1u << 27) && !*menu_ant_live(0xffffffffu, 0));
+
+    /* bw= and bw_note= of the status: what runs, and why it is not what was picked */
+    static const struct { const char *status; int ok, wide; const char *note; } rf[] = {
+        { "version=1\nbw=20\nbw_note=ok\nfps=60\n", 1, 1, "ok" },
+        { "version=1\nbw=10\nbw_note=refused\n", 1, 0, "refused" },
+        { "version=1\nbw=20\nbw_note=four_antennas\n", 1, 1, "four_antennas" },
+        { "version=1\nbw=20\n", 1, 1, "" },
+        { "version=1\nbw=10\nbw_note=a_word_that_is_too_long\n", 1, 0, "" },   /* not cut, dropped */
+        { "version=1\nbw=10\nbw_note=refus", 1, 0, "" },                       /* half a line */
+        { "version=1\nfps=60\n", 0, 7, "" }, { "version=1\nbw=2\n", 0, 7, "" }, { "rf_bw=20\n", 0, 7, "" }, { "", 0, 7, "" },
+    };
+    for (unsigned i = 0; i < sizeof rf / sizeof rf[0]; i++) {
+        char note[16] = "x";
+        int wide = 7;
+        CHECK(status_bw(rf[i].status, &wide, note) == rf[i].ok && wide == rf[i].wide && !strcmp(note, rf[i].note));
+    }
+    /* The Bandwidth tile, for (runs, picked, note). Only a choice that is still open is called "next start". */
+    static const struct { int now, next; const char *note, *value; } bw[] = {
+        { 0, 0, "ok", "10 MHz" }, { 1, 1, "ok", "20 MHz" }, { 0, 1, "ok", "20 MHz next start" }, { 1, 0, "ok", "10 MHz next start" },
+        { 0, 1, "refused", "10 MHz, 20 failed" }, { 1, 1, "refused", "20 MHz failed" }, { 0, 0, "refused", "10 MHz" },
+        { 1, 0, "refused", "10 MHz next start" }, { 0, 1, "no_hook", "10 MHz only" }, { 0, 0, "no_hook", "10 MHz" },
+        { 0, 0, "bench_guarded", "10 MHz" }, { 1, 1, "one_antenna", "20 MHz" }, { 1, 1, "two_antennas", "20 MHz" }, { 0, 0, "", "10 MHz" },
+    };
+    for (unsigned i = 0; i < sizeof bw / sizeof bw[0]; i++)
+        CHECK(!strcmp(menu_bw_value(bw[i].now, bw[i].next, menu_rf_note(bw[i].note)), bw[i].value));
+    /* The Antenna tile: the setting, and how many run when that is another number. */
+    static const struct { int set; const char *note, *value; int corner; } an[] = {
+        { ANT_QUAD, "ok", "Quad", ANT_QUAD }, { ANT_QUAD, "one_antenna", "Quad, 1 now", ANT_AUTO },
+        { ANT_QUAD, "ant_refused", "Quad, 1 now", ANT_AUTO }, { ANT_QUAD, "two_antennas", "Quad, 2 now", ANT_DUAL },
+        { ANT_QUAD, "refused", "Quad", ANT_QUAD }, { ANT_DUAL, "ok", "Dual", ANT_DUAL },
+        { ANT_DUAL, "one_antenna", "Dual, 1 now", ANT_AUTO }, { ANT_DUAL, "four_antennas", "Dual, 4 now", ANT_QUAD },
+        { ANT_DUAL, "two_antennas", "Dual", ANT_DUAL },         /* the status of a moment ago, when Quad was set */
+        { ANT_AUTO, "one_antenna", "Auto", ANT_AUTO }, { ANT_2, "one_antenna", "2", ANT_2 }, { ANT_3, "two_antennas", "3", ANT_3 },
+    };
+    for (unsigned i = 0; i < sizeof an / sizeof an[0]; i++) {
+        const menu_rf_note_t note = menu_rf_note(an[i].note);
+        CHECK(!strcmp(menu_ant_value(an[i].set, note), an[i].value));
+        CHECK(menu_ant_expected(an[i].set, "", note) == an[i].corner);      /* before the first ant_active= */
+        CHECK(menu_ant_expected(an[i].set, "ANT2", note) == an[i].set);     /* then ant_active= decides */
     }
 
     char name[4] = "";
@@ -1045,7 +1152,7 @@ static int touched(const shown *s, int x0, int y0, int x1, int y1)
     return 0;
 }
 
-#define NOTICE40 "MP4 could not start, recording AVI now.."
+#define NOTICE40 "Recording failed: storage full or slow.."
 static n3_menu g_m;
 static hud_view g_hud;
 static ui_view view(menu_page_t page)
@@ -1059,9 +1166,9 @@ static ui_view view(menu_page_t page)
     }
     g_hud = (hud_view){ .bars = 3, .warn = WARN_NONE, .card = 0 };
     return (ui_view){ .menu = &g_m, .hud = &g_hud, .channel = "A1", .mhz = 5865, .db = -44, .rec_s = -1,
-                      .status_line = 1, .clip_name = { "DJI_0005.MP4" }, .filters_on = 4,
-                      .batt_pct = 82, .ant_label = "Quad", .ant_waves = 2, .left_shown = 1,
-                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "MP4 + HUD", "Quality", "Off", "Quad", "+1",
+                      .status_line = 1, .filters_on = 4,
+                      .batt_pct = 82, .ant_label = "Quad", .ants = 7, .left_shown = 1,
+                      .value = { "16:9", "120 %", "Off", "NTSC", "Off", "Off", "Quad", "+1",
                                  "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
 }
 
@@ -1128,7 +1235,7 @@ static void draw_pages(void)
 {
     overlay_rect r[3] = { { 0 } };
     static const int pages[] = { MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_MORE, MP_PICTURE, MP_FILTERS,
-                                 MP_RECEIVER, MP_CLIPS, MP_ASK_SCAN, MP_ASK_LEAVE };
+                                 MP_ASK_SCAN, MP_ASK_LEAVE };
     /* every tile selected in turn: inside the panel, nothing shortened */
     for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++) {
         ui_view v = view((menu_page_t)pages[p]);
@@ -1141,7 +1248,7 @@ static void draw_pages(void)
                 unsigned n = draw_checked(&v, r);
                 CHECK(n == 2);
                 CHECK(r[0].left == UI_TILE_X && r[0].right <= UI_TILE_X + UI_TILE_W && r[0].first >= UI_TILE_Y &&
-                      r[0].end <= 240);
+                      r[0].end < UI_MSG_Y_TALL); /* five rows and the helper line end above the messages */
                 CHECK(!drew_part("...")); /* nothing of ours needs shortening */
             }
     }
@@ -1149,13 +1256,19 @@ static void draw_pages(void)
     ui_view v = view(MP_MAIN);
     draw_checked(&v, r);
     CHECK(drew("Channel") && drew("A1") && drew("5865 MHz") && drew("Record") && drew("Off"));
-    CHECK(drew("Find channel") && drew("Search") && drew("Shape") && drew("16:9") && drew("Colour") && drew("120 %"));
-    CHECK(drew("Status") && drew("Clips") && drew("Play") && drew("Settings") && drew("More") && drew("Analog") &&
+    CHECK(drew("Find channel") && drew("Search") && drew("Shape") && drew("16:9"));
+    CHECK(drew("Status") && !drew("Colour") && !drew("Clips") && drew("Settings") && drew("More") && drew("Analog") &&
           drew("Leave"));
     CHECK(!drew("Pick another channel") && !drew("Back to the first page")); /* the first page has no helper line */
     v.rec_s = 134;
     draw_checked(&v, r);
     CHECK(drew("2 min"));
+    v.value[SET_STATUS_LINE] = "On"; /* the only "Off" left would be Record's */
+    v.rec_s = -2; /* DJI's recorder needs a second or more */
+    draw_checked(&v, r);
+    CHECK(drew("Starting") && !drew("Off") && !drew_part("..."));
+    v.rec_s = 134;
+    draw_checked(&v, r);
     second = screen;
     menu_key(&g_m, MK_DOWN, 11 * S);
     draw_checked(&v, r);
@@ -1167,27 +1280,28 @@ static void draw_pages(void)
 
     v = view(MP_MORE);
     draw_checked(&v, r);
-    CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
-          drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back"));
+    CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && !drew("Receiver") &&
+          drew("Antenna") && drew("Quad") && drew("Bandwidth") && drew("20 MHz next start") && !drew("Recording") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
     CHECK(drew("Brightness, contrast and more"));
+    v = view(MP_MORE);
     v.picture_adjusted = 1;
     v.filters_on = 3;
     draw_checked(&v, r);
     CHECK(drew("Adjusted") && drew("3 of 4 on") && !drew("All on"));
-    g_m.row = 2;
-    draw_checked(&v, r);
-    CHECK(drew("Back to the first page"));
-    v = view(MP_PICTURE);
     g_m.row = 3;
     draw_checked(&v, r);
-    CHECK(drew("More") && drew("Back") && drew("Back to More") && drew("Brightness") && drew("Black and white"));
+    CHECK(drew("Back to the first page"));
+    g_m.row = 1;
+    draw_checked(&v, r);
+    CHECK(drew("Joins all 4 antenna inputs"));
+    v = view(MP_PICTURE);
+    g_m.row = 4;
+    draw_checked(&v, r);
+    CHECK(drew("More") && drew("Back") && drew("Back to More") && drew("Brightness") && drew("Black and white") &&
+          drew("Colour") && drew("Auto level") && drew("NTSC V-sign"));
     v = view(MP_FILTERS);
     draw_checked(&v, r);
     CHECK(drew("Streak filter") && drew("Mono comb") && drew("Chroma smooth") && drew("Weak-signal adapt"));
-    v = view(MP_RECEIVER);
-    draw_checked(&v, r);
-    CHECK(drew("Antenna") && drew("Decoder") && drew("Auto level") && drew("NTSC V-sign") && drew("Bandwidth") &&
-          drew("20 MHz next start") && drew("Joins all 4 antenna inputs"));
 
     v = view(MP_LOADING);
     v.batt_pct = -1; /* the bar moves; it shows no made-up progress */
@@ -1226,21 +1340,6 @@ static void draw_pages(void)
     draw_checked(&v, r);
     CHECK(memcmp(&second, &screen, sizeof screen));
 
-    v = view(MP_CLIPS);
-    v.clip_name[0] = NULL;
-    v.clip_note = "Stop recording first";
-    draw_checked(&v, r);
-    CHECK(drew("Stop recording first") && !drew_part("..."));
-    v.clip_note = NULL;
-    draw_checked(&v, r);
-    CHECK(drew("No recordings yet"));
-    v.clip_name[0] = "DJI_0007.MP4";
-    v.clip_name[1] = "DJI_0006.MP4";
-    v.clip_name[2] = "N3_0005.AVI";
-    v.clip_pick = 1;
-    draw_checked(&v, r);
-    CHECK(drew("DJI_0007.MP4") && drew("DJI_0006.MP4") && drew("N3_0005.AVI") && !drew("No recordings yet"));
-
     v = view(MP_ASK_SCAN);
     draw_checked(&v, r);
     CHECK(drew("Find your channel?") && drew("Stay") && drew("Search"));
@@ -1254,14 +1353,15 @@ static void draw_help(void)
 {
     overlay_rect r[3] = { { 0 } };
     static const char *const onoff[] = { "On", "Off", NULL };
-    static const char *const values[SET_COUNT][5] = {
-        [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
-        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
-        [SET_DECODER] = { "Hybrid", "Quality" }, [SET_VSIGN] = { "+1", "-1" },
-        [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start" },
+    static const char *const values[SET_COUNT][10] = {
+        [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
+        [SET_STANDARD] = { "Auto", "NTSC", "PAL" },
+        [SET_VSIGN] = { "+1", "-1" },
+        [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
+                        "10 MHz only" },
         [SET_BRIGHTNESS] = { "-20", "0", "+20" }, [SET_CONTRAST] = { "-20", "0", "+20" }, [SET_GAMMA] = { "-5", "0" },
     };
-    static const menu_page_t pages[] = { MP_MORE, MP_PICTURE, MP_FILTERS, MP_RECEIVER };
+    static const menu_page_t pages[] = { MP_MORE, MP_PICTURE, MP_FILTERS };
     for (unsigned p = 0; p < sizeof pages / sizeof pages[0]; p++)
         for (int row = 0; row < menu_rows(pages[p]); row++)
             for (int col = 0; col < menu_cols(pages[p], row); col++) {
@@ -1270,40 +1370,34 @@ static void draw_help(void)
                 g_m.col = col;
                 const int kind = menu_tile(pages[p], row, col);
                 const char *const *list_of = kind < SET_COUNT && values[kind][0] ? values[kind] : onoff;
-                for (int i = 0; i < 5 && list_of[i]; i++) {
+                for (int i = 0; i < 10 && list_of[i]; i++) {
                     if (kind < SET_COUNT) v.value[kind] = list_of[i];
                     const char *help = pages[p] == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                                     : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "", 0);
+                                     : ui_help(kind, kind < SET_COUNT ? v.value[kind] : "");
                     CHECK(help != NULL);
                     draw_checked(&v, r);
                     if (help && !drew(help)) { failures++; printf("help not drawn: %d %s\n", kind, help); }
                     CHECK(!drew_part("..."));
                 }
             }
-    /* the Recording tile while a recording runs: its value stays, the line says why */
-    ui_view v = view(MP_MORE);
-    g_m.row = 1;
-    g_m.col = 1;
-    CHECK(menu_tile(MP_MORE, 1, 1) == SET_FORMAT);
-    v.value[SET_FORMAT] = "AVI";
-    v.rec_s = 30;
-    draw_checked(&v, r);
-    CHECK(drew("Stop recording first") && drew("AVI"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
-    CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad", 0), "Joins all 4 antenna inputs"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual", 0), "Joins antennas 2 and 3"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto", 0), "Uses the best single antenna"));
-    CHECK(!strcmp(ui_help(SET_ANTENNA, "2", 0), "Antenna 2 only"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start", 0), "Stronger colour, one antenna"));
-    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz", 0), "Best on a weak signal"));
-    CHECK(!strcmp(ui_help(SET_BW, "On", 0), "Can be easier to see when weak"));
-    CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low", 0), "Crisper edges, more grain"));
-    CHECK(!strcmp(ui_help(SET_DECODER, "Quality", 0), "The older decoder, to compare"));
-    CHECK(!strcmp(ui_help(TILE_BACK, "", 0), "Back to More"));
-    CHECK(ui_help(TILE_CHANNEL, "", 0) == NULL && ui_help(SET_ASPECT, "16:9", 0) == NULL);
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad"), "Joins all 4 antenna inputs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual"), "Joins antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Auto"), "Uses the best single antenna"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "2"), "Antenna 2 only"));
+    /* true with one, two or four antennas at 20 MHz */
+    CHECK(!strcmp(ui_help(SET_RF_BW, "20 MHz next start"), "The normal setting"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz, 20 failed"), "20 MHz did not work this time"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz only"), "20 MHz is not available here"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 1 now"), "At 20 MHz one antenna runs"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Quad, 2 now"), "At 20 MHz antennas 2 and 3"));
+    CHECK(!strcmp(ui_help(SET_ANTENNA, "Dual, 4 now"), "At 20 MHz all 4 antennas run"));
+    CHECK(!strcmp(ui_help(SET_RF_BW, "10 MHz"), "Worth a try on a weak signal"));
+    CHECK(!strcmp(ui_help(SET_BW, "On"), "Can be easier to see when weak"));
+    CHECK(!strcmp(ui_help(SET_SHARPNESS, "Low"), "Crisper edges, more grain"));
+    CHECK(!strcmp(ui_help(TILE_BACK, ""), "Back to More"));
+    CHECK(ui_help(TILE_CHANNEL, "") == NULL && ui_help(SET_ASPECT, "16:9") == NULL);
     /* the first page and the questions draw no helper line */
-    v = view(MP_MAIN);
+    ui_view v = view(MP_MAIN);
     draw_checked(&v, r);
     CHECK(!drew("Back to the first page") && !drew("Back to More"));
 }
@@ -1400,20 +1494,32 @@ static void draw_hud(void)
     g_hud = (hud_view){ .bars = 3, .warn = WARN_WEAK, .card = 0 };
     CHECK(draw_checked(&v, r) == 1 && !drew("Weak signal"));
 
-    /* the left corner: what runs, its waves; hidden by smart hide */
+    /* the left corner: what runs, and the drawing of the goggles with those antennas lit */
     v = view(MP_CLOSED);
     v.ant_label = "Auto 2";
-    v.ant_waves = 0;
     v.wide = 1;
     draw_checked(&v, r);
     CHECK(drew("Auto 2") && drew("20 MHz") && !drew("10 MHz"));
-    second = screen;
-    v.ant_waves = 2;
-    draw_checked(&v, r);
-    CHECK(memcmp(&second, &screen, sizeof screen));
-    v.left_shown = 0;
-    draw_checked(&v, r);
-    CHECK(!drew("Auto 2") && !drew("5865") && !touched(&screen, 0, 0, 300, 360) && drew("-44 dB"));
+    for (int tall = 0; tall < 2; tall++) {
+        static shown ants[8];
+        v.tall = tall;
+        /* smart hide takes the texts; the drawing stays, on the same pixels */
+        const int right = UI_EDGE + ui_icon_w(UI_IC_N3) + 1, top = UI_BASE - 12;
+        for (unsigned a = 0; a < 8; a++) {
+            v.ants = a;
+            v.left_shown = 1;
+            draw_checked(&v, r);
+            second = screen;
+            v.left_shown = 0;
+            draw_checked(&v, r);
+            ants[a] = screen;
+            CHECK(!drew("Auto 2") && !drew("5865") && drew("-44 dB"));
+            CHECK(touched(&screen, UI_EDGE, top, right, 360) && !touched(&screen, right, 0, 300, 360));
+            for (int y = 3 * top; y < 1080; y++)
+                CHECK(!memcmp(&screen.y[y][3 * UI_EDGE], &second.y[y][3 * UI_EDGE], (size_t)(3 * right - 3 * UI_EDGE)));
+            for (unsigned o = 0; o < a; o++) CHECK(memcmp(&ants[o], &ants[a], sizeof screen));
+        }
+    }
 
     /* Status off: no corners, messages still */
     v = view(MP_CLOSED);
@@ -1456,7 +1562,7 @@ static void draw_hud(void)
     CHECK(draw_checked(&v, r) == 2 && drew("No signal") && !drew_part("..."));
 
     /* 4:3: each corner stacks in its black side bar */
-    static const menu_page_t tall_pages[] = { MP_CLOSED, MP_MAIN, MP_CHANNEL, MP_RECEIVER, MP_ASK_LEAVE };
+    static const menu_page_t tall_pages[] = { MP_CLOSED, MP_MAIN, MP_CHANNEL, MP_PICTURE, MP_ASK_LEAVE };
     for (unsigned i = 0; i < sizeof tall_pages / sizeof tall_pages[0]; i++) {
         v = view(tall_pages[i]);
         v.tall = 1;
@@ -1468,9 +1574,9 @@ static void draw_hud(void)
         CHECK(drew("Auto 3") && drew("5865") && drew("20 MHz") && drew("-44 dB") && drew("82 %") && drew("59:59"));
 #if UI_CORNERS_STACK_43
         /* the 4:3 picture is 80..560; the bars either side are black */
-        CHECK(!touched(&screen, 80, 241, 560, 360) && touched(&screen, 8, 290, 80, 360) && touched(&screen, 560, 290, 632, 360));
+        CHECK(!touched(&screen, 80, 260, 560, 360) && touched(&screen, 8, 290, 80, 360) && touched(&screen, 560, 290, 632, 360));
 #else
-        CHECK(!touched(&screen, 0, 241, 640, 336)); /* the one line of 16:9 */
+        CHECK(!touched(&screen, 0, 260, 640, 336)); /* the one line of 16:9 */
 #endif
         g_hud.warn = WARN_NOTICE;
         v.notice = "Saved DJI_0005";
@@ -1657,22 +1763,29 @@ static int icon_ink(int icon, int *first, int *last)
 }
 static void draw_icons(void)
 {
-    static const int height[UI_ICONS] = { 14, 14, 14, 14, 14, 14, 14, 14, 12, 12, 12, 8, 8, 8, 9, 6, 6, 12 };
+    /* in display pixels; the goggles are the tallest thing on a corner line */
+    static const int height[UI_ICONS] = { 42, 42, 42, 42, 42, 42, 42, 42, 43, 43, 43, 43, 43, 24, 24, 24, 27, 18, 18, 36 };
     for (int i = 0; i < UI_ICONS; i++) {
         list = (ui_list){ 0 };
         ui_area(&list, 0, 0, 640, 360);
         ui_icon_at(&list, 100, 100, i, UI_FG);
         CHECK(list.count == 1 && list.item[0].text == 2);
-        CHECK(ui_icon[i].h == 3 * height[i] && ui_icon_w(i) == (ui_icon[i].w + 2) / 3);
-        const int top = 100 - (ui_icon[i].h / 2 + 2) / 3, end = 100 + (ui_icon[i].h + 2) / 6 + 1;
+        CHECK(ui_icon[i].h == height[i] && ui_icon_w(i) == (ui_icon[i].w + 2) / 3);
+        const int top = 100 - (2 - ui_icon[i].y) / 3, end = 100 + (ui_icon[i].h + ui_icon[i].y + 2) / 3 + 1; /* a colour row is 2 high */
         show(&screen, &list);
         CHECK(touched(&screen, 100, top, 100 + ui_icon_w(i), end));
         CHECK(!touched(&screen, 0, 0, 640, top) && !touched(&screen, 0, end, 640, 360) &&
               !touched(&screen, 0, 0, 100, 360) && !touched(&screen, 100 + ui_icon_w(i), 0, 640, 360));
     }
-    int f, l0, l1, l2;
-    const int a0 = icon_ink(UI_IC_ANT0, &f, &l0), a1 = icon_ink(UI_IC_ANT1, &f, &l1), a2 = icon_ink(UI_IC_ANT2, &f, &l2);
-    CHECK(a0 < a1 && a1 < a2);
+    /* the goggles: one frame for the outline and the lit parts; as the pilot wears them: Ant2 on top at the right,
+     * Ant3 on top at the left, equal in size, and the two patches between them, RX0 at the left */
+    int f2, l2, f3, l3, f0, l0, f1, l1;
+    const int n3 = ui_icon[UI_IC_N3].w;
+    const int a2 = icon_ink(UI_IC_N3_ANT2, &f2, &l2), a3 = icon_ink(UI_IC_N3_ANT3, &f3, &l3);
+    CHECK(icon_ink(UI_IC_N3_RX0, &f0, &l0) > 0 && icon_ink(UI_IC_N3_RX1, &f1, &l1) > 0);
+    CHECK(f3 < f0 && l3 < n3 / 2 && l0 < n3 / 2 && f1 > n3 / 2 && f2 > n3 / 2 && l2 > l1);
+    CHECK(a2 > 0 && a2 - a3 < a2 / 10 && a3 - a2 < a2 / 10);
+    for (int i = UI_IC_N3_ANT2; i <= UI_IC_N3_RX1; i++) CHECK(ui_icon[i].w == n3 && ui_icon[i].h == ui_icon[UI_IC_N3].h);
     int sf, sl, lf, ll;
     icon_ink(UI_IC_BW_SHORT, &sf, &sl);
     icon_ink(UI_IC_BW_LONG, &lf, &ll);
@@ -1719,6 +1832,151 @@ static void suite_draw(void)
     draw_rows_alone();
 }
 
+/* ---- the status line's cache (n3_ui_cache.h) ---- */
+
+static unsigned dice_state = 1;
+static int dice(int n)
+{
+    dice_state = dice_state * 1103515245u + 12345u;
+    return (int)((dice_state >> 16) % (unsigned)n);
+}
+
+/* The list over a picture of noise: with the cache and without must give the same bytes. */
+static void cache_same(ui_list *l)
+{
+    const struct ui_cache *const cache = l->cache;
+    static uint8_t noise[1920 + 1080];
+    int differ = 0;
+    for (size_t i = 0; i < sizeof noise; i++) noise[i] = (uint8_t)dice(256);
+    for (int y = 0; y < 1080; y++)
+        for (int chroma = 0; chroma <= !(y & 1); chroma++) {
+            uint8_t a[1920], b[1920];
+            if (!ui_on_row(l, y, chroma)) continue;
+            memcpy(a, noise + (y * 7 + chroma) % 1080, sizeof a);
+            memcpy(b, a, sizeof b);
+            ui_compose(a, y, chroma, l);
+            l->cache = NULL;
+            ui_compose(b, y, chroma, l);
+            l->cache = cache;
+            differ += !!memcmp(a, b, sizeof a);
+        }
+    CHECK(!differ);
+}
+
+/* Parts of the list that are drawn from their items; -1 when one can never be recorded. */
+static int cache_missing(const struct ui_cache *c)
+{
+    int n = 0;
+    for (unsigned k = 0; k < c->parts; k++) {
+        if (c->on[k].part->state < 0) return -1;
+        n += !c->on[k].part->state;
+    }
+    return n;
+}
+
+/* Every value a blend can meet, also for blends on top of each other. */
+static void cache_blends(void)
+{
+    static struct ui_cache c;
+    static ui_list l;
+    ui_clear(&l);
+    ui_area(&l, 0, 100, 640, 12);
+    for (int i = 0; i < 8; i++) {
+        ui_text(&l, 10 + i, 110, UI_STATUS, "8 %", i & 1 ? UI_WHITE : UI_SHADE);
+        ui_rounded(&l, 300 + 9 * i, 101, 8, 9, 3, UI_AMBER);
+    }
+    l.cache = NULL;
+    for (int round = 0; round < 6; round++) {
+        ui_cache_find(&c, &l);
+        for (int y = 300; y < 336; y++)
+            for (int under = 0; under < 256; under++) {
+                uint8_t a[1920], b[1920];
+                memset(a, under, sizeof a);
+                memset(b, under, sizeof b);
+                ui_compose(a, y, !(under & 1) && !(y & 1), &l);
+                l.cache = NULL;
+                ui_compose(b, y, !(under & 1) && !(y & 1), &l);
+                l.cache = &c;
+                if (memcmp(a, b, sizeof a)) { CHECK(!"a blend differs"); return; }
+            }
+        ui_cache_build(&c);
+    }
+}
+
+static void suite_cache(void)
+{
+    static struct ui_cache cache;
+    static const int pages[] = { MP_CLOSED, MP_CLOSED, MP_CLOSED, MP_MAIN, MP_PICTURE, MP_CHANNEL, MP_LOADING, MP_ASK_LEAVE };
+    static const char *const ants[] = { "2", "3", "Dual", "Quad", "Auto", "Auto 2", "Auto 3" };
+    static const char *const notices[] = { "Saved DJI_0005.MP4", "SD card full", NOTICE40 };
+    cache_blends();
+    long parts = 0, ready = 0;
+    unsigned blocks_most = 0;
+    for (int seq = 0; seq < 60; seq++) {
+        ui_view v = view((menu_page_t)pages[dice(8)]);
+        ui_draw(&list, &v);
+        CHECK(!list.cache);
+        for (int step = 0; step < 40; step++) {
+            /* mostly the same picture again, or one thing that changed */
+            switch (dice(24)) {
+            case 0: v = view((menu_page_t)pages[dice(8)]); break;
+            case 1: case 2: case 3: v.db = -20 - dice(95); break;
+            case 4: v.batt_pct = dice(102) - 1; break;
+            case 5: v.rec_s = v.rec_s < 0 ? dice(6000) : -1; break;
+            case 6: case 7: if (v.rec_s >= 0) v.rec_s++; v.anim_ms += 1000; break;
+            case 8: v.trend = dice(3) - 1; break;
+            case 9: v.tall = !v.tall; break;
+            case 10: v.left_shown = !v.left_shown; break;
+            case 11: v.ant_label = ants[dice(7)]; v.ants = (unsigned)dice(8); break;
+            case 12: v.mhz = dice(4) ? 5300u + (unsigned)dice(700) : 0; break;
+            case 13: v.wide = !v.wide; break;
+            case 14: g_hud.bars = dice(5); g_hud.weak = dice(2); break;
+            case 15: g_hud.gone = !g_hud.gone; break;
+            case 16: g_hud.card = !g_hud.card; break;
+            case 17: g_hud.warn = dice(2) ? WARN_NO_SIGNAL : dice(2) ? WARN_WEAK : WARN_NONE; break;
+            case 18: g_hud.warn = WARN_NOTICE; v.notice = notices[dice(3)]; v.notice_bad = dice(2); break;
+            case 19: v.status_line = !v.status_line; break;
+            case 20: v.searching = v.searching ? 0 : 5771; v.status_line = !v.searching; break;
+            }
+            ui_draw(&list, &v);
+            CHECK(!list.cache && list.status <= list.count && (v.status_line || list.status == list.count));
+            if (v.status_line) ui_cache_find(&cache, &list);
+            cache_same(&list);
+            if (!v.status_line) continue;
+            CHECK(cache.on[0].first == list.status && cache.on[cache.parts - 1].end == list.count);
+            const int before = cache_missing(&cache);
+            CHECK(before >= 0);
+            parts += cache.parts;
+            ready += (long)cache.parts - before;
+            ui_cache_build(&cache);
+            CHECK(cache_missing(&cache) == (before > UI_PART_BUILDS ? before - UI_PART_BUILDS : 0));
+        }
+        /* a banner (start-up) after a cached picture shows nothing of it */
+        ui_banner(&list, "Starting the picture | Please wait");
+        CHECK(!list.cache);
+        show(&screen, &list);
+        static ui_list fresh;
+        ui_banner(&fresh, "Starting the picture | Please wait");
+        show(&second, &fresh);
+        CHECK(!memcmp(&screen, &second, sizeof screen));
+    }
+    for (int i = 0; i < UI_SLOTS; i++)
+        if (cache.slot[i].state == 1 && cache.slot[i].first[UI_PART_ROWS / 2 * 3] > blocks_most)
+            blocks_most = cache.slot[i].first[UI_PART_ROWS / 2 * 3];
+    CHECK(ready * 10 > parts * 7);
+    printf("cache: %ld of %ld parts were ready, at most %u blocks in one\n", ready, parts, blocks_most);
+
+    /* a value that moves between two neighbours is recorded once */
+    ui_view v = view(MP_CLOSED);
+    for (int i = 0; i < 40; i++) {
+        v.db = -61 - (i & 1);
+        ui_draw(&list, &v);
+        ui_cache_find(&cache, &list);
+        if (i >= 20) CHECK(!cache_missing(&cache));
+        ui_cache_build(&cache);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *suite = argc > 1 ? argv[1] : "";
@@ -1729,6 +1987,7 @@ int main(int argc, char **argv)
     if (!strcmp(suite, "readings")) suite_readings();
     if (!strcmp(suite, "channel")) suite_channel();
     if (!strcmp(suite, "search")) suite_search();
+    if (!strcmp(suite, "cache")) suite_cache();
     printf("%s: %d checks, %d failed\n", suite, checks, failures);
     return !checks || failures;
 }

@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from . import bundle as _bundle
+from . import bundle as _bundle, package_check
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
@@ -836,6 +836,8 @@ class AnalogController:
         has_scratch = "SCRATCH=1" in out
         has_persist, persist_detail = self.dev.check_persistent_root()
         if persist_detail.startswith(PERSIST_UNKNOWN):
+            if package_check.INCOMPLETE in persist_detail:
+                return False, f"Nothing was removed. {package_check.INCOMPLETE}"
             return False, (
                 "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
                 f"Check the USB driver on the Device page, then try again. ({persist_detail})"
@@ -1147,7 +1149,7 @@ class AnalogController:
             return False, "Analog was started again on the goggles, so it is still running."
         state = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
-            "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request; "
+            "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request djirec.active; "
             'do [ ! -e "$f" ] || exit 1; done; '
             "grep -c 0x1c00 /proc/net/unix"
         )
@@ -1218,13 +1220,11 @@ class AnalogController:
             return True, rows, f"Scanned {len(rows)} channels"
         return False, [], (r.stdout + "\n" + r.stderr).strip() or "No scan rows returned"
 
-    def set_dvr(self, action: str = "toggle", preset: str = "auto") -> tuple[bool, str]:
-        """Start, stop, or toggle on-goggles AVC or MJPEG DVR recording during Analog."""
+    def set_dvr(self, action: str = "toggle") -> tuple[bool, str]:
+        """Start, stop, or toggle on-goggles recording during Analog."""
         act = action.strip().lower()
         if act not in ("start", "stop", "toggle"):
             return False, f"Invalid DVR action {action!r} (expected start, stop, or toggle)"
-        if preset not in ("auto", "avi", "mp4", "mp4-osd"):
-            return False, f"Invalid DVR preset {preset!r}"
         if not self._has_adb():
             return False, "ADB not connected"
         r = self.dev.shell(
@@ -1232,26 +1232,29 @@ class AnalogController:
             f"pgrep -x s2_sdr_daemon >/dev/null 2>&1 || {ANALOG_LIVE_CHECK} || {{ echo NO_DAEMON; exit 0; }}; "
             + (
                 "" if act == "stop"
-                else "grep -q '^recording=1' avc.status analog.status 2>/dev/null || "
+                else "grep -q '^recording=1' avc.status 2>/dev/null || "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
-            + f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
-            f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
+            + f"echo '{act}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
-            f"else echo 'record-{act}' >> analog.cmd || exit 1; fi; "
             "sleep 0.6; i=0; "
             + (
-                # The MP4 worker reports only once the encoder is up, about a second in.
-                "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null "
-                "&& [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
+                # The MP4 worker reports only once the encoder is up, about a second in. DJI's recorder
+                # may need 6 s to answer, and our own takes over when it does not: up to 12 s in all, but
+                # after 5 s only while a recorder still starts.
+                "while ! grep -q '^recording=1' avc.status 2>/dev/null && [ $i -lt 114 ] "
+                "&& { [ $i -lt 50 ] || [ -f avc.request ] || [ -f djirec.active ]; }; "
+                "do sleep 0.1; i=$((i+1)); done; "
                 if act == "start"
-                else "while [ ! -f avc.request ] && grep -q '^recording=1' avc.status 2>/dev/null "
-                "&& [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; "
+                # DJI's recorder that still starts cannot be stopped before it records.
+                else "while [ ! -f avc.request ] "
+                "&& grep -q -e '^recording=1' -e '^state=starting' avc.status 2>/dev/null "
+                "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
             +
-            "if [ -f avc.status ]; then cat avc.status; else cat analog.status; fi",
-            timeout=9.0,
+            "if [ -f avc.status ]; then cat avc.status; else echo recording=0; fi",
+            timeout=20.0 if act == "start" else 13.0,
         )
         if r.returncode:
             return False, "DVR control failed or the renderer did not acknowledge the request."
@@ -1281,13 +1284,14 @@ class AnalogController:
             return False, [], "ADB not connected"
         result = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
-            "active=$(if [ -f avc.status ]; then cat avc.status; else cat analog.status 2>/dev/null; fi); "
+            "active=$(cat avc.status 2>/dev/null); "
             "busy=$(echo \"$active\" | grep -q '^recording=1' && echo \"$active\" | sed -n 's/^dvr_file=//p'); "
             f"for d in {' '.join(DVR_ROOTS)}; do "
             '[ -d "$d" ] || continue; for f in "$d"/*.[aA][vV][iI] "$d"/*.[mM][pP]4 "$d"/*.[mM][oO][vV]; do '
             '[ -f "$f" ] && [ ! -L "$f" ] && [ "$f" != "$busy" ] || continue; '
-            'case "$f" in */100MEDIA/DJI_*) '
-            '[ "$(dd if="$f" bs=1 skip=44 count=13 2>/dev/null)" = OpenN3Display ] || continue;; esac; '
+            # DJI's own clips stay out of the list: ours carry a mark, in a .MOV of DJI's recorder at 80.
+            'case "$f" in */100MEDIA/DJI_*) at=44; case "$f" in *.[mM][oO][vV]) at=80;; esac; '
+            '[ "$(dd if="$f" bs=1 skip=$at count=13 2>/dev/null)" = OpenN3Display ] || continue;; esac; '
             "stat -c '%Y %s %n' \"$f\" 2>/dev/null; done; done",
             timeout=15.0,
         )
@@ -1307,7 +1311,7 @@ class AnalogController:
     def pull_dvr_clip(
         self, remote_path: str | None = None, local_dir: Path | None = None
     ) -> tuple[bool, Path | None, str]:
-        """Pull an AVI, MOV or MP4 DVR clip from the goggles to the local PC."""
+        """Pull a DVR clip (MOV or MP4, or an AVI of an older version) from the goggles to the local PC."""
         if not self._has_adb():
             return False, None, "ADB not connected"
         target = remote_path

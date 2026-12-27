@@ -36,7 +36,7 @@ def test_constants_match_headers(sim) -> None:
     hook = (SDR / "s2_ap_hook.c").read_text(encoding="utf-8")
     assert "#define RING_SHORT_CHUNK 4096u" in snap and sim.RING_SHORT_CHUNK == 4096
     assert "#define IQ_BW5_MAX         0x0008a000u" in hook and sim.RING_LEN == 0x8A000
-    assert sim.SNAP_V1 == 253952 and sim.SNAP_V2 == 311296 and sim.YIELD_GUARD == 188416
+    assert sim.SNAP_V1 == 253952 and sim.SNAP_V2 == 434176 and sim.YIELD_GUARD == 188416
     for name, val in (("BW5V2_YIELD_LOW", sim.YIELD_LOW), ("BW5V2_YIELD_EARLY", sim.YIELD_EARLY),
                       ("BW5V2_TICK_B", 245760), ("BW5V2_YIELD_EVERY", 25), ("BW5V2_FM_FLAG", 0x10000)):
         m = re.search(rf"#define {name}\s+(0x[0-9a-f]+|\d+)u", v2)
@@ -93,7 +93,7 @@ def test_opt_in_wiring() -> None:
     offload = (SDR / "sdr" / "s2_cp_offload.h").read_text(encoding="utf-8")
     assert "#define ODJI_CAP_BW5_V2     (1u << 3)" in offload
     assert "#define ODJI_CAP_BW5_V2      (1u << 3)" in daemon
-    # the hook acts only on the flag, and only on the short ring (20 MHz, or the QUAD4R ring at 16 B a sample)
+    # the hook acts only on the flag, and only on the short ring (the high ring at 16 B a sample, not QUAD4R's 8 B)
     assert "const int      v2_req     = (flags & BW5V2_FM_FLAG) != 0u;" in hook
     assert "const int      bw5v2      = v2_req && short_ring;" in hook
     # the daemon: on by default since v0.6.0 (off with no_bw5_v2 or set-bw5-v2 0), sent at 20 MHz or for QUAD,
@@ -101,7 +101,7 @@ def test_opt_in_wiring() -> None:
     assert "static volatile u32 g_bw5_v2 = 1u;" in daemon
     assert "g_bw5_v2 = path_exists(PATH_NO_BW5_V2) ? 0u : 1u;" in daemon
     assert "return g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && g_rf_bw == 5u ? 1 : 0;" in daemon
-    assert ("if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && sel_ant == ANT_QUAD)))"
+    assert ("if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && (sel_ant == ANT_QUAD || drop))))"
             " fm_flags |= FM_FLAG_BW5_V2;") in daemon
     assert 'PATH_NO_BW5_V2 ODJI_DIR "/no_bw5_v2"' in daemon and 'starts_with(line, "set-bw5-v2 ")' in daemon
     assert "exp_bw5_v2" not in daemon
@@ -110,8 +110,14 @@ def test_opt_in_wiring() -> None:
     # rule 5: a wait for a TX slot sends the v2 loop back to the poll and snap before it reads
     wait = hook[hook.index("while ((tx_slot_seq - g_tx_rd) >= TX_RING_SLOTS) {"):]
     wait = wait[:wait.index("uint32_t slot = tx_slot_seq & TX_RING_MASK;")]
-    assert "if (bw5v2 && tw != 0u) continue;" in wait
-    assert wait.index("if (g_tx_err || tw > 1500u) break;") < wait.index("if (bw5v2 && tw != 0u) continue;")
+    assert wait.index("if (g_tx_err || ++tx_wait > 1500u) break;") < wait.index("if (bw5v2) { v2_due = 1; break; }") \
+        < wait.index("VTASK_DELAY(1);") < wait.index("if (g_tx_err || tx_wait > 1500u) break;") \
+        < wait.index("if (v2_due) continue;") < wait.index("tx_wait = 0u;")
+    # the 1,500-tick limit counts over all passes: tx_wait lives outside the loop and is cleared by a free slot alone
+    loop = hook[hook.rindex("void run_iq_field_fm("):]
+    loop = loop[:loop.index("\n}\n")]
+    assert loop.count("tx_wait    = 0u;") == 1 and loop.count("tx_wait = 0u;") == 1
+    assert loop.index("tx_wait    = 0u;") < loop.index("while (produced < total_out_bytes")
 
 
 def test_ap_linker_guard() -> None:

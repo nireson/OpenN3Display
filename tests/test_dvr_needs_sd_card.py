@@ -17,7 +17,7 @@ stat() {{ case "$3" in */sdcard0) {card} ;; */media_rw) echo 7 ;; esac; }}
 CARD, NO_CARD, PLAIN_FOLDER = "echo 12", "return 1", "echo 7"
 
 
-def _run(ctl, goggles, monkeypatch, card: str, action: str, preset: str = "auto", before: int = 0):
+def _run(ctl, goggles, monkeypatch, card: str, action: str, before: int = 0):
     run_dir = goggles.path("/data/local/tmp/odji")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "avc.status").write_bytes(f"recording={before}\n".encode())
@@ -27,15 +27,14 @@ def _run(ctl, goggles, monkeypatch, card: str, action: str, preset: str = "auto"
     stubs = STUBS.format(card=card, after=0 if action == "stop" else 1 - before if action == "toggle" else 1)
     monkeypatch.setattr(ctl, "_has_adb", lambda: True)
     monkeypatch.setattr(ctl.dev, "shell", lambda cmd, timeout=20.0: goggles.shell(stubs + cmd, timeout))
-    ok, msg = ctl.set_dvr(action, preset)
+    ok, msg = ctl.set_dvr(action)
     return ok, msg, (run_dir / "asked").exists()
 
 
 @pytest.mark.parametrize("card", [NO_CARD, PLAIN_FOLDER])
-@pytest.mark.parametrize("action,preset", [("start", "auto"), ("start", "avi"), ("start", "mp4"),
-                                           ("start", "mp4-osd"), ("toggle", "auto")])
-def test_start_without_a_card_is_refused_at_once(ctl, goggles, monkeypatch, card, action, preset) -> None:
-    ok, msg, asked = _run(ctl, goggles, monkeypatch, card, action, preset)
+@pytest.mark.parametrize("action", ["start", "toggle"])
+def test_start_without_a_card_is_refused_at_once(ctl, goggles, monkeypatch, card, action) -> None:
+    ok, msg, asked = _run(ctl, goggles, monkeypatch, card, action)
     assert not ok and msg == "No SD card in the goggles. Put one in to record."
     assert not asked
 

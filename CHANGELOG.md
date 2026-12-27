@@ -2,6 +2,37 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.7.0] — (2026-12-27)
+
+Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
+
+- **The Analog settings start fresh once.** The first update from v0.6.3 or older drops the saved settings and the channel on the goggles. Later updates keep what users save. New defaults: 20 MHz (was 10), 4:3 (was 16:9), Auto level on and Chroma smooth on (both were off). Channel R5 and Quad stay the defaults. `[LIVE]` (§54.7)
+- **Analog: lower latency.**
+  - Rows ahead of the scan: each strip is drawn just before the LCD reads it, at DJI's 60 or 59.94 Hz. The LCD's timing is not changed. Whole pictures are still drawn while the menu is open. Under 30 ms glass-to-glass on average in our test (29.6 ms over 42 flashes, 95 % range of the average 27.7 to 31.4 ms, filmed at 120 pictures a second with one analog camera and one Goggles N3). Not comparable with the 40–50 ms of v0.6.3, which was another film and setup. `[LIVE]` (§49 to §51, §54.4, [ANALOG_LCD_TIMING.md](docs/ANALOG_LCD_TIMING.md))
+  - NTSC pictures are decoded in shorter strips, and the last radio samples are handed over sooner (#57 by NatasFX). `[LIVE]`
+  - Log files are written by a thread of their own, so slow storage can't hold up a picture. `[LIVE]` (§51)
+- **Analog: Quad repaired** (#62).
+  - Quad no longer refuses to start. v0.6.1 to v0.6.3 expected 16 bytes a sample where the radio sends 8, and v0.6.2 and v0.6.3 took that for half speed and refused. Goggles that report their antenna table only after the first tuning are checked again afterwards. `[LIVE]`, the second part confirmed by the reporter with a development build
+  - New antenna weights and a detector that follows the radio's changing DC offset. Dual, Auto, 2 and 3 use this detector too. On a weak signal Quad held the sync better than Dual. `[LIVE]` (§41 to §46)
+- **Analog: 20 MHz on all selected antennas**, and the default. v0.6.3 used one antenna. The colors are matched to 10 MHz (NTSC). `[LIVE]` (§42, §50, §52) If the radio refuses 20 MHz, Analog goes on at 10 MHz and the menu says so. `[OFFLINE]`
+- **Analog: picture.**
+  - The radio's quick DC correction, a cause of the short black dashes, is off while Analog runs. The change is in radio RAM only. To compare: file `no_quick_dc_off`. `[LIVE]` at 20 MHz on a strong signal (§53)
+  - The gain reacts faster to a signal that gets strong or weak, meant to help with the white picture of #59. The fault itself was never reproduced. (§43, §54.6)
+  - Better handling of overexposed pictures and less ghosting in fast motion. `[OFFLINE]` (§43)
+- **Recording: DJI's own recorder** (1080p MOV, about 21 Mbit/s) with the times of the clip corrected, so that it plays at the right speed. About 2 % of the pictures were missing in a 70 s clip, 17 to 27 % in short clips with the menu open. `[LIVE]` (§54) Our MP4 recorder with the status line takes over when DJI's fails; it runs at the priority measured in #74 by NatasFX. The takeover is `[OFFLINE]`.
+- **Goggles menu.**
+  - The joystick's directions are the right way round (#58, #75). `[LIVE]`
+  - New order: Antenna and Bandwidth are directly under Settings. Colour (before on the first page), Auto level and NTSC V-sign are under Picture. The Receiver page is gone. `[LIVE]`
+  - The Antenna and Bandwidth tiles say what really runs, for example `10 MHz, 20 failed`. `[OFFLINE]`
+  - A drawing of the goggles shows the antennas in use, and the goggles beep below 10 % battery (#57 by NatasFX). The beep has no test record on goggles.
+- **Fixed:** a start right after a stop is no longer refused; DJI's player service is restarted after Analog, because its album once did not play clips. `[LIVE]` (§46.3, §54.1) The logs of the last eight sessions are kept and are part of the support report.
+- **Removed:** the Clips page and its player, the AVI recorder, the recorder setting, the Decoder setting, and `--format` of `analog-dvr`.
+- **PC app:** a bar on every page announces a new version (#72); **Update now** lists only what is new for the goggles; the single .exe no longer calls itself damaged in the user's folder or a drive's root; an empty clip list over USB no longer claims that there are no recordings. The Portable app now always uses its own OpenDJI files. Before, a different folder in its settings or in `OPENDJI_ROOT` stopped Install and Uninstall with "missing or damaged OpenDJI files".
+- **Persistent Root: Analog could be gone after a restart with the USB cable in.** The goggles then start into charging mode first. DJI's program clears our start-up entry twice at every start, and switching on again within a second of that lost it for good. The entry now comes back within about 0.2 s, and the install asks to unplug the cable for the restart. `[LIVE]`, the fix in one restart (§22.8)
+- **Unchanged:** PC streaming and connecting.
+- **Known limits:** see the [release notes](https://github.com/nitinbngowda/OpenN3Display/releases/tag/v0.7.0). Not fixed yet: on some PCs the app can't turn ADB on (#51), and some antivirus warnings (#61).
+- **Not tested on goggles:** PAL; other goggles, including those where Quad never started in v0.6.3; outdoor flights and range; runs of 10 minutes or more; power loss while recording; our MP4 recorder taking over; the fallback from 20 to 10 MHz; the low-battery beep; many starts in a row without the USB cable. PC streaming was not run again with this version.
+
 ## [0.6.3] — (2026-12-21)
 
 - **Analog: lower glass-to-glass latency (`40–50 ms`) & stutter elimination (`s2_sdr_daemon`, `n3_analog_disp`).**
@@ -18,6 +49,7 @@ All notable changes to **OpenN3Display** are documented in this file.
   - **Weak-signal CVBS sync holdover (PR #40):** Preserves horizontal/vertical sync tracking through brief signal fades without false snow flashes.
 - **Analog DVR: 1080p60 MP4 replay at 1.0× real time (GitHub issue #46, `n3_play.h`, `n3_dvr.h`).**
   - Requests 3 H.264 frame decode threads across Cores 1–3, decodes YUV420P directly into NV12 via NEON (`play_to_nv12`), and adds `replay_pace()` frame pacing so 1080p60 clips play at real time instead of ~0.33× slow motion. Live-verified on N3 (`Replay H.264 decoder: 3 frame threads (rc=0)`, `50.2 fps` decode on 12 Mbps 1080p60, `2.5×` faster).
+  - *Correction (2026-12-24):* the 1.0× speed was never timed. 50.2 pictures/s are fewer than the 59.94 in a clip, and v0.6.3 can play slower than real time.
 - **Persistence, DVR, PC app & tooling hardening:**
   - **OpenDJI preflight check (PR #44):** Validates bundled/installed OpenDJI files before guided installation and reports missing or damaged packages cleanly.
   - **Head-tracking harness (PR #18):** Added head-tracking integration harness.

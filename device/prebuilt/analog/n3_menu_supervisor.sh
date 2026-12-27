@@ -173,13 +173,37 @@ stop_glasses_clean() {
     sleep 0.5
 }
 
+# DJI's player service can freeze while it lets go of a dji_glasses that was just stopped: it waits for
+# its own lock, and DJI's album plays nothing until a restart (1 of 15 stops, goggles, 2026-12-27).
+# Restart it while the UI is down. Never under the Analog picture (disp.pid). Same in n3_analog_launcher.sh.
+media_player_refresh() {
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
+    [ "$(getprop init.svc.dji_media_player)" = running ] || return 0
+    [ "$(grep -c 0x1c00 /proc/net/unix)" = 0 ] && [ ! -f "$RUN_DIR/disp.pid" ] || return 0
+    setprop dji.media_player 0
+    tries=0
+    while [ "$(getprop init.svc.dji_media_player)" != stopped ] && [ "$tries" -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    setprop dji.media_player 1
+    tries=0
+    while [ "$(getprop init.svc.dji_media_player)" != running ] && [ "$tries" -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    return 0
+}
+
 launch_glasses_with_menu() {
     MENU_PRELOADED=0
     if [ -f "$NO_MENU" ] || [ ! -f /vendor/mod_n3_menu.so ]; then
+        media_player_refresh
         setprop dji.glasses_service 1
         return
     fi
     stop_glasses_clean
+    media_player_refresh
     ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
     case "$ctx" in
         *start_dji_system*|*dji_services*)

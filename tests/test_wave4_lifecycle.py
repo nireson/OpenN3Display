@@ -394,7 +394,7 @@ def test_launcher_remaining_fixed_sleeps_are_the_documented_ones() -> None:
     assert "sleep 0.5" not in code
     assert 'while [ -d "$RUN_DIR/rf-switch.lock" ] && [ "$w" -lt 150 ]' in code
     sd = _func(launcher, "stop_daemons")
-    assert sd.rstrip().endswith('rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$DISP_PID"\n}')
+    assert sd.rstrip().endswith('rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$RUN_DIR/bw5_active" "$DISP_PID"\n}')
 
 
 def test_launcher_poll_timeouts_log() -> None:

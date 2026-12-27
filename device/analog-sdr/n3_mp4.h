@@ -395,25 +395,4 @@ static int mp4_finish(n3_mp4 *m) {
 static uint32_t mp4_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
-/* Offset of the moov box (0 if there is none) and its size. Reads both
- * layouts: moov at 28 (single-moov builds) or behind the free selector. */
-static long mp4_locate(FILE *f, uint32_t *size) {
-    uint8_t h[8];
-    long at = 28;
-    for (int hop = 0; hop < 2; hop++) {
-        if (fseek(f, at, SEEK_SET) || fread(h, 1, 8, f) != 8)
-            return 0;
-        uint32_t n = mp4_be(h);
-        if (!memcmp(h + 4, "moov", 4)) {
-            if (n < 8 || n > MP4_FRONT)
-                return 0;
-            *size = n;
-            return at;
-        }
-        if (hop || memcmp(h + 4, "free", 4) || n < 8 || at + n >= (long)MP4_FRONT)
-            return 0;
-        at += n;
-    }
-    return 0;
-}
 #endif

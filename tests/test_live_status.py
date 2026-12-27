@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from openn3display import device
+from openn3display import device, package_check
 from openn3display.analog import ANALOG_LIVE_CHECK, AnalogController
 from openn3display.config import StreamConfig
 from openn3display.device import DeviceController
@@ -133,5 +133,8 @@ def test_uninstall_touches_nothing_when_persistent_root_cannot_be_checked(monkey
     monkeypatch.setattr(c.dev, "shell", lambda cmd, timeout=20.0: (sent.append(cmd), answer("BUNDLE=1\nSCRATCH=1\n"))[1])
     monkeypatch.setattr(c.dev, "run_in_dji_services", lambda *_a, **_k: (4, "no USB driver"))
     ok, msg = c.uninstall_everything()
-    assert not ok and "Nothing was removed" in msg
+    assert not ok and "Nothing was removed" in msg and "USB driver" in msg
+    monkeypatch.setattr(c.dev, "run_in_dji_services", lambda *_a, **_k: (1, package_check.INCOMPLETE))
+    ok, msg = c.uninstall_everything()
+    assert not ok and msg == f"Nothing was removed. {package_check.INCOMPLETE}"
     assert not any("rm -rf" in cmd for cmd in sent)

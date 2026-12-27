@@ -3,7 +3,7 @@
  *
  * The receiver stamps each committed SHM3 slot (slot.ts_us) with the CLOCK_MONOTONIC time the field's
  * last samples arrived from Sparrow2. The renderer feeds push_us - ts_us for every pushed frame and
- * prints p50/p95 once per 2 s report. No malloc, no libc beyond <stdint.h>: one fixed array of
+ * prints p50/p95/p99 once per 2 s report. No malloc, no libc beyond <stdint.h>: one fixed array of
  * N3_LAT_CAP samples (2 s at 60 fps is 120), sorted in place at report time.
  *
  * Our own code (no receiver or radio sources): safe to include in n3_analog_disp.c. */
@@ -23,6 +23,7 @@ typedef struct {
     uint32_t n;      /* valid samples in v (<= N3_LAT_CAP) */
     uint32_t total;  /* samples offered this window, valid ones; past N3_LAT_CAP the oldest are replaced */
     uint32_t bad;    /* samples rejected this window (no stamp, stamp in the future, > N3_LAT_MAX_US) */
+    uint32_t p99;    /* of the last report */
 } n3_lat_stats;
 
 static inline void n3_lat_reset(n3_lat_stats *s)
@@ -55,7 +56,7 @@ static inline uint32_t n3_lat_rank(const uint32_t *sorted, uint32_t n, uint32_t 
     return sorted[r - 1u];
 }
 
-/* p50 and p95 of the window (0/0 if empty), then a fresh window. Returns the number of samples used.
+/* p50 and p95 of the window (0/0 if empty), p99 into the struct, then a fresh window. Returns the number of samples used.
  * Insertion sort: n <= 256, once per 2 s on the renderer's thread. */
 static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p95)
 {
@@ -68,8 +69,102 @@ static inline uint32_t n3_lat_report(n3_lat_stats *s, uint32_t *p50, uint32_t *p
     }
     *p50 = n ? n3_lat_rank(s->v, n, 50u) : 0u;
     *p95 = n ? n3_lat_rank(s->v, n, 95u) : 0u;
+    s->p99 = n ? n3_lat_rank(s->v, n, 99u) : 0u;
     n3_lat_reset(s);
     return n;
+}
+
+/* vsync_wait_us= : the mean time from the end of a field to the VSYNC that shows it, without touching the display. lat_us=
+ * ends at the push and does not contain the wait for the LCD after it: about 3 to 17 ms, since the LCD drifts
+ * against the camera. VIDEO0 gives a surface back just after the VSYNC that replaces it, so from push to that is the wait
+ * for its own VSYNC, plus the time it stayed on the LCD, plus N3_RECYCLE_LATE_US (an estimate from bench runs).
+ *   pushed_sum, pushed_n: push minus end of the field
+ *   recyc_sum, recyc_n:   push to return; shown_us: from the last return of the window before to the last of this one
+ * 0: not known, because other surfaces (a clip, the grey screen) were shown too. */
+#define N3_RECYCLE_LATE_US 200
+static inline int n3_vsync_wait(int64_t pushed_sum, uint32_t pushed_n, uint64_t recyc_sum, uint32_t recyc_n,
+                                uint64_t shown_us, int *wait_us)
+{
+    const uint32_t apart = pushed_n > recyc_n ? pushed_n - recyc_n : recyc_n - pushed_n;
+    if (!pushed_n || !recyc_n || !shown_us || apart > 1u + pushed_n / 20u) return 0;
+    *wait_us = (int)(pushed_sum / (int64_t)pushed_n + ((int64_t)recyc_sum - (int64_t)shown_us) / (int64_t)recyc_n) -
+               N3_RECYCLE_LATE_US;
+    return 1;
+}
+
+/* missed= : refreshes that repeated the old picture because a push came later than usual. A field is due at the refresh its
+ * push reaches with the usual time from the end of the field to the push; every refresh from there on that passes without a
+ * new picture counts, once. So neither the picture that repeats every 17 s with an NTSC camera counts, nor a field the receiver
+ * never sent. A push reaches a refresh until N3_PUSH_LATCH_US before its VSYNC. Whole pictures only: rows drawn ahead of the scan
+ * have counts of their own (n3_scan_out.h).
+ *
+ * The VSYNC stamps come up to some ms late while the renderer draws, never early: the grid follows an early one fast and a
+ * late one slowly. When N3_MISS_LATE_RUN in a row were late the VSYNCs themselves have moved. */
+#define N3_PUSH_LATCH_US 1250
+#define N3_MISS_SURE 30u              /* VSYNCs and pushes before anything is counted */
+#define N3_MISS_LATE_US 500.0
+#define N3_MISS_LATE_RUN 180u
+typedef struct {
+    double edge, period;              /* a VSYNC of the grid, and the LCD's refresh time */
+    uint32_t edges, late_run;         /* edges 0: no grid */
+    int64_t refresh, shown;           /* the number of `edge`; that of the last push, below 0: not known */
+    int usual;                        /* us from the end of a field to its push: the median */
+    uint32_t pushes;                  /* that went into `usual` */
+    uint32_t fields, missed;          /* judged, this report */
+    uint32_t stamp_us;                /* the latest VSYNC stamp against the grid, this report */
+} n3_miss;
+
+/* A new grid. */
+static inline void n3_miss_restart(n3_miss *m, double period)
+{
+    m->period = period;
+    m->edges = 0u;
+    m->shown = -1;
+}
+
+static inline void n3_miss_vsync(n3_miss *m, uint64_t at)
+{
+    const double since = (double)at - m->edge;
+    if (!m->edges || since > 8.0 * m->period || since < -m->period || m->late_run >= N3_MISS_LATE_RUN) {
+        n3_miss_restart(m, m->period);
+        m->edge = (double)at;
+        m->refresh = 1000;
+        m->edges = 1u;
+        m->late_run = 0u;
+        return;
+    }
+    const int64_t steps = (int64_t)(since / m->period + 0.5);
+    if (steps < 1) return;
+    const double off = since - (double)steps * m->period;
+    m->edge += (double)steps * m->period + (off < 0.0 ? off / 4.0 : off > 32.0 ? 2.0 : off / 16.0);
+    m->refresh += steps;
+    m->late_run = off > N3_MISS_LATE_US ? m->late_run + 1u : 0u;
+    if (m->edges < N3_MISS_SURE) m->edges++;
+    else if (off > (double)m->stamp_us) m->stamp_us = (uint32_t)off;
+}
+
+/* The refresh a push at `at` reaches. */
+static inline int64_t n3_miss_refresh(const n3_miss *m, double at)
+{
+    const double n = (at + N3_PUSH_LATCH_US - m->edge) / m->period;
+    const int64_t whole = (int64_t)n;
+    return m->refresh + whole + ((double)whole < n);
+}
+
+/* A complete field that ended at `ended` was pushed at `pushed`. judge 0: only follow the usual time (the menu is open). */
+static inline void n3_miss_push(n3_miss *m, uint64_t pushed, uint64_t ended, int judge)
+{
+    if (!ended || pushed < ended || pushed - ended > 100000u) { m->shown = -1; return; }
+    const int lag = (int)(pushed - ended);
+    if (!m->pushes) m->usual = lag;
+    m->usual += lag > m->usual + 10 ? 20 : lag < m->usual - 10 ? -20 : 0;
+    if (m->pushes < N3_MISS_SURE) m->pushes++;
+    if (!judge || m->edges < N3_MISS_SURE || m->pushes < N3_MISS_SURE) { m->shown = -1; return; }
+    const int64_t due = n3_miss_refresh(m, (double)ended + m->usual), is = n3_miss_refresh(m, (double)pushed);
+    const int64_t from = m->shown >= due ? m->shown + 1 : due;
+    if (is > from) m->missed += (uint32_t)(is - from);
+    if (is > m->shown) m->shown = is;
+    m->fields++;
 }
 
 /* Receiver side: the slot's capture stamp. arr_us is when the field's last samples arrived (0 if unknown,

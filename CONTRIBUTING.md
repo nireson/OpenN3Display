@@ -18,7 +18,7 @@ Bug reports, test results, ideas and pull requests are welcome. For anything big
 - Do **not** copy AGPL-3.0 code from external projects (`E420Z` reference mod, `tinkerglass`, `OpenG3`, `toolya`). Citing public documentation or independent hardware findings is encouraged with attribution in [docs/REFERENCES.md](docs/REFERENCES.md).
 
 ## Knowledge Transfer & Architecture Docs
-- **New developers / AI agents:** Start with [docs/AGENT_KT.md](docs/AGENT_KT.md) (§0–§7; §7.2 lists the changes on `dev` that still wait for a test on the goggles) and [docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) for authorized receive-only project scope, N3 (`e3t_zv300`, `01.00.0900`) memory/IPC reference tables, forensic methodology, negative-result traps, and non-blocking PowerShell/ADB workflows.
+- **New developers / AI agents:** Start with [docs/AGENT_KT.md](docs/AGENT_KT.md) (§0–§7; §7.2 lists what still waits for a test on the goggles) and [docs/ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md) for authorized receive-only project scope, N3 (`e3t_zv300`, `01.00.0900`) memory/IPC reference tables, forensic methodology, negative-result traps, and non-blocking PowerShell/ADB workflows.
 
 ## Development Setup
 ```powershell

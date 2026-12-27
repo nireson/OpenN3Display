@@ -82,8 +82,10 @@ def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_star
     disp = _read("n3_analog_disp.c")
     assert '#define PATH_MENU_CONF        "/data/dji/analog/analog.conf"' in daemon
     assert '#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"' in disp
-    assert int(re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1]) <= \
-        int(re.search(r"^#define ANALOG_CONF_VERSION (\d+)", disp, re.M)[1])
+    # Both take 10 MHz from the same version on, and 20 MHz from every other conf (tests: BW_PICK and test_phase1b_wiring).
+    assert re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1] == "4"
+    assert "#define ANALOG_CONF_VERSION 4" in _read("n3_conf.h")
+    assert "ic->rf_bw = atoi(v) == 4 ? 4 : 5;" in _c_func(disp, "static void load_and_apply_analog_conf(")
     # The renderer saves the choice and sends set-bw only from the menu row, never at its start.
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     assert "rf_bw=%d" in _c_func(disp, "static void save_analog_conf(")
@@ -111,6 +113,9 @@ BW_PICK = r"""
 #include <unistd.h>
 typedef int64_t s64; typedef int32_t s32; typedef uint32_t u32;
 #define ODJI_CAP_BW5 (1u << 0)
+#define ODJI_CAP_IQ_MRC (1u << 6)
+#define ODJI_CAP_MRC4_30M (1u << 8)
+#define PATH_NO_BW5_MULTI "no_bw5_multi"
 #define PATH_BW5_EXPERIMENTAL "bw5_experimental"
 #define PATH_BW5_ACTIVE "bw5_active"
 #define PATH_GUARD_ACK "analog-ack"
@@ -142,25 +147,26 @@ static void run(const char *name)
 }
 int main(void)
 {
-    g_hook_caps = ODJI_CAP_BW5;
+    g_hook_caps = ODJI_CAP_BW5; g_rf_hooked = 1;       /* each run(): a start after a radio setup */
     put(PATH_MENU_CONF, NULL); put(PATH_BW5_EXPERIMENTAL, NULL); put(PATH_GUARD_ACK, NULL);
-    run("none");
-    put(PATH_MENU_CONF, "conf_v=2\nband=A\nrf_bw=5\n");
+    run("none");                                       /* no conf: 20 MHz */
+    put(PATH_MENU_CONF, "conf_v=4\nband=A\nrf_bw=5\n");
     run("menu");
     put(PATH_GUARD_ACK, "lease");                      /* guarded session: the menu's choice still runs */
     run("menu+guard");
-    put(PATH_MENU_CONF, "band=A\nrf_bw=5\n");          /* an old conf: the bandwidth of the moment, no choice */
+    put(PATH_MENU_CONF, "band=A\nrf_bw=4\n");          /* 10 MHz in an old conf: the default of then, no choice */
     run("old");
-    put(PATH_MENU_CONF, "conf_v=1\nrf_bw=5\n");
-    run("v1");
-    put(PATH_MENU_CONF, "conf_v=2\nrf_bw=4\n");
+    put(PATH_MENU_CONF, "conf_v=3\nrf_bw=4\n");
+    run("v3");
+    put(PATH_MENU_CONF, "conf_v=4\nrf_bw=4\n");
+    run("picked10");
     put(PATH_GUARD_ACK, NULL); put(PATH_BW5_EXPERIMENTAL, "");
     run("bench");                                      /* the bench flag wins over a saved 10 MHz, unguarded */
     put(PATH_GUARD_ACK, "lease");
     run("bench+guard");                                /* ... and stays refused in a guarded session */
     g_bw_next = 5u;
     run("cmd5+guard");                                 /* set-bw 5 from the menu row: for this next start */
-    g_bw_next = 4u; put(PATH_MENU_CONF, "conf_v=2\nrf_bw=5\n");
+    g_bw_next = 4u; put(PATH_MENU_CONF, "conf_v=4\nrf_bw=5\n");
     run("cmd4");                                       /* set-bw 4 wins over the conf and the flag */
     g_bw_next = 0u; put(PATH_BW5_EXPERIMENTAL, NULL);
     g_hook_caps = 0u;
@@ -168,7 +174,21 @@ int main(void)
     printf("[%s] ", said);
     g_hook_caps = ODJI_CAP_BW5; g_bw5_refused = 1;
     run("refused");
-    printf("[%s]", said);
+    printf("[%s]\n", said);
+    /* hooks that combine antennas at 20 MHz have it as I/Q only: with no_iq_mrc they stay at 10 MHz */
+    g_bw5_refused = 0; g_hook_caps = ODJI_CAP_BW5 | ODJI_CAP_MRC4_30M;
+    run("new hook, no_iq_mrc");
+    printf("[%s] ", said);
+    g_hook_caps |= ODJI_CAP_IQ_MRC;
+    run("new hook");
+    /* several antennas: only where the detector with DC tracking can run (FP16), and not with the opt-out file */
+    printf("multi=%u ", g_bw5_multi);
+    g_iq_dc_ok = 1;
+    run("FP16"); printf("multi=%u [%s] ", g_bw5_multi, said);
+    put(PATH_NO_BW5_MULTI, "");
+    run("file"); printf("multi=%u ", g_bw5_multi);
+    put(PATH_NO_BW5_MULTI, NULL); g_hook_caps &= ~ODJI_CAP_MRC4_30M;
+    run("old hook"); printf("multi=%u", g_bw5_multi);
     put(PATH_MENU_CONF, NULL); put(PATH_GUARD_ACK, NULL); put(PATH_BW5_ACTIVE, NULL);
     return 0;
 }
@@ -183,10 +203,11 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
     funcs = "\n".join(_c_func(daemon, sig) for sig in (
         "static s32 parse_dec(const char *s)", "static int path_exists(const char *p)",
         "static u32 menu_conf_rf_bw(void)"))
-    globals_ = "\n".join(re.search(rf"^static (?:int|u32) {g};.*$", daemon, re.M)[0]
-                          for g in ("g_hook_caps", "g_bw5_refused", "g_bw_next"))
+    globals_ = "\n".join(re.search(rf"^static (?:int |u32 |){g}(?: = [^;]+)?;", daemon, re.M)[0]
+                          for g in ("g_hook_caps", "g_bw5_refused", "g_bw_next", "g_bw5_drop", "g_bw5_tries", "g_bw_pick_due",
+                                    "g_radio_new", "g_rf_hooked", "g_bw5_multi", r"const char \*g_bw_note", "g_iq_dc_ok"))
     funcs += "\n" + globals_ + "\n" + "\n".join(_c_func(daemon, sig) for sig in (
-        "static int bw5_request(void)", "static int bw5_allowed(int request)", "static void pick_startup_bw(void)"))
+        "static int bw5_hook_ok(void)", "static int bw5_request(void)", "static int bw5_allowed(int request)", "static void pick_startup_bw(void)"))
     starts = re.search(r"^static int starts_with\(.*$", daemon, re.M)[0]
     version = re.search(r"^#define MENU_CONF_VERSION .*$", daemon, re.M)[0]
     src = tmp_path / "bw.c"
@@ -196,9 +217,12 @@ def test_bw5_startup_pick_follows_the_menu_command_flag_and_hook(tmp_path: Path)
     subprocess.run([compiler, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(src), "-o", str(exe)],
                    check=True, timeout=90)
     out = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30).stdout
-    assert out == ("none=4 menu=5a menu+guard=5a old=4 v1=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
+    assert out == ("none=5a menu=5a menu+guard=5a old=5a v3=5a picked10=4 bench=5a bench+guard=4 cmd5+guard=5a cmd4=4 "
                    "nocap=4 [[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n] "
-                   "refused=4 [[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n]")
+                   "refused=4 [[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n]\n"
+                   "new hook, no_iq_mrc=4 [[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q "
+                   "only)\n] new hook=5a multi=0 FP16=5a multi=1 [[sdr] 20 MHz on up to four antennas\n] file=5a multi=0 "
+                   "old hook=5a multi=0")
 
 
 def test_hook_rehold_only_after_confirmed_switch_and_settle() -> None:
@@ -418,13 +442,13 @@ def test_rows_under_the_menu_or_hud_are_scaled_once() -> None:
     on one thread (scale_us 1.4 -> 12.1 ms, work_us 16.0 ms of a 16.7 ms frame)."""
     disp = _read("n3_analog_disp.c")
     call = disp[disp.index("prestage_us += try_prestage_yuv("):]
-    assert "ui_rows," in call[:call.index(";")]
+    assert "ic.aspect_16_9, ui_rows," in call[:call.index(";")]
     live = disp[disp.index("if (sfmt & SHM3_FMT_YUV) {\n            if (sw"):]
     live = live[:live.index("} else if")]
     # The limit comes from what is on screen now, before the receiver's strip at row 0 is added.
     assert (live.index("ui_rows = overlay_first_row(ui.area, ui.areas,") < live.index("SHM3_OVL_H, 0, SHM3_OVL_W"))
     # A panel that just opened over many prepared rows: start again on all threads.
-    drop = live.index("staged.done_y - ui_rows > RESTAGE_MAX")
+    drop = live.index("overlay_again_rows(&overlay, staged.done_y) > RESTAGE_MAX")
     assert live.index("ui_rows = overlay_first_row(") < drop < live.index("int y_from = staged_ok")
     stage = disp[disp.index("static uint64_t try_prestage_yuv("):]
     assert stage.index("if (upto > max_rows) upto = max_rows;") < stage.index("cubic_render_rows(")
@@ -454,7 +478,10 @@ def test_overlay_compose_is_cached_and_prepared_before_dispatch() -> None:
     assert '#include "n3_overlay_yuv.h"' in disp
     assert "static void compose_yuv_row(" not in disp
     finish = disp[disp.index("static void render_yuv_finish("):]
-    assert finish.index("overlay_yuv_prepare(&overlay->strip)") < finish.index("pthread_cond_signal") < finish.index("cubic_render_rows")
+    # the helpers are started by render_yuv_split (shared with exp_prestage_par pre-staging, ANALOG_RESEARCH §40.3)
+    assert finish.index("overlay_yuv_prepare(&overlay->strip)") < finish.index("render_yuv_split(") < finish.index("cubic_render_rows")
+    split = disp[disp.index("static void render_yuv_split(const cubic_geometry *g, int par, const uint32_t *src, int pitch, uint8_t *dst,\n                             int y0, int y1, cubic_overlay ov_fn, const live_overlay *overlay, int share)\n{"):]
+    assert split.index("pthread_cond_signal") < split.index("cubic_render_rows")
     header = _read("n3_overlay_yuv.h")
     assert header.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
     assert "47 * red + 157 * green + 16 * blue" in header
@@ -667,12 +694,10 @@ def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
 
 def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
     disp = _read("n3_analog_disp.c")
-    assert "ic->preset = 1;" in disp
-    assert "#define ANALOG_CONF_VERSION 3" in disp
+    assert "#define ANALOG_CONF_VERSION 4" in _read("n3_conf.h")
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
-    assert "if (saved_preset == 1 && conf_v >= 2) ic->preset = 1;" in load
     # a saved QUALITY (36 fps, lat_us ~40 ms) is never restored at start: no session inherits it by accident
-    assert "ic->preset = saved_preset" not in load and "ic->preset = 0" not in load
+    assert "set-preset 1\\n" in load and "set-preset %d" not in disp and '"preset"' not in load
     # Decoder preferences reach the daemon even without a conf file.
     assert "while (fp && fgets(" in load and "if (!fp) return;" not in load
     assert "conf_v=%d" in _c_func(disp, "static void save_analog_conf(")
@@ -752,7 +777,7 @@ def test_guarded_reset_handoff() -> None:
     bound = rf[:rf.index("g_guard_reset_us = 0ULL;\n    const char *script")]
     # Under a bound UI: never reset; ask for the handoff first, end the session only after the wait.
     assert bound.index("touch_file(PATH_GUARD_RESET)") < bound.index('touch_file(ODJI_DIR "/disp_stop")')
-    assert "GUARD_RESET_WAIT_US" in bound and "return -1;" in bound
+    assert "GUARD_RESET_WAIT_US" in bound and bound.count("return RF_SWITCH_REFUSED;") == 2 and "return -1;" not in bound
     launcher = _read("n3_analog_launcher.sh")
     watch = _func(launcher, "guard_reset_watch")
     assert (watch.index('[ -e "$RUN_DIR/guard_reset" ]') < watch.index('"$RUN_DIR/guard_handoff"')

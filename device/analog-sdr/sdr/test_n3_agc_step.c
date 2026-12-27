@@ -176,7 +176,7 @@ static void test_lock_transition(void)
     CHECK(idx == 4 && !a.fast);
     while (idx == 4) idx = n3_agc_step(&a, t += PAL_US, 900u, idx, 1);
     printf("after lock the next step down took %.2f s\n", (double)(t - t_step) / 1e6);
-    CHECK(idx == 3 && t - t_step >= 2500000ull + 3ull * PAL_US);
+    CHECK(idx == 3 && t - t_step <= 4ull * PAL_US);         /* a new overload: two epochs, locked or not */
 
     /* Locked means a good field in the last 0.5 s; a tune (0) and a lost VTX are not. */
     CHECK(!n3_agc_locked(0ull, 100000ull));
@@ -267,8 +267,8 @@ static void test_quick_rule_ends_once_clear(void)
     o.last = a.last_step_us = t;
     for (int e = 0; e < 200; e++) {
         t += PAL_US;
-        ia = n3_agc_step(&a, t, 1000u, ia, 1);
-        io = old_step(&o, t, 1000u, io);
+        ia = n3_agc_step(&a, t, 800u, ia, 1);
+        io = old_step(&o, t, 800u, io);
         CHECK(ia == io);
     }
     /* It never speeds up the way back up. */
@@ -293,7 +293,7 @@ static void test_locked_is_the_shipped_rule(void)
         unsigned pk = 500u;
         for (int e = 0; e < 600; e++) {
             t += (rand() % 50) ? (run & 1 ? PAL_US : NTSC_US) : 3000000ull;
-            if (rand() % 12 == 0) pk = (unsigned)(rand() % 1600);
+            if (rand() % 12 == 0) pk = (unsigned)(rand() % 700); /* below every step-down limit */
             unsigned p = pk + (unsigned)(rand() % 40);
             ia = n3_agc_step(&a, t, p, ia, 1);
             io = old_step(&o, t, p, io);
@@ -312,6 +312,108 @@ static void test_locked_is_the_shipped_rule(void)
                 r = sim(pk12, i0, locked, PAL_US, 1500, 0);
                 if (r.reversals > 1) { printf("hunting: pk12=%.0f from %d locked=%d: %d reversals\n", pk12, i0, locked, r.reversals); fails++; }
             }
+}
+
+/* A decoder that holds its grid on an overloaded picture used to cost 2.8 s a notch. */
+static void test_locked_overload_is_quick(void)
+{
+    struct n3_agc a = {0};
+    u64 t = 100000000ull;
+    int idx = 6, e = 0;
+    a.last_step_us = t;
+    while (idx > 1 && e < 1000) { idx = n3_agc_step(&a, t += PAL_US, 900u, idx, 1); e++; }
+    printf("locked and overloaded, 6 -> 1: %.2f s\n", (double)e * PAL_US / 1e6);
+    CHECK(e <= 10);
+    /* One loud epoch is not enough. */
+    struct n3_agc b = {0};
+    idx = 6;
+    for (e = 0; e < 60; e++) idx = n3_agc_step(&b, t += PAL_US, e % 3 ? 400u : 1100u, idx, 1);
+    CHECK(idx == 6);
+}
+
+/* int8 QUAD rests higher, without hunting, and leaves index 12 and the other modes alone. */
+static void test_int8_rests_higher(void)
+{
+    for (int i8 = 0; i8 < 2; i8++) {
+        unsigned lowest = 9999u;
+        for (double pk12 = 200.0; pk12 < 20000.0; pk12 *= 1.07)
+            for (int i0 = 0; i0 <= 13; i0++) {
+                struct n3_agc a = {0};
+                u64 t = 100000000ull;
+                int idx = i0, dir = 0, rev = 0;
+                unsigned prev = level(pk12, i0);
+                a.int8 = i8;
+                for (int e = 0; e < 1500; e++) {
+                    const int n = n3_agc_step(&a, t += PAL_US, prev, idx, 1);
+                    prev = level(pk12, idx);
+                    if (n == idx) continue;
+                    if (dir && (n > idx ? 1 : -1) != dir) rev++;
+                    dir = n > idx ? 1 : -1;
+                    idx = n;
+                }
+                CHECK(rev <= 1);
+                if (idx < 12 && level(pk12, idx) < lowest) lowest = level(pk12, idx);
+            }
+        printf("%s: lowest resting level %u\n", i8 ? "int8" : "int16", lowest);
+        CHECK(i8 ? lowest >= N3_AGC_UP_INT8 : lowest >= 70u && lowest < 115u);
+    }
+    struct n3_agc a = {0};
+    u64 t = 100000000ull;
+    int idx = 12;
+    a.int8 = 1;
+    for (int e = 0; e < 200; e++) idx = n3_agc_step(&a, t += PAL_US, 106u, idx, 0); /* receiver noise */
+    CHECK(idx == 12);
+}
+
+/* A transmitter that flies away fast: int8 climbs out of 1..3 codes without the 2.5 s wait, only with a picture. */
+static void test_int8_climbs_when_dim(void)
+{
+    double took[3];
+    for (int m = 0; m < 3; m++) { /* int8 locked, int8 without a picture, int16 */
+        struct n3_agc a = {0};
+        u64 t = 100000000ull;
+        int idx = 2, e = 0;
+        a.int8 = m < 2;
+        a.last_step_us = t;
+        while (level(700.0, idx) < 50u && e < 2000) {
+            const int n = n3_agc_step(&a, t += PAL_US, level(700.0, idx), idx, m != 1);
+            if (n != idx) n3_agc_inband(&a);
+            idx = n;
+            e++;
+        }
+        took[m] = (double)e * PAL_US / 1e6;
+    }
+    printf("up to 50: int8 %.1f s, no picture %.1f s, int16 %.1f s\n", took[0], took[1], took[2]);
+    CHECK(took[0] > 0.0 && took[0] * 2.0 < took[1] && took[2] >= took[1]);
+}
+
+/* int8, deep fades (30 dB for 1.0 s of every 1.5 s): the dim rule must not answer every quick step down. */
+static void test_int8_repeated_fades(void)
+{
+    double sum[2] = {0.0, 0.0};
+    int n = 0;
+    for (double pk12 = 300.0; pk12 < 60000.0; pk12 *= 1.1, n++)
+        for (int i8 = 0; i8 < 2; i8++) {
+            struct n3_agc a = {0};
+            u64 t = 100000000ull;
+            int idx = 6, queued = 6, dir = 0;
+            unsigned prev = level(pk12, idx);
+            a.int8 = i8;
+            for (int e = 0; e < 1465; e++) { /* 120 s */
+                const u64 at = (u64)e * PAL_US % 1500000ull;
+                const int next = n3_agc_step(&a, t += PAL_US, prev, idx, 1);
+                prev = level(at < 500000ull ? pk12 : pk12 * db2lin(-30.0), queued);
+                queued = next;
+                if (next == idx) continue;
+                n3_agc_inband(&a);
+                const int d = next > idx ? 1 : -1;
+                if (dir && d != dir) sum[i8] += 0.5; /* a minute */
+                dir = d;
+                idx = next;
+            }
+        }
+    printf("repeated 30 dB fades, reversals a minute: int8 %.1f, int16 %.1f\n", sum[1] / n, sum[0] / n);
+    CHECK(sum[1] < 2.0 * sum[0]);
 }
 
 /* In-band gain: a step reaches the radio one epoch later, because a request is already queued. */
@@ -368,6 +470,10 @@ int main(void)
     test_quick_rule_ends_once_clear();
     test_locked_is_the_shipped_rule();
     test_inband_step();
+    test_locked_overload_is_quick();
+    test_int8_rests_higher();
+    test_int8_climbs_when_dim();
+    test_int8_repeated_fades();
     printf(fails ? "%d FAILED\n" : "all AGC tests passed\n", fails);
     return fails != 0;
 }

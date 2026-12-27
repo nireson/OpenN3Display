@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Every host C suite (cvbs, gain, scale_yuv, dvr_mjpeg, n3_media, ring_snap,
+      # Every host C suite (cvbs, gain, scale_yuv, n3_media, ring_snap,
       # overlay_yuv, video0-rx ...) through the same pytest entry point used
       # locally, here with gcc + ASan/UBSan (N3_TEST_CFLAGS).
       - name: Run native C suites (ASan + UBSan)
@@ -50,6 +50,8 @@ jobs:
           pytest -v tests/test_analog_native.py -k native_replay
           # The VIDEO0 receiver's framing loop over real loopback sockets.
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
+          # Threads of the decoder and the renderer (pthreads, futexes, ThreadSanitizer): skipped on Windows.
+          pytest -v -rs tests/test_iq_need_cut.py tests/test_tail_workers.py tests/test_log_pipe.py
 
   manifests:
     runs-on: ubuntu-latest
@@ -95,12 +97,6 @@ jobs:
           pip install -r requirements.txt
           pip install -e .
           python -m build --wheel
-
-      # test_default_output_hashes_match_main builds the decoder from main's sources and skips
-      # when the checkout has no main ref, which a shallow checkout of any other ref lacks.
-      - name: Fetch main for the golden-output comparison
-        shell: bash
-        run: git rev-parse --verify --quiet "main^{commit}" >/dev/null || git fetch --no-tags --depth=1 origin main:main
 
       - name: Run Python unit tests
         run: pytest -v -rs

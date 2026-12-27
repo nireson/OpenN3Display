@@ -64,10 +64,10 @@ def test_cap_bit_is_the_next_free_one_and_daemon_and_hook_agree() -> None:
 
 def test_hook_reports_the_cap_only_where_it_arms() -> None:
     caps = _function(HOOK, "hook_caps")
-    n3 = caps[caps.index("#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"):caps.index("#endif")]
+    n3 = caps[caps.index("#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"):caps.rindex("#endif")]
     returns = re.findall(r"return ([^;]+);", n3)
     assert len(returns) == 2 and all("ODJI_CAP_PA_PREARM" in r for r in returns)
-    assert "ODJI_CAP_PA_PREARM" not in caps[caps.index("#endif"):]
+    assert "ODJI_CAP_PA_PREARM" not in caps[caps.rindex("#endif"):]
     tune = _between(HOOK, "case CMD_TUNE_5G: {", "break;\n        }")
     gate = "#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)"
     # armed straight before the tune that applies it; nothing else in the case changes
@@ -168,8 +168,10 @@ def test_daemon_sends_the_flag_only_with_the_first_tune() -> None:
     tune = _function(DAEMON, "n3_tune_and_clock")
     assert ("const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);"
             in tune)
+    # the neighbour hop and the channel of each pass (nf, or aux and back after a QUAD post-tune alignment, issue 62)
     sends = re.findall(r"s2_cmd\(fd, CMD_TUNE_5G, (\w+), (\w+), 0, 0,", tune)
-    assert sends == [("aux", "ta1"), ("nf", "ta1")]
+    assert sends == [("via", "ta1"), ("to", "ta1")]
+    assert "const u32 via = (to == nf) ? aux : nf;" in tune and "u32 to = nf, passes_left = 0u;" in tune
     # every other CMD_TUNE_5G keeps a1 = 0 (scan mode, older paths)
     assert len(re.findall(r"CMD_TUNE_5G, \w+, ta1,", DAEMON)) == 2
     assert len(re.findall(r"CMD_TUNE_5G, \w+, 0, 0, 0,", DAEMON)) == 1
@@ -188,8 +190,10 @@ def test_daemon_rule_is_dual_at_10mhz_with_the_cap_and_the_flag(tmp_path: Path) 
     defines = "\n".join(re.findall(r"^#define (?:ANT_|ODJI_CAP_)\w+.*$", DAEMON, re.M))
     code = (
         "#include <stdio.h>\n#include <stdint.h>\ntypedef uint32_t u32;\n" + defines + "\n"
-        "static int g_dual_fallback, g_video_mode = 0, g_quad_pa_fallback;\nstatic u32 g_rf_bw, g_hook_caps, g_cp_ready = 1u;\nstatic volatile u32 g_pa_prearm;\n"
-        + _function(DAEMON, "ant_in_use") + "\n" + _function(DAEMON, "pa_prearm_on") + r'''
+        "static int g_dual_fallback, g_video_mode = 0, g_quad_pa_fallback;\nstatic u32 g_rf_bw, g_hook_caps, g_cp_ready = 1u, g_bw5_multi, g_tune_quad4r;\nstatic volatile u32 g_pa_prearm;\n"
+        "static int g_no_ant_iq, g_iq_dc = 1, g_ant_iq_off;\n"
+        + _function(DAEMON, "bw5_multi_on") + "\nstatic int ant_iq_on(void) { return 0; }\n" + _function(DAEMON, "bw5_ant") + "\n"
+        + _function(DAEMON, "ant_in_use") + "\n" + _function(DAEMON, "ant_iq_ok") + "\n" + _function(DAEMON, "pa_prearm_on") + r'''
 int main(void)
 {
     int on = 0, total = 0;
@@ -206,9 +210,12 @@ int main(void)
         if (r) { on++; printf("flag=%u caps=%u quad=%u bw=%u fb=%d ant=%u\n", flag, caps, quad, bw, fb, ant); }
     }
     printf("%d of %d\n", on, total);
+    /* DUAL on four chains: quad_path_align() has done it before the tune */
+    g_pa_prearm = 1u; g_rf_bw = 4u; g_dual_fallback = 0; g_hook_caps = 0x3ffu;
+    printf("%u", pa_prearm_on(ANT_DUAL)); g_no_ant_iq = 1; printf("%u\n", pa_prearm_on(ANT_DUAL));
     return 0;
 }''')
     out = _run(tmp_path, code)
     # DUAL by hand with either hook, and QUAD (the default) only where a hook without 4 antennas runs it as DUAL
     assert out.splitlines() == ["flag=1 caps=1 quad=0 bw=4 fb=0 ant=5", "flag=1 caps=1 quad=0 bw=4 fb=0 ant=6",
-                                "flag=1 caps=1 quad=1 bw=4 fb=0 ant=5", "3 of 224"]
+                                "flag=1 caps=1 quad=1 bw=4 fb=0 ant=5", "3 of 224", "01"]

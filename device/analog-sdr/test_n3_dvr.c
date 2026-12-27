@@ -13,8 +13,7 @@
  *     hang, ignore SIGTERM or honour it;
  *   - pthread_create is refused, so the DVR service runs its existing no-thread
  *     fallback (svc_post runs the work inline, dvr_poll collects it next poll).
- * Nothing from AnalG3N is included (n3_dvr.h -> n3_avc.h, n3_play.h, n3_mp4.h,
- * n3_mjdec.h). Built and run by tests/test_wave3_dvr.py and test_analog_native.py
+ * Nothing from AnalG3N is included (n3_dvr.h -> n3_avc.h, n3_mp4.h). Built and run by tests/test_wave3_dvr.py and test_analog_native.py
  * with -I test_shim (a <sys/file.h> for MinGW) and -I ../pc-display/include. */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -140,6 +139,7 @@ static struct {
     size_t pos;
 } fdt[FDS];
 static unsigned next_ino;
+static int full;          /* no new file */
 static int flock_refused; /* another process holds LOCK_EX */
 
 static void fs_reset(void) {
@@ -151,7 +151,7 @@ static void fs_reset(void) {
     for (int i = 0; i < FDS; i++)
         fdt[i].node = -1;
     next_ino = 100;
-    flock_refused = 0;
+    flock_refused = full = 0;
 }
 static int fs_ours(const char *path) {
     return path && !strncmp(path, TEST_DVR_DIR, sizeof TEST_DVR_DIR - 1);
@@ -207,6 +207,10 @@ static int fake_open(const char *path, int flags, ...) {
     if (n < 0) {
         if (!(flags & O_CREAT)) {
             errno = ENOENT;
+            return -1;
+        }
+        if (full) {
+            errno = ENOSPC;
             return -1;
         }
         n = fs_create(path);
@@ -318,7 +322,7 @@ static int fake_flock(int fd, int op) {
     fdt[i].locked = 1;
     return 0;
 }
-/* browse() and clip_marked() only: the clip list on the SD is not under test. */
+/* The folders on the SD are not under test. */
 static int fake_openat(int dir, const char *path) {
     (void)dir;
     (void)path;
@@ -396,7 +400,7 @@ static struct {
     int spawns, refused_threads;
     pid_t pid;
     int alive, reaped, status;
-    int honours_term; /* exits on SIGTERM; otherwise only SIGKILL ends it (hung in SD I/O) */
+    int honours_term; /* SIGTERM ends it, 2: with exit code 0; otherwise only SIGKILL ends it (hung in SD I/O) */
     int terms, kills, stray_signals;
     char path[32], argv[5][24];
 } proc;
@@ -454,8 +458,12 @@ static int fake_kill(pid_t pid, int sig) {
     }
     if (sig == SIGTERM) {
         proc.terms++;
-        if (proc.honours_term && proc.alive)
-            worker_dies(SIGTERM);
+        if (proc.honours_term && proc.alive) {
+            if (proc.honours_term == 2)
+                worker_exits(0);
+            else
+                worker_dies(SIGTERM);
+        }
     } else if (sig == SIGKILL) {
         proc.kills++;
         if (proc.alive)
@@ -496,17 +504,6 @@ typedef struct {
     int aspect_16_9;
     test_menu menu;
 } input_ctl_t;
-static char daemon_log[1024]; /* lines sent to the SDR daemon (AVI recorder) */
-static void send_analog_cmd(const char *cmd_path, const char *line) {
-    CHECK(!strcmp(cmd_path, CMD_PATH));
-    size_t n = strlen(daemon_log);
-    snprintf(daemon_log + n, sizeof daemon_log - n, "%s", line);
-}
-static int replay_closes;
-static void test_replay_close(void *r) {
-    (void)r;
-    replay_closes++;
-}
 char **test_environ;
 
 /* ---- Route n3_dvr.h's OS calls to the doubles ---- */
@@ -552,10 +549,8 @@ char **test_environ;
 #define sched_setaffinity(p, n, set) ((void)(p), (void)(n), (void)(set), 0)
 #define setpriority(which, who, prio) ((void)(which), (void)(who), (void)(prio), 0)
 #define syscall(n) ((void)(n), 0L)
-#define replay_close(r) test_replay_close(r)
 
 #define N3_AVC_TEST
-#define N3_REPLAY_TEST
 #include "n3_dvr.h"
 
 /* ---- Scenarios ---- */
@@ -570,25 +565,23 @@ static void reset(void) {
     wall_offset = 0;
     memset(&status_watch, 0, sizeof status_watch);
     memset(&ack_watch, 0, sizeof ack_watch);
-    daemon_log[0] = 0;
     sd_present = 1;
     g_stop = 0;
-    replay_closes = 0;
     sched_policy = -1;
     /* n3_dvr.h state, as at renderer start */
     worker = 0;
-    fallback = playing = avi_active = avi_error = avi_was = user_stop = term_sent = 0;
-    started = guard_check = next_frame = watchdog_at = term_at = 0;
+    user_stop = term_sent = 0;
+    started = guard_check = watchdog_at = term_at = 0;
     seen_segment = 0;
-    clip_count = selected = 0;
-    memset(&player, 0, sizeof player);
     dvr_notice[0] = 0;
     dvr_notice_bad = 0;
     dvr_notice_until = 0;
     atomic_store(&svc.busy, 0);
     atomic_store(&svc.done, 0);
-    svc.running = svc.request = svc.kind = svc.open_ok = 0;
+    svc.running = svc.request = svc.kind = 0;
     svc.spawn_pid = 0;
+    svc.tool = TOOL_MP4;
+    rec_from = 0;
     guard_on = 0;
     lease_lock_fd = -1;
     memset(&ic, 0, sizeof ic);
@@ -607,26 +600,19 @@ static const char *notice(void) {
     const char *t = dvr_notice_text();
     return t ? t : "";
 }
-static int count_sent(const char *line) {
-    int n = 0;
-    for (const char *p = daemon_log; (p = strstr(p, line)); p += strlen(line))
-        n++;
-    return n;
-}
-/* Ask for an MP4 recording through dvr.request and collect the worker. */
-static void start_mp4(const char *how, const char *aspect, const char *osd) {
-    command(how);
-    dvr_poll(&ic);
-    CHECK(!fs_exists("dvr.request") && fs_exists("avc.request"));
-    CHECK(proc.spawns == 1 && worker == 0 && svc_busy() && svc.kind == SVC_SPAWN && fallback == 1);
+/* Our own recorder as it starts once DJI's has failed, and collect the worker. */
+static void start_mp4(const char *aspect) {
+    record_start(&ic, TOOL_MP4);
+    CHECK(fs_exists("avc.request"));
+    CHECK(proc.spawns == 1 && worker == 0 && svc_busy() && svc.kind == SVC_SPAWN);
     CHECK(proc.refused_threads >= 1 && svc.running < 0); /* inline service fallback */
-    CHECK(!strcmp(clip_text(), "Stop recording first"));
     CHECK(!strcmp(proc.path, "/proc/self/exe") && !strcmp(proc.argv[0], "n3_avc") &&
-          !strcmp(proc.argv[1], "--avc") && !strcmp(proc.argv[2], aspect) && !strcmp(proc.argv[3], osd) &&
-          !proc.argv[4][0]);
-    CHECK(daemon_log[0] == 0); /* no AVI */
+          !strcmp(proc.argv[1], "--avc") && !strcmp(proc.argv[2], aspect) && !proc.argv[3][0]);
     poll_after(10);
     CHECK(worker == proc.pid && !svc_busy() && watchdog_at == started + 1000000ULL);
+    advance_ms(3000);
+    CHECK(rec_seconds(now_us()) == 3); /* the MP4 clock runs from the start, as it always did */
+    mono_us -= 3000000u;
 }
 
 static void test_watchdog_rule_and_status_parser(void) {
@@ -636,15 +622,16 @@ static void test_watchdog_rule_and_status_parser(void) {
     CHECK(!avc_watchdog_due(1, 0, 3600000000ULL)); /* a fresh heartbeat counts, not the run time */
     char state[48] = "", file[40] = "";
     unsigned segment = 7;
-    CHECK(!avc_status_read(state, sizeof state, &segment, file, sizeof file) && segment == 7);
+    int active = 5;
+    CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) && segment == 7);
     worker_status(1, "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0042.mp4", 3, "error:storage full");
-    CHECK(avc_status_read(state, sizeof state, &segment, file, sizeof file));
-    CHECK(!strcmp(state, "error:storage full") && segment == 3 && !strcmp(file, "N3_0042.mp4"));
+    CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    CHECK(!strcmp(state, "error:storage full") && segment == 3 && active == 1 && !strcmp(file, "N3_0042.mp4"));
     CHECK(fs_open_fds() == 0);
 }
 
 static void test_mp4_start_record_rollover_stop(void) {
-    start_mp4("start mp4\n", "1", "0");
+    start_mp4("1");
     worker_status(1, CLIP1, 0, "recording");
     for (int s = 0; s < 20; s++) { /* heartbeat every second */
         advance_ms(1000);
@@ -666,21 +653,20 @@ static void test_mp4_start_record_rollover_stop(void) {
     /* The pilot stops: the request goes, the worker finishes the file and exits 0. */
     command("stop\n");
     poll_after(100);
-    CHECK(user_stop && !fallback && !fs_exists("avc.request") && !fs_exists("dvr.request"));
-    CHECK(worker == proc.pid && !strcmp(daemon_log, "record-stop\n"));
+    CHECK(user_stop && !fs_exists("avc.request") && !fs_exists("dvr.request"));
+    CHECK(worker == proc.pid);
     worker_status(0, CLIP2, 1, "saved");
     worker_exits(0);
     poll_after(100);
     CHECK(worker == 0 && proc.reaped);
     CHECK(!strcmp(notice(), "Saved N3_0002.mp4") && !dvr_notice_bad);
-    CHECK(!count_sent("record-start\n") && proc.terms == 0 && proc.kills == 0 && proc.spawns == 1);
-    CHECK(clip_text() == NULL); /* nothing to explain: the page lists the clips or says none yet */
+    CHECK(proc.terms == 0 && proc.kills == 0 && proc.spawns == 1);
     poll_after(3000);
     CHECK(proc.stray_signals == 0 && proc.spawns == 1 && fs_open_fds() == 0);
 }
 
-static void test_worker_crash_falls_back_to_avi(void) {
-    start_mp4("start mp4\n", "1", "0");
+static void test_worker_crash_is_shown_and_nothing_follows(void) {
+    start_mp4("1");
     for (int s = 0; s < 3; s++) {
         advance_ms(1000);
         worker_status(1, CLIP1, 0, "recording");
@@ -689,38 +675,29 @@ static void test_worker_crash_falls_back_to_avi(void) {
     worker_dies(SIGSEGV); /* avc.status still says state=recording */
     poll_after(500);
     CHECK(worker == 0 && proc.reaped && !fs_exists("avc.status") && !fs_exists("avc.request"));
-    CHECK(!strcmp(notice(), "Recording stopped, now AVI") && dvr_notice_bad);
-    CHECK(!strcmp(daemon_log, "record-start\n") && proc.terms == 0 && proc.kills == 0);
-    /* The daemon records AVI (the display thread mirrors it from shared memory). */
-    avi_active = 1;
+    CHECK(!strcmp(notice(), "Recording stopped") && dvr_notice_bad);
+    poll_after(300);
+    CHECK(proc.spawns == 1 && !worker && !svc_busy() && proc.terms == 0 && proc.kills == 0);
+    command("start\n"); /* the pilot can start again */
     poll_after(100);
-    CHECK(avi_was == 1 && !strcmp(clip_text(), "Stop recording first"));
-    command("start mp4\n"); /* nothing else starts while AVI runs */
-    poll_after(100);
-    CHECK(proc.spawns == 1 && count_sent("record-start\n") == 1 && !fs_exists("dvr.request"));
-    /* The AVI recorder fails on its own: the pilot sees it. */
-    avi_active = 0;
-    avi_error = 1;
-    poll_after(100);
-    CHECK(!strcmp(notice(), "Recording failed") && dvr_notice_bad && avi_was == 0);
+    CHECK(proc.spawns == 2);
 }
 
 static void test_worker_failure_causes(void) {
     static const struct {
         int code, sig;
         const char *state, *shown;
-        int avi;
     } cases[] = {
-        {1, 0, "error:storage", "Recording failed: storage, now AVI", 1},
-        {1, 0, "error:encoder", "Recording failed: encoder, now AVI", 1},
-        {1, 0, "error:no access", "Restart the goggles to record", 0}, /* AVI would be refused too */
-        {0, 0, "error:storage full", "Recording stopped: storage full", 0},
-        {0, SIGSEGV, "recording", "Recording stopped, now AVI", 1},
-        {0, SIGKILL, "recording", "Recording stopped, now AVI", 1}, /* kill -9 by someone else */
+        {1, 0, "error:storage", "Recording failed: storage"},
+        {1, 0, "error:encoder", "Recording failed: encoder"},
+        {1, 0, "error:no access", "Restart the goggles to record"},
+        {0, 0, "error:storage full", "Recording stopped: storage full"},
+        {0, SIGSEGV, "recording", "Recording stopped"},
+        {0, SIGKILL, "recording", "Recording stopped"}, /* kill -9 by someone else */
     };
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         reset();
-        start_mp4("start mp4\n", "1", "0");
+        start_mp4("1");
         advance_ms(1000);
         worker_status(1, CLIP1, 0, "recording");
         dvr_poll(&ic);
@@ -734,48 +711,55 @@ static void test_worker_failure_causes(void) {
             fprintf(stderr, "case %u: notice '%s', expected '%s'\n", i, notice(), cases[i].shown);
             CHECK(0);
         }
-        CHECK(worker == 0 && dvr_notice_bad && count_sent("record-start\n") == cases[i].avi);
+        CHECK(worker == 0 && dvr_notice_bad && proc.spawns == 1 && !svc_busy());
         CHECK(!fs_exists("avc.request") && fs_exists("avc.status") == (!cases[i].sig && !cases[i].code));
         CHECK(proc.terms == 0 && proc.kills == 0);
     }
 }
 
-static void test_spawn_failure_records_avi(void) {
+static void test_spawn_failure_is_shown(void) {
     proc.spawn_error = EAGAIN;
-    command("start mp4\n");
-    dvr_poll(&ic);
-    CHECK(proc.spawns == 1 && svc_busy() && worker == 0 && daemon_log[0] == 0);
+    record_start(&ic, TOOL_MP4);
+    CHECK(proc.spawns == 1 && svc_busy() && worker == 0);
     poll_after(10);
     CHECK(worker == 0 && !svc_busy() && !fs_exists("avc.request"));
-    CHECK(!strcmp(notice(), "MP4 failed, recording AVI") && !strcmp(daemon_log, "record-start\n"));
+    CHECK(!strcmp(notice(), "Recording failed") && dvr_notice_bad);
+    /* the same for DJI's recorder: our own is tried once */
+    reset();
+    proc.spawn_error = EAGAIN;
+    command("start\n");
+    dvr_poll(&ic);
+    poll_after(10);
+    CHECK(proc.spawns == 2 && !strcmp(proc.argv[1], "--avc") && !strcmp(notice(), "Using our own recorder"));
+    poll_after(10);
+    CHECK(proc.spawns == 2 && !worker && !svc_busy() && !strcmp(notice(), "Recording failed"));
 }
 
 static void test_stop_while_the_worker_spawns(void) {
-    command("start mp4\n");
-    dvr_poll(&ic);
+    record_start(&ic, TOOL_MP4);
     CHECK(proc.spawns == 1 && svc_busy() && worker == 0);
-    record_control(&ic, 0, 0); /* stopped before the spawn result is collected */
-    CHECK(user_stop && !fs_exists("avc.request") && !strcmp(daemon_log, "record-stop\n"));
+    record_control(&ic, 0); /* stopped before the spawn result is collected */
+    CHECK(user_stop && !fs_exists("avc.request"));
     poll_after(10);
     CHECK(worker == proc.pid && !svc_busy()); /* adopted only so it can be reaped */
     worker_status(0, CLIP1, 0, "stopped");
     worker_exits(0);
     poll_after(200);
-    CHECK(worker == 0 && proc.reaped && !count_sent("record-start\n") && proc.terms == 0);
+    CHECK(worker == 0 && proc.reaped && proc.spawns == 1 && proc.terms == 0);
 }
 
 static void test_user_stop_then_crash_is_not_restarted(void) {
-    start_mp4("start mp4\n", "1", "0");
+    start_mp4("1");
     command("stop\n");
     poll_after(200);
     worker_dies(SIGSEGV);
     poll_after(200);
-    CHECK(worker == 0 && !strcmp(notice(), "Recording stopped") && !count_sent("record-start\n"));
+    CHECK(worker == 0 && !strcmp(notice(), "Recording stopped") && proc.spawns == 1);
 }
 
-static void test_frozen_worker_is_killed_and_falls_back_to_avi(void) {
+static void test_frozen_worker_is_killed(void) {
     ic.aspect_16_9 = 0;
-    start_mp4("start mp4-osd\n", "0", "1");
+    start_mp4("0");
     worker_status(1, CLIP1, 0, "recording"); /* one heartbeat, then it hangs in SD I/O */
     int term_k = 0, kill_k = 0, k;
     for (k = 1; k <= 30 && worker; k++) {
@@ -783,8 +767,7 @@ static void test_frozen_worker_is_killed_and_falls_back_to_avi(void) {
         dvr_poll(&ic);
         if (proc.terms && !term_k) {
             term_k = k;
-            CHECK(term_sent && !strcmp(notice(), "Recording stalled, restarting") && dvr_notice_bad);
-            CHECK(!count_sent("record-start\n"));
+            CHECK(term_sent && !strcmp(notice(), "Recording stalled") && dvr_notice_bad);
         }
         if (proc.kills && !kill_k)
             kill_k = k;
@@ -795,13 +778,13 @@ static void test_frozen_worker_is_killed_and_falls_back_to_avi(void) {
     CHECK(kill_k == term_k + 4);             /* SIGTERM ignored: SIGKILL once more than 3 s passed */
     CHECK(proc.terms == 1 && proc.kills == 1 && proc.stray_signals == 0);
     CHECK(worker == 0 && proc.reaped && k - 1 == kill_k + 1);
-    CHECK(!strcmp(notice(), "Recording stalled, now AVI") && dvr_notice_bad);
-    CHECK(count_sent("record-start\n") == 1 && !fs_exists("avc.status") && !fs_exists("avc.request"));
+    CHECK(!strcmp(notice(), "Recording stalled") && dvr_notice_bad);
+    CHECK(proc.spawns == 1 && !fs_exists("avc.status") && !fs_exists("avc.request"));
 }
 
 static void test_silent_worker_is_stopped_after_the_first_status_wait(void) {
     proc.honours_term = 1;
-    start_mp4("start mp4\n", "1", "0");
+    start_mp4("1");
     int term_k = 0, k;
     for (k = 1; k <= 30 && worker; k++) { /* never writes avc.status (encoder start hangs) */
         advance_ms(1000);
@@ -811,11 +794,11 @@ static void test_silent_worker_is_stopped_after_the_first_status_wait(void) {
     }
     CHECK(term_k == (int)(AVC_FIRST_STATUS_US / 1000000ULL) + 1); /* more than 8 s without a first status */
     CHECK(proc.kills == 0 && worker == 0 && k - 1 == term_k + 1);
-    CHECK(!strcmp(notice(), "Recording stalled, now AVI") && count_sent("record-start\n") == 1);
+    CHECK(!strcmp(notice(), "Recording stalled") && proc.spawns == 1);
 }
 
 static void test_capture_gap_up_to_the_limit_is_tolerated(void) {
-    start_mp4("start mp4\n", "1", "0");
+    start_mp4("1");
     worker_status(1, CLIP1, 0, "recording");
     for (int k = 1; k <= AVC_STATUS_STALE_S; k++) { /* 6 s without a fresh heartbeat */
         advance_ms(1000);
@@ -830,70 +813,309 @@ static void test_capture_gap_up_to_the_limit_is_tolerated(void) {
     CHECK(proc.terms == 0 && proc.kills == 0 && worker == proc.pid && !term_sent);
 }
 
-static void test_no_sd_card_and_avi_mode(void) {
+static void test_no_sd_card(void) {
     sd_present = 0;
-    command("start mp4\n");
+    command("start\n");
     dvr_poll(&ic);
     CHECK(!strcmp(notice(), "No SD card, not recording") && dvr_notice_bad);
-    CHECK(proc.spawns == 0 && !fs_exists("avc.request") && !fs_exists("dvr.request") && !daemon_log[0]);
+    CHECK(proc.spawns == 0 && !fs_exists("avc.request") && !fs_exists("dvr.request"));
     sd_present = 1;
-    command("start avi\n");
-    poll_after(100);
-    CHECK(proc.spawns == 0 && !strcmp(daemon_log, "record-start\n"));
-    avi_active = 1;
-    poll_after(100);
-    command("toggle\n");
-    poll_after(100);
-    CHECK(user_stop && !strcmp(daemon_log, "record-start\nrecord-stop\n"));
-    uint64_t until = dvr_notice_until;
-    avi_active = 0; /* stopped as asked: no notice */
-    poll_after(100);
-    CHECK(avi_was == 0 && dvr_notice_until == until);
 }
 
-static void test_replay_open_failure_and_busy_service(void) {
-    /* the clips page: up to 3 around the selected one, which stays in the middle when it can */
-    static const struct { unsigned count, selected, n, start; } win[] = {
-        { 0, 0, 0, 0 }, { 1, 0, 1, 0 }, { 2, 0, 2, 0 }, { 2, 1, 2, 0 }, { 5, 0, 3, 0 }, { 5, 2, 3, 1 },
-        { 5, 4, 3, 2 }, { 5, 3, 3, 2 }, { 3, 2, 3, 0 }, { 128, 127, 3, 125 },
-    };
-    for (unsigned i = 0; i < sizeof win / sizeof win[0]; i++) {
-        unsigned start = 99;
-        CHECK(clip_window_of(win[i].count, win[i].selected, &start) == win[i].n && start == win[i].start);
-    }
-    unsigned start = 99;
-    CHECK(clip_window_of(2, 7, &start) == 2 && start == 0); /* a stale selected never leaves the list */
-
-    clip_count = 1;
-    selected = 0;
-    snprintf(clips[0].path, sizeof clips[0].path, "%s", "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0007.mp4");
-    const char *names[3] = { NULL, NULL, NULL };
-    int pick = 9;
-    CHECK(clip_text() == NULL && clip_window(names, &pick) == 1 && !strcmp(names[0], "N3_0007.mp4") && pick == 0);
-    start_replay(&ic);
-    CHECK(svc_busy() && svc.kind == SVC_OPEN && !strcmp(clip_text(), "Opening..."));
-    CHECK(clip_window(names, &pick) == 0); /* no names while the service works */
-    {
-        /* five clips, newest first: the window follows the selected one */
-        const unsigned keep_count = clip_count, keep_sel = selected;
-        const int keep_busy = atomic_load(&svc.busy);
-        atomic_store(&svc.busy, 0);
-        clip_count = 5;
-        for (int i = 0; i < 5; i++) snprintf(clips[i].path, sizeof clips[i].path, "/sd/DJI_%04d.MP4", 9 - i);
-        selected = 4;
-        CHECK(clip_window(names, &pick) == 3 && !strcmp(names[0], "DJI_0007.MP4") && !strcmp(names[2], "DJI_0005.MP4") && pick == 2);
-        selected = 0;
-        CHECK(clip_window(names, &pick) == 3 && !strcmp(names[0], "DJI_0009.MP4") && pick == 0);
-        clip_count = keep_count;
-        selected = keep_sel;
-        snprintf(clips[0].path, sizeof clips[0].path, "%s", "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0007.mp4");
-        atomic_store(&svc.busy, keep_busy);
-    }
-    record_control(&ic, 1, 3); /* nothing starts while the service works */
-    CHECK(proc.spawns == 0 && !fs_exists("avc.request") && !daemon_log[0]);
+/* ---- DJI's recorder first, then our own ---- */
+#define CLIP_DJI "/mnt/media_rw/sdcard0/DCIM/100MEDIA/DJI_0042.MOV"
+static int spawned(int n, const char *tool) { /* the n-th process is this program */
+    return proc.spawns == n && !strcmp(proc.argv[0], "n3_avc") && !strcmp(proc.argv[1], tool);
+}
+static void start_dji(void) {
+    command("start\n");
     dvr_poll(&ic);
-    CHECK(!svc_busy() && !playing && replay_closes == 1 && sched_policy == SCHED_FIFO);
-    CHECK(!strcmp(notice(), "Clip can't be opened") && dvr_notice_bad && ic.menu.page == MP_MAIN);
+    CHECK(spawned(1, "--djirec") && fs_exists("avc.request") && !strcmp(notice(), "Starting the recorder"));
+    poll_after(10);
+    CHECK(worker == proc.pid && rec_seconds(now_us()) == -2);
+}
+static void dji_records(int seconds) {
+    worker_status(0, "", 0, "starting");
+    poll_after(1000);
+    CHECK(rec_seconds(now_us()) == -2);
+    worker_status(1, CLIP_DJI, 0, "recording");
+    poll_after(200); /* asked five times a second until it records */
+    CHECK(rec_seconds(now_us()) == 0);
+    for (int i = 0; i < seconds; i++) {
+        advance_ms(1000);
+        worker_status(1, CLIP_DJI, 0, "recording");
+        dvr_poll(&ic);
+    }
+    CHECK(rec_seconds(now_us()) == seconds && !proc.terms);
+}
+static void own_mp4_runs(int n, const char *shown) {
+    CHECK(spawned(n, "--avc") && fs_exists("avc.request") && !strcmp(notice(), shown) && dvr_notice_bad);
+    poll_after(10);
+    CHECK(worker == proc.pid && rec_seconds(now_us()) == 0);
+    /* and nothing after that */
+    worker_status(0, CLIP1, 0, "error:encoder");
+    worker_exits(1);
+    poll_after(300);
+    CHECK(!strcmp(notice(), "Recording failed: encoder") && !svc_busy() && proc.spawns == n);
+}
+
+static void test_dji_record_and_stop(void) {
+    start_dji();
+    dji_records(5);
+    /* DJI's file split: said, and the clock goes on */
+    worker_status(1, "/mnt/media_rw/sdcard0/DCIM/100MEDIA/DJI_0043.MOV", 1, "recording");
+    poll_after(1000);
+    CHECK(!strcmp(notice(), "New file DJI_0043.MOV") && rec_seconds(now_us()) == 6);
+    command("stop\n");
+    poll_after(100);
+    CHECK(!fs_exists("avc.request"));
+    worker_status(0, "/mnt/media_rw/sdcard0/DCIM/100MEDIA/DJI_0043.MOV", 1, "saved");
+    worker_exits(0);
+    poll_after(700);
+    CHECK(worker == 0 && !strcmp(notice(), "Saved DJI_0043.MOV") && !dvr_notice_bad && proc.spawns == 1);
+    CHECK(rec_seconds(now_us()) == -1 && fs_open_fds() == 0);
+}
+
+static void test_dji_exit_codes(void) {
+    static const struct {
+        int code;
+        const char *state, *shown;
+        int own; /* our MP4 recorder follows */
+    } cases[] = {
+        {0, "error:no card", "Recording stopped: no card", 0},
+        {0, "error:storage full", "Recording stopped: storage full", 0},
+        {1, "error:stopped", "Using our own recorder", 1},
+        {0, "stopped", "Recording stopped", 0},
+        {3, "error:no answer", "Using our own recorder", 1},
+        {3, "error:not allowed", "Using our own recorder", 1},
+        {3, "error:service off", "Using our own recorder", 1},
+        {1, "error:recorder lost", "Using our own recorder", 1},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        reset();
+        start_dji();
+        worker_status(0, "", 0, cases[i].state);
+        worker_exits(cases[i].code);
+        poll_after(300);
+        if (strcmp(notice(), cases[i].shown)) {
+            fprintf(stderr, "case %u: notice '%s', expected '%s'\n", i, notice(), cases[i].shown);
+            CHECK(0);
+        }
+        CHECK(strlen(notice()) <= 40);
+        if (cases[i].own)
+            own_mp4_runs(2, cases[i].shown);
+        else
+            CHECK(!worker && proc.spawns == 1 && !fs_exists("avc.request"));
+    }
+    /* a session started by the PC may not use the card: our recorder finds that out */
+    reset();
+    start_dji();
+    worker_status(0, "", 0, "error:not allowed");
+    worker_exits(3);
+    poll_after(300);
+    poll_after(10);
+    worker_status(0, "", 0, "error:no access");
+    worker_exits(1);
+    poll_after(300);
+    CHECK(!worker && !strcmp(notice(), "Restart the goggles to record") && proc.spawns == 2);
+}
+
+/* DJI's worker writes no avc.status any more, and ends properly when it is told to: our own recorder goes on. */
+static void test_dji_stalled_worker_that_obeys_is_replaced(void) {
+    for (int stop = 0; stop < 2; stop++) {
+        reset();
+        start_dji();
+        dji_records(3);
+        proc.honours_term = stop ? 0 : 2;
+        for (int k = 0; k < 30 && !proc.terms; k++)
+            poll_after(1000);
+        CHECK(proc.terms == 1 && !strcmp(notice(), "Recording stalled, restarting"));
+        if (stop) { /* the pilot's stop wins */
+            command("stop\n");
+            poll_after(10);
+            worker_exits(0);
+        }
+        poll_after(300);
+        if (stop) {
+            poll_after(1000);
+            CHECK(!worker && !svc_busy() && proc.spawns == 1);
+        } else
+            own_mp4_runs(2, "Using our own recorder");
+    }
+}
+
+/* Nothing can take over: the pilot is told that nothing records. */
+static void test_dji_failed_and_ours_does_not_start(void) {
+    start_dji();
+    worker_status(0, "", 0, "error:no answer");
+    worker_exits(3);
+    full = 1;
+    poll_after(300);
+    CHECK(!worker && !svc_busy() && proc.spawns == 1 && dvr_notice_bad && !strcmp(notice(), "Recording failed"));
+}
+
+/* Up to the moment where --djirec-stop runs. how: 0 exit 1, 1 killed by someone, 2 it froze */
+static void dji_lost(int how) {
+    start_dji();
+    dji_records(3);
+    fs_write("djirec.active", "boot\n" CLIP_DJI "\n");
+    if (how == 2) {
+        for (int k = 0; k < 30 && proc.spawns == 1; k++)
+            poll_after(1000);
+        CHECK(proc.terms == 1 && proc.kills == 1);
+    } else {
+        if (how)
+            worker_dies(SIGKILL);
+        else
+            worker_exits(1);
+        poll_after(300);
+    }
+    CHECK(!worker && spawned(2, "--djirec-stop") && !fs_exists("avc.request") && !fs_exists("avc.status"));
+    CHECK(!strcmp(notice(), "Recording stopped, restarting"));
+    poll_after(10);
+    CHECK(worker == proc.pid && rec_seconds(now_us()) == -2);
+}
+
+static void test_dji_lost_worker_is_ended_before_ours_starts(void) {
+    for (int how = 0; how < 3; how++) {
+        reset();
+        dji_lost(how);
+        for (int k = 0; k < 11; k++) /* it may take its 12 s: it has its own alarm and writes no avc.status */
+            poll_after(1000);
+        CHECK(worker == proc.pid && proc.spawns == 2 && proc.terms == (how == 2) && proc.kills == (how == 2));
+        (void)fake_unlink(P("djirec.active"));
+        worker_exits(0);
+        poll_after(300);
+        own_mp4_runs(3, "Using our own recorder");
+    }
+    /* DJI's recording could not be ended: never a second recorder beside it */
+    reset();
+    dji_lost(1);
+    worker_dies(14);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording failed, restart the goggles"));
+    CHECK(rec_seconds(now_us()) == -1);
+    /* the same when it could not be started */
+    reset();
+    start_dji();
+    fs_write("djirec.active", "boot\n");
+    proc.spawn_error = EAGAIN;
+    worker_exits(1);
+    poll_after(300);
+    poll_after(10);
+    CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording failed, restart the goggles"));
+}
+
+/* A recording of DJI's that could not be ended: its worker takes over the marker itself. */
+static void test_dji_left_over_does_not_block_the_next(void) {
+    fs_write("djirec.active", "boot\n");
+    start_dji();
+}
+
+static void test_dji_user_stop_wins_at_every_step(void) {
+    /* before the spawn result */
+    command("start\n");
+    dvr_poll(&ic);
+    record_control(&ic, 0);
+    poll_after(10);
+    CHECK(worker == proc.pid && !fs_exists("avc.request"));
+    worker_status(0, "", 0, "stopped");
+    worker_exits(0);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped") && !dvr_notice_bad);
+    /* while it starts: whatever the worker answers then */
+    for (int code = 0; code <= 3; code++) {
+        reset();
+        start_dji();
+        command("stop\n");
+        poll_after(100);
+        worker_status(0, "", 0, code ? "error:recorder lost" : "stopped");
+        worker_exits(code);
+        poll_after(300);
+        CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped"));
+    }
+    /* the worker is killed after the stop: DJI's recording is still ended, and nothing follows */
+    reset();
+    start_dji();
+    dji_records(2);
+    fs_write("djirec.active", "boot\n");
+    command("stop\n");
+    poll_after(100);
+    worker_dies(SIGKILL);
+    poll_after(300);
+    CHECK(spawned(2, "--djirec-stop") && !strcmp(notice(), "Closing the recording"));
+    poll_after(10);
+    CHECK(worker == proc.pid && rec_seconds(now_us()) == -1);
+    (void)fake_unlink(P("djirec.active"));
+    worker_exits(0);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording stopped"));
+    /* while --djirec-stop is started, and while it runs */
+    for (int late = 0; late < 2; late++) {
+        reset();
+        start_dji();
+        fs_write("djirec.active", "boot\n");
+        worker_exits(1);
+        poll_after(300);
+        if (late)
+            poll_after(500);
+        record_control(&ic, 0);
+        poll_after(500);
+        CHECK(worker == proc.pid && proc.spawns == 2 && !proc.terms); /* it goes on */
+        (void)fake_unlink(P("djirec.active"));
+        worker_exits(0);
+        poll_after(300);
+        CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording stopped"));
+    }
+    /* while our own recorder is started, and while it records */
+    for (int late = 0; late < 2; late++) {
+        reset();
+        start_dji();
+        worker_exits(3);
+        poll_after(300);
+        CHECK(spawned(2, "--avc"));
+        if (late)
+            poll_after(500);
+        command("stop\n");
+        poll_after(500);
+        if (!late)
+            poll_after(100); /* read once the spawn is collected */
+        CHECK(worker == proc.pid && !fs_exists("avc.request"));
+        worker_status(0, CLIP1, 0, "error:encoder");
+        worker_exits(1);
+        poll_after(300);
+        CHECK(!worker && proc.spawns == 2);
+    }
+}
+
+static void test_dji_no_fallback_without_card_or_session(void) {
+    start_dji();
+    sd_present = 0;
+    worker_status(0, "", 0, "error:recorder lost");
+    worker_exits(1);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped: no card"));
+    reset();
+    start_dji();
+    g_stop = 1;
+    worker_exits(3);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 1);
+}
+
+/* Nothing picks another recorder, also not the formats an older PC app names. */
+static void test_every_start_is_djis_recorder(void) {
+    static const char *const asked[] = {"start\n", "toggle\n", "start auto\n", "toggle auto\n", "start dji\n",
+                                        "start mp4\n", "start mp4-osd\n", "start avi\n"};
+    for (unsigned i = 0; i < sizeof asked / sizeof *asked; i++) {
+        reset();
+        command(asked[i]);
+        dvr_poll(&ic);
+        CHECK(spawned(1, "--djirec") && !proc.argv[2][0]);
+    }
+    reset();
+    record_control(&ic, 1); /* the Record tile */
+    CHECK(spawned(1, "--djirec"));
 }
 
 /* ---- UI guard lease (guard_alive) ---- */
@@ -1019,7 +1241,7 @@ static void test_mtime_watch_is_monotonic(void) {
 
 static void test_watchdog_ignores_wall_clock_steps(void) {
     proc.honours_term = 1;
-    start_mp4("start mp4\n", "1", "0");
+    start_mp4("1");
     for (int k = 1; k <= 12; k++) { /* healthy worker: a heartbeat every second */
         advance_ms(1000);
         worker_status(1, CLIP1, 0, "recording");
@@ -1040,7 +1262,7 @@ static void test_watchdog_ignores_wall_clock_steps(void) {
             term_k = k;
     }
     CHECK(term_k == AVC_STATUS_STALE_S + 2 && term_sent);
-    CHECK(!strcmp(notice(), "Recording stalled, restarting"));
+    CHECK(!strcmp(notice(), "Recording stalled"));
 }
 
 static void test_guard_ignores_wall_clock_steps(void) {
@@ -1121,16 +1343,24 @@ int main(void) {
     CHECK(!strcmp(DVR_DIR, TEST_DVR_DIR) && !strcmp(AVC_STATUS, TEST_DVR_DIR "avc.status"));
     RUN(test_watchdog_rule_and_status_parser);
     RUN(test_mp4_start_record_rollover_stop);
-    RUN(test_worker_crash_falls_back_to_avi);
+    RUN(test_worker_crash_is_shown_and_nothing_follows);
     RUN(test_worker_failure_causes);
-    RUN(test_spawn_failure_records_avi);
+    RUN(test_spawn_failure_is_shown);
     RUN(test_stop_while_the_worker_spawns);
     RUN(test_user_stop_then_crash_is_not_restarted);
-    RUN(test_frozen_worker_is_killed_and_falls_back_to_avi);
+    RUN(test_frozen_worker_is_killed);
     RUN(test_silent_worker_is_stopped_after_the_first_status_wait);
     RUN(test_capture_gap_up_to_the_limit_is_tolerated);
-    RUN(test_no_sd_card_and_avi_mode);
-    RUN(test_replay_open_failure_and_busy_service);
+    RUN(test_no_sd_card);
+    RUN(test_dji_record_and_stop);
+    RUN(test_dji_exit_codes);
+    RUN(test_dji_lost_worker_is_ended_before_ours_starts);
+    RUN(test_dji_stalled_worker_that_obeys_is_replaced);
+    RUN(test_dji_failed_and_ours_does_not_start);
+    RUN(test_dji_left_over_does_not_block_the_next);
+    RUN(test_dji_user_stop_wins_at_every_step);
+    RUN(test_dji_no_fallback_without_card_or_session);
+    RUN(test_every_start_is_djis_recorder);
     RUN(test_guard_attach_refresh_and_loss);
     RUN(test_guard_lost_without_ack_or_lease);
     RUN(test_guard_handoff_for_sparrow2_reset);

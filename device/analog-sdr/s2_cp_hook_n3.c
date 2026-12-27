@@ -367,33 +367,11 @@ static __attribute__((noinline)) uint32_t cp_update_dc(
     "ldrlo   r2,  [sp, #8]\n\t" \
     "str     r2,  [sp, #8]\n\t"
 
-/* The same step with nothing on the stack, for mode 6: click_thr lives in r9, the result goes to OUT and the
- * click hold copies HOLD, the previous output. OUT doubles as the temp, so it must be dead before the step. */
-#define CP_STEP64R(OUT, HOLD) \
-    "eor.w   r14, r2,  r2,  asr #31\n\t" \
-    "eor.w   " OUT ", r12, r12, asr #31\n\t" \
-    "orr.w   r14, r14, " OUT "\n\t" \
-    "cmp     r14, r9\n\t" \
-    "orr.w   r14, r14, #16\n\t" \
-    "clz     r14, r14\n\t" \
-    "rsb.w   r14, r14, #27\n\t" \
-    "asr.w   r2,  r2,  r14\n\t" \
-    "asr.w   r12, r12, r14\n\t" \
-    "and.w   r2,  r2,  #63\n\t" \
-    "bfi     r2,  r12, #6, #6\n\t" \
-    "ldrb.w  " OUT ", [r11, r2]\n\t" \
-    "it      lo\n\t" \
-    "movlo   " OUT ", " HOLD "\n\t"
-
 /* Full 15.36 MSPS exact cross-product FM demodulator (+ Instantaneous 360-deg Coherent Dual MRC!)
  * mode: 0 = 1-ant (8 B/s), 1 = 2-ant 360-MRC (dup=0, 8 B/s), 2 = 2-ant 360-MRC (dup=1, 16 B/s),
  *       3 = 1-ant 7.68M B/W (2-trans), 4 = 2-ant 7.68M B/W dup=0, 5 = 2-ant 7.68M B/W dup=1,
- *       6 = 1-ant 30.72M, lag-2: the angle from each even sample to the next (16 B per output;
- *           n_groups4 = outputs / 2, even). In the FM domain that is the sum of the two 30.72M steps,
- *           so the odd samples drop out and no I/Q average or IF filter runs (djAI, MIT, has the same
- *           idea on the AP core). Equals mode 0 without the IF filter on every second sample
- *           (tests/test_batch2_rate30.py).
- *       7 = 4-ant i8x4 QuadFusion (16 B/s, 4 x int8 I/Q in bytes 0..7; one output byte per sample;
+ *       6 = none (was the lag-2 FM loop of op 5; 20 MHz is I/Q only since CP_CAPS_30M is 'C30Q'),
+ *       7 = 4-ant i8x4 QuadFusion (8 B/s, 4 x int8 I/Q; one output byte per sample;
  *           n_groups4 = outputs / 2, even).
  *       8 = 1-ant 30.72M -> 15.36M int8 I/Q (CP_OP_IQ_30M_PAIR, 16 B per output, 2 output bytes;
  *           n_groups4 = outputs / 2): ((z[2k] + z[2k+1]) / 2 - dc_a) / 2 per lane, >> sh, saturated to
@@ -428,11 +406,11 @@ static __attribute__((naked, noinline)) uint8_t *cp_demod_asm(
         "cmp     r4, #1\n\t" "bls.n 20f\n\t" /* 1-ant has HW B=0 & dc_b=0 -> identical to Mode 1! */
         "cmp     r4, #2\n\t" "beq.w 30f\n\t"
         "cmp     r4, #5\n\t" "beq.w 50f\n\t"
-        "cmp     r4, #6\n\t" "beq.w 60f\n\t" "bhi.w 85f\n\t"
+        "bhi.w 85f\n\t"
         "b.w     40f\n\t"
 
         /* ==== MODE 0/1: 1-ANT & 2-ANT 360-DEG COHERENT MRC (dup=0, 8B/s) @ 15.36 MSPS (outw in r4!) ====
-         * One 32 B line per turn, so one PLD per turn, four turns ahead as in mode 6: the line is in L1 when
+         * One 32 B line per turn, so one PLD per turn, four turns ahead: the line is in L1 when
          * the burst gets there. No register, no flag and no result depends on it. */
         "20:\n\t"
         "pld     [r0, #128]\n\t"
@@ -556,43 +534,6 @@ static __attribute__((naked, noinline)) uint8_t *cp_demod_asm(
         CP_STEP64("r3")
         "ldr     pc,  [sp, #32]\n\t"
 
-        /* ==== MODE 6: 1-ANT LAG-2 30.72 -> 15.36 MSPS (4 outputs per 64 B, no stack stores) ====
-         * The ring is L1-cached here, so a strided LDR costs one cycle once its line is in. The fetch of the
-         * line is the expensive part (~44 cycles, two lines per turn): PLD starts it four turns ahead, as
-         * analog-n3 does for its 16 B/sample loop (GPL-3.0-or-later). A preload past the job's end is
-         * harmless: the next job invalidates its own lines first. */
-        "60:\n\t"
-        "ldr     r7,  [sp, #0]\n\t"        /* previous sample */
-        "ldr     r8,  [sp, #8]\n\t"         /* previous output (click hold) */
-        "ldr     r9,  [sp, #20]\n\t"         /* click_thr */
-        "ldr     r10, [sp, #12]\n\t"        /* dc_a */
-        "61:\n\t"
-        "pld     [r0, #256]\n\t"
-        "ldr     r3,  [r0, #0]\n\t"
-        "ldr     r4,  [r0, #16]\n\t"
-        "pld     [r0, #288]\n\t"
-        "ldr     r5,  [r0, #32]\n\t"
-        "ldr     r6,  [r0, #48]\n\t"
-        "add.w   r0,  r0,  #64\n\t"
-        "shsub16 r3, r3, r10\n\t" "shsub16 r4, r4, r10\n\t" "shsub16 r5, r5, r10\n\t" "shsub16 r6, r6, r10\n\t"
-        "smuad   r2,  r3,  r7\n\t"  "smusdx r12, r7, r3\n\t"
-        CP_STEP64R("r7", "r8")
-        "smuad   r2,  r4,  r3\n\t"  "smusdx r12, r3, r4\n\t"
-        CP_STEP64R("r3", "r7")
-        "smuad   r2,  r5,  r4\n\t"  "smusdx r12, r4, r5\n\t"
-        CP_STEP64R("r4", "r3")
-        "smuad   r2,  r6,  r5\n\t"  "smusdx r12, r5, r6\n\t"
-        CP_STEP64R("r5", "r4")
-        "orr.w   r7,  r7,  r3, lsl #8\n\t"
-        "orr.w   r7,  r7,  r4, lsl #16\n\t"
-        "orr.w   r7,  r7,  r5, lsl #24\n\t"
-        "str     r7,  [r1], #4\n\t"
-        "mov     r8,  r5\n\t"
-        "mov     r7,  r6\n\t"
-        "ldr     r2,  [sp, #36]\n\t" "cmp r1, r2\n\t" "bne.w 61b\n\t"
-        "str     r7,  [sp, #0]\n\t" "str r8, [sp, #8]\n\t"
-        "b.n     90f\n\t"
-
         /* ==== MODE 8: 1-ANT 30.72 -> 15.36 MSPS PAIR-AVERAGED int8 I/Q (one output per 16 B turn) ====
          * r3 is still st here. Nothing on the stack changes: the 90: copy-back writes the state unchanged.
          * shadd16 then shsub16 floor twice; both halve, so no lane can overflow for any int16 input. */
@@ -623,15 +564,14 @@ static __attribute__((naked, noinline)) uint8_t *cp_demod_asm(
         "bne.n   86b\n\t"
         "b.n     90f\n\t"
 
-        /* ==== MODE 7: 4-ANT i8x4 QUADFUSION (RX0+RX1+ANT2+ANT3, 4 x int8 I/Q in bytes 0..7 of each 16 B) ==== */
+        /* ==== MODE 7: 4-ANT i8x4 QUADFUSION (RX0+RX1+ANT2+ANT3, 4 x int8 I/Q, 8 B a sample) ==== */
         "70:\n\t"
-        "adds    r0,  r0,  #8\n\t"              /* bytes 8..15 of each 16 B slot: all 4 chains at lag=0 */
         "subs    r2,  r2,  #1\n\t"
         "str     r2,  [sp, #32]\n\t"
         ".p2align 3\n\t"
         "71:\n\t"
         "pld     [r0, #256]\n\t"
-        "ldrd    r4,  r10, [r0], #16\n\t"       /* A: raw words */
+        "ldrd    r4,  r10, [r0], #8\n\t"        /* A: raw words */
         "ldrd    r2,  r12, [sp, #16]\n\t"
         "sxtab16 r3,  r2,  r4\n\t"              /* A: I01 */
         "sxtab16 r4,  r12, r4, ror #8\n\t"      /* A: Q01 */
@@ -647,7 +587,7 @@ static __attribute__((naked, noinline)) uint8_t *cp_demod_asm(
         "smlad   r2,  r9,  r7,  r2\n\t"
         "sub     r12, r12, r14\n\t"             /* A: im */
         "smlad   r2,  r10, r8,  r2\n\t"         /* A: re; r5..r8 are free */
-        "ldrd    r6,  r8,  [r0], #16\n\t"       /* B: raw words */
+        "ldrd    r6,  r8,  [r0], #8\n\t"        /* B: raw words */
         "ldr     r5,  [sp, #16]\n\t"
         "eor.w   r7,  r12, r12, asr #31\n\t"
         "eor.w   r14, r2,  r2,  asr #31\n\t"
@@ -706,8 +646,8 @@ static __attribute__((naked, noinline)) uint8_t *cp_demod_asm(
 }
 
 /* Coherent 4-antenna MRC -> interleaved int8 (I, Q) Thumb-2 inner loop, 10 MHz QUAD4R (CP_OP_MRC4_IQ_15M):
- * 15.36 MSPS, 16 B IQ8X4 slot -> 2 B I/Q, ~21 cyc/samp. QUAD does not run at 20 MHz (491.52 MB/s does not fit
- * the 2.3 ms short ring); op 9 is the 1-antenna pair average in cp_demod_asm mode 8.
+ * 15.36 MSPS, 8 B IQ8X4 slot -> 2 B I/Q, ~21 cyc/samp. The 20 MHz twin is cp_mrc4_iq30_asm below; op 9 is the
+ * 1-antenna pair average in cp_demod_asm mode 8.
  * r0=src, r1=dst_iq, r2=n_out, r3=params[8] ({dc_w[0..3], w_ri[0..3]}). */
 static __attribute__((naked, noinline)) void cp_mrc4_iq_asm(
     const uint32_t *src, void *dst_iq, uint32_t n_out,
@@ -716,14 +656,13 @@ static __attribute__((naked, noinline)) void cp_mrc4_iq_asm(
     __asm__ volatile(
         "push    {r4-r11, lr}\n\t"
         "sub     sp, sp, #16\n\t"               /* 36 + 16 = 52; leaf fn (no calls) */
-        "adds    r0, r0, #8\n\t"                /* bytes 8..15 of each 16 B slot */
         "add.w   r11, r1, r2, lsl #1\n\t"       /* r11 = dst_end (2 B per output) */
         "ldmia   r3!, {r4, r5, r6, r7}\n\t"     /* dc_w[0..3] -> [sp, #0..#12] */
         "stmia   sp,  {r4, r5, r6, r7}\n\t"
         "ldmia   r3,  {r5, r6, r7, r8}\n\t"     /* w_ri = {Wr01, Wi01, Wr23, Wi23} */
         "1:\n\t"
         "pld     [r0, #256]\n\t"
-        "ldrd    r4,  r10, [r0], #16\n\t"
+        "ldrd    r4,  r10, [r0], #8\n\t"
         "ldrd    r2,  r12, [sp, #0]\n\t"
         "sxtab16 r3,  r2,  r4\n\t"
         "sxtab16 r4,  r12, r4, ror #8\n\t"
@@ -750,6 +689,60 @@ static __attribute__((naked, noinline)) void cp_mrc4_iq_asm(
     );
 }
 
+/* Coherent 4-antenna MRC at 20 MHz (CP_OP_MRC4_IQ_30M): two 30.72 MSPS IQ8X4 slots (16 B) -> one int8 I, Q output,
+ * bit for bit n3_mrc4_combine_30m_ref(): exact pair sum per lane, Q8 weights, >> 9, saturated.
+ * The DC goes in once per output as two constants instead of eight lane offsets: k = 2 * sum(W * -dc), which the AP
+ * writes with the weights (n3_mrc4_dc30()). Range: |pair| <= 256, |Wr| + |Wi| over the chains <= 2,048 (QuadPi at its
+ * limit), so |sum| + |k| < 2^21.
+ * Two outputs a turn, one PLD for its 32 B line. r0=src, r1=dst_iq, r2=n_out (even, > 0),
+ * r3=&params[4]: {Wr01, Wi01, Wr23, Wi23, kI, kQ}. r9 = kI, r10 = kQ, r14 = I sum, r12 = Q sum. */
+#define CP_MRC30(A0, A1, B0, B1) \
+    "ldr.w   r3,  [r0, #" A0 "]\n\t"           /* first slot:  I0 Q0 I1 Q1 */ \
+    "ldr.w   r4,  [r0, #" B0 "]\n\t"           /* second slot: I0 Q0 I1 Q1 */ \
+    "sxtb16  r2,  r3\n\t" \
+    "sxtb16  r3,  r3,  ror #8\n\t" \
+    "sxtab16 r2,  r2,  r4\n\t"                /* pair sum I01 */ \
+    "sxtab16 r3,  r3,  r4,  ror #8\n\t"       /* pair sum Q01 */ \
+    "smlad   r12, r2,  r6,  r10\n\t" \
+    "smlad   r14, r2,  r5,  r9\n\t" \
+    "smuad   r4,  r3,  r6\n\t" \
+    "smlad   r12, r3,  r5,  r12\n\t" \
+    "ldr.w   r2,  [r0, #" A1 "]\n\t"           /* first slot:  I2 Q2 I3 Q3 */ \
+    "sub.w   r14, r14, r4\n\t" \
+    "ldr.w   r4,  [r0, #" B1 "]\n\t" \
+    "sxtb16  r3,  r2\n\t" \
+    "sxtb16  r2,  r2,  ror #8\n\t" \
+    "sxtab16 r3,  r3,  r4\n\t"                /* pair sum I23 */ \
+    "sxtab16 r2,  r2,  r4,  ror #8\n\t"       /* pair sum Q23 */ \
+    "smlad   r12, r3,  r8,  r12\n\t" \
+    "smlad   r14, r3,  r7,  r14\n\t" \
+    "smuad   r4,  r2,  r8\n\t" \
+    "smlad   r12, r2,  r7,  r12\n\t" \
+    "sub.w   r14, r14, r4\n\t" \
+    "ssat    r14, #8,  r14, asr #9\n\t" \
+    "ssat    r12, #8,  r12, asr #9\n\t" \
+    "bfi     r14, r12, #8,  #8\n\t" \
+    "strh    r14, [r1], #2\n\t"
+
+static __attribute__((naked, noinline)) void cp_mrc4_iq30_asm(
+    const uint32_t *src, void *dst_iq, uint32_t n_out,
+    const uint32_t *params)
+{
+    __asm__ volatile(
+        "push    {r4-r11, lr}\n\t"
+        "add.w   r11, r1, r2, lsl #1\n\t"       /* r11 = dst_end (2 B per output) */
+        "ldmia   r3,  {r5, r6, r7, r8, r9, r10}\n\t"
+        "1:\n\t"
+        "pld     [r0, #128]\n\t"
+        CP_MRC30("0", "4", "8", "12")
+        CP_MRC30("16", "20", "24", "28")
+        "adds    r0,  #32\n\t"
+        "cmp     r1,  r11\n\t"
+        "bne.n   1b\n\t"
+        "pop     {r4-r11, pc}\n\t"
+    );
+}
+
 static __attribute__((noinline)) uint32_t cp_demod_block(
     const uint32_t *src, void *dst, uint32_t n_samps, uint32_t flags, uint32_t op,
     const cp_ctrl_t *seg)   /* != NULL with n_seg: DC per segment from the AP's circle fit */
@@ -758,31 +751,31 @@ static __attribute__((noinline)) uint32_t cp_demod_block(
     if (n_samps == 0u) return 0u;
 
     uint32_t out_n;
-    if (op == CP_OP_MRC4_IQ_15M) {
+    if ((op & ~2u) == CP_OP_MRC4_IQ_15M) {   /* op 8, or op 10 = the same on the 30.72 MSPS ring (16 B an output) */
         g_st.ma_a = g_st.ma_b = seg->seg_ma;
         cp_mpu_r10_set(1);
-        cp_dcache_op((uintptr_t)src, n_samps * 16u, SCB_DCIMVAC);
-        cp_mrc4_iq_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[0][0]);
+        cp_dcache_op((uintptr_t)src, n_samps << ((op >> 1) & 1u) << 3, SCB_DCIMVAC);
+        if (op & 2u) cp_mrc4_iq30_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[1][1]);
+        else         cp_mrc4_iq_asm(src, dst, n_samps, (const uint32_t *)&seg->seg[0][0]);
         out_n = n_samps * 2u;
         goto done_clean;
     }
 
-    /* CP_OP_IQ_30M_PAIR reads the 30.72 MSPS one-antenna ring of mode 6 (16 B per output, DC per AP segment or
-     * cp_update_dc) through mode 8: int8 I/Q, 2 output bytes per sample (the asm returns its dst end).
-     * in30: ops 5, 7 and 9, the odd ops but 3 (op 4 never gets here, op 8 returned above); arithmetic for ITCM.
-     * mode: (op + 7) / 2 maps op 5 -> 6 and op 9 -> 8 (op 7 is quad). */
+    /* CP_OP_IQ_30M_PAIR reads the 30.72 MSPS one-antenna ring (16 B per output, DC per AP segment or cp_update_dc)
+     * through mode 8: int8 I/Q, 2 output bytes per sample (the asm returns its dst end). It is the only 20 MHz op
+     * that gets here (ops 8 and 10 returned above; ops 5 and 7 are gone and no AP hook asks for them). */
     const int bw_decim2 = (op == CP_OP_DEMOD_7M_BW) ? 1 : 0;
-    const int is_quad   = (op == CP_OP_DEMOD_QUAD || op == CP_OP_DEMOD_30M_QUAD) ? 1 : 0;
-    const int in30      = (int)(op & 1u) & (op != CP_OP_DEMOD_7M_BW);
+    const int is_quad   = (op == CP_OP_DEMOD_QUAD) ? 1 : 0;
+    const int in30      = (op == CP_OP_IQ_30M_PAIR) ? 1 : 0;
     const int dual_mrc  = (!in30 && !is_quad && (flags & CP_FLG_DUAL_MRC)) ? 1 : 0;
     const int dup2      = (dual_mrc && (flags & CP_FLG_DUP2)) ? 1 : 0;
     const int do_click  = (flags & CP_FLG_CLICK_BLANK) ? 1 : 0;
     const int cold_seed = ((flags & CP_FLG_SEED_DC) || !g_st.seeded) ? 1 : 0;
 
     /* Written as arithmetic to keep ITCM free (dup2 implies dual_mrc): */
-    const uint32_t word_stride = 2u << (dup2 | in30 | is_quad);   /* 4 words for QUAD */
+    const uint32_t word_stride = 2u << (dup2 | in30);   /* 2 words for QUAD (op 6) */
     const uint32_t grp_shift   = 2u - (uint32_t)(in30 | is_quad);
-    const uint32_t mode        = is_quad ? 7u : (in30 ? (op + 7u) >> 1 : (uint32_t)(dual_mrc + dup2 + 3 * bw_decim2));
+    const uint32_t mode        = is_quad ? 7u : (in30 ? 8u : (uint32_t)(dual_mrc + dup2 + 3 * bw_decim2));
     const uint32_t b_off       = 1u + 2u * (uint32_t)dup2;
 
     cp_mpu_r10_set(1);
@@ -842,7 +835,7 @@ done_clean:
     return out_n;
 }
 
-#ifdef CP_WITH_BENCH   /* nothing submits CP_OP_BENCH; left out so the 6,912 B ITCM budget fits mode 6 */
+#ifdef CP_WITH_BENCH   /* nothing submits CP_OP_BENCH; left out so the 6,912 B ITCM budget fits the I/Q kernels */
 static __attribute__((noinline)) void cp_run_bench(cp_ctrl_t *c)
 {
     static const uint8_t bf[5] = {
@@ -902,7 +895,7 @@ void cp_hook_idle(void)
 #endif
                 if (op == CP_OP_RESET_STATE) {
                     cp_reset_state();
-                } else if (op >= CP_OP_DEMOD_15M && op <= CP_OP_IQ_30M_PAIR) {
+                } else if (op >= CP_OP_DEMOD_15M && op <= CP_OP_MRC4_IQ_30M) {
                     const uint32_t *src = (const uint32_t *)(uintptr_t)c->src_addr;
                     void           *dst = (void *)(uintptr_t)c->dst_addr;
                     uint32_t        ns  = c->n_samps;

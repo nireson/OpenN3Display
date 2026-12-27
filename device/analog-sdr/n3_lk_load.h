@@ -80,6 +80,7 @@ struct lk_job {
     struct lk_cp_conf cp;
     struct lk_word_patch seize;   /* optional n3_seize_patch.conf */
     int no_quad4r;                /* 1 = skip 4R 5.8 GHz wakeup stub (/data/local/tmp/odji/no_quad4r) */
+    int no_quick_dc_off;          /* 1 = leave the radio's quick DC correction on (/data/local/tmp/odji/no_quick_dc_off) */
 };
 
 /* Download buffer, hook load address and the stock words that identify this firmware. */
@@ -102,6 +103,13 @@ struct lk_job {
 #define LK_QUAD_STOCK    0xf2464760u
 #define LK_QUAD_FLAG     0x7124fff4u   /* L1C DTCM 0x2004fff4: the AP hook's 4R request, read by the stub */
 #define LK_QUAD_WORDS    15u
+/* L1C's quick DC correction sets a new offset every millisecond and leaves it out for the first 32 samples: a short dark
+ * dash in the picture (docs/ANALOG_RESEARCH.md 53). The program copies its switch into bit 29 of a receiver's descriptor
+ * with bfi r3, lr, #29, #1. bfc r3, #29, #1 in its place always clears it. The switch in the calibration tables does not
+ * reach the receivers (27.6). Radio RAM only, gone at the next reset. */
+#define LK_QUICK_DC       0x710152c8u
+#define LK_QUICK_DC_STOCK 0x735df36eu
+#define LK_QUICK_DC_OFF   0x735df36fu
 
 struct lk_mw { uint32_t addr, val; };
 static const struct lk_mw LK_BAND[] = {
@@ -120,9 +128,12 @@ static const struct lk_mw LK_STUB_BRANCH[2] = { { 0x73052e1cu, 0xf0154620u }, { 
 /* 60B N3 4R 5.8 GHz wakeup stub (0x73068040..0x7306807b) hooked via L1C2 trampoline 0x7305b41e -> 0x73068041.
  * When mode==2 (RX), nf>=0x0800 (5.8 GHz) AND the AP hook's request word at L1C DTCM 0x2004fff4 (AP 0x7124fff4,
  * written by CMD_TUNE_5G) is not 0, sets num_rx_ant=4 and phy_ant={0,1,2,3} before tail-jumping to stock
- * map_rx_ant_to_rxdfe (0x710264fd), waking all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1). With the word at 0
- * (boot, DUAL, AUTO, one antenna, 20 MHz) L1C stays stock 2R, so its RXDFE buffers stay at 0x73200000..0x7323bfff
- * (10 MHz) / ..0x73277fff (20 MHz). Takes effect at the next tune. The last word is the literal 0x2004fff4. */
+ * map_rx_ant_to_rxdfe (0x710264fd), waking all 4 RX chains (RXDFE0-3 + RFIC CH0 & CH1). With the word at 0 L1C stays
+ * stock 2R, so its RXDFE buffers stay at 0x73200000..0x7323bfff (10 MHz) / ..0x73277fff (20 MHz). 1 = QUAD at 10 MHz:
+ * 4 chains, buffers up to 0x73277fff. 2 = the same at 20 MHz: 4 chains, buffers up to 0x732effff
+ * (calculated, not measured). The daemon asks for 4 chains whatever antenna is set and keeps them for the session
+ * (quad4r_wanted()). Takes effect at the next tune.
+ * The last word is the literal 0x2004fff4. */
 static const uint32_t LK_QUAD_BODY[LK_QUAD_WORDS] = {
     0xd1132b02u, 0x6f00f5b2u, 0xb430d310u, 0x68244c0au, 0x9c02b15cu, 0xf8042004u, 0x25000c02u, 0x25017025u,
     0x25027065u, 0x250370a5u, 0xbc3070e5u, 0x4cfdf246u, 0x0c02f2c0u, 0xbf004760u, 0x2004fff4u,
@@ -623,6 +634,20 @@ static int lk_quad_4r(struct lk *l)
     return LK_OK;
 }
 
+static int lk_quick_dc_off(struct lk *l)
+{
+    uint32_t v;
+    LK_TRY(lk_dw(l, LK_QUICK_DC, &v, 1));
+    if (v != LK_QUICK_DC_STOCK) {
+        lk_log(l, "WARN: 0x%08x is %08x, not stock; quick DC correction left on", LK_QUICK_DC, v);
+        return LK_OK;
+    }
+    LK_TRY(lk_mw(l, LK_QUICK_DC, LK_QUICK_DC_OFF));
+    LK_TRY(lk_expect(l, LK_QUICK_DC, LK_QUICK_DC_OFF, "quick DC correction"));
+    lk_log(l, "N3 L1C quick DC correction off (0x%08x)", LK_QUICK_DC);
+    return LK_OK;
+}
+
 static int lk_cp_hook(struct lk *l, const struct lk_job *j)
 {
     const struct lk_cp_conf *c = &j->cp;
@@ -697,6 +722,7 @@ static int lk_run(struct lk *l, const struct lk_job *j)
         LK_TRY(lk_mute_lock(l));
         LK_TRY(lk_zero_seize(l));
         if (!j->no_quad4r) LK_TRY(lk_quad_4r(l));
+        if (!j->no_quick_dc_off) LK_TRY(lk_quick_dc_off(l));
         if (j->seize.have) {
             LK_TRY(lk_dw(l, j->seize.addr, v, 1));
             if (v[0] == j->seize.orig) {

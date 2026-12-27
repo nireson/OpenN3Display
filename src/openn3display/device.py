@@ -80,8 +80,10 @@ echo $((EARLY + 1)) > /cache/upgrade_test/early_boots
 # 1) Arm the next boot. upgrade_test clears the trigger just before it starts this
 # script, so a boot that ends before the trigger is written again loses ADB and the
 # menu (2026-12-15, boot 313; v0.6.2 field report after reboot,sysmode, where the
-# background job had not run yet). So the trigger is written here in the foreground,
-# before any background job starts, and then checked once a second for 20 s. After 3
+# background job had not run yet). It also clears the trigger a second time when it
+# exits, just after this script has started (2026-12-27, boot 411: switched off and on
+# with the USB cable in). So the trigger is written here in the foreground, before any
+# background job starts, and then checked for 20 s: every 0.1 s at first. After 3
 # boots in a row that ended within 60 s, wait 8 s first and skip on_boot.sh (section
 # 3): a start that keeps failing then ends in a stock boot. The count is cleared only
 # at 60 s, so a boot that ends while the menu attaches (15-30 s after boot) still counts.
@@ -93,12 +95,12 @@ arm() {
      ! grep -q client_saved_cmd_size /cache/upgrade_test/upgrade_info 2>/dev/null; then
     printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
     printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+    # Only these two files: a full sync is slow while the goggles start.
+    busybox fsync /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD /cache/upgrade_test/upgrade_info || sync
     log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
-    sync
   fi
 }
 [ "$EARLY" -ge 3 ] || arm
-sync
 (
   WAITED=0
   if [ "$EARLY" -ge 3 ]; then
@@ -107,9 +109,9 @@ sync
     WAITED=8
   fi
   I=0
-  while [ $I -lt 20 ]; do
+  while [ $I -lt 47 ]; do
     arm || exit 0
-    sleep 1
+    if [ $I -lt 30 ]; then sleep 0.1; else sleep 1; fi
     I=$((I + 1))
   done
   sleep $((60 - 20 - WAITED))

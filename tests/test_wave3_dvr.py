@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Wave 3: crash-safe MP4 / AVI DVR (audit P0-10, P1-8).
+"""Wave 3: crash-safe MP4 DVR (audit P0-10, P1-8).
 
 The C suite (device/analog-sdr/test_n3_media.c) writes real clips: one cut by
 a simulated power loss, one cut mid-sample, a finalised one and a worst-case
 54,000-sample moov. Here an independent, strict ISO BMFF walker checks them
 the way a desktop player would (top-level box chain only, no knowledge of the
 checkpoint slots), plus ffprobe when it is installed. Structural tests pin the
-display-thread offload, watchdog, notices and the AVI write-error handling.
+display-thread offload, watchdog and notices.
 
 device/analog-sdr/test_n3_dvr.c runs the real n3_dvr.h state machines on the host
-(issue #29 item 2): MP4 start/record/stop, crash and stall fallback to AVI, the
+(issue #29 item 2): MP4 start/record/stop, crash and stall, the
 SIGTERM/SIGKILL watchdog, and the UI guard lease, with OS calls sent to test doubles
 so it runs the same on MinGW and on Linux with ASan/UBSan.
 """
@@ -183,16 +183,22 @@ def test_worst_case_moov_fits_a_slot(clips: Path) -> None:
 DVR_SCENARIOS = (
     "test_watchdog_rule_and_status_parser",
     "test_mp4_start_record_rollover_stop",
-    "test_worker_crash_falls_back_to_avi",
+    "test_worker_crash_is_shown_and_nothing_follows",
     "test_worker_failure_causes",
-    "test_spawn_failure_records_avi",
+    "test_spawn_failure_is_shown",
     "test_stop_while_the_worker_spawns",
     "test_user_stop_then_crash_is_not_restarted",
-    "test_frozen_worker_is_killed_and_falls_back_to_avi",
+    "test_frozen_worker_is_killed",
     "test_silent_worker_is_stopped_after_the_first_status_wait",
     "test_capture_gap_up_to_the_limit_is_tolerated",
-    "test_no_sd_card_and_avi_mode",
-    "test_replay_open_failure_and_busy_service",
+    "test_no_sd_card",
+    "test_dji_record_and_stop",
+    "test_dji_exit_codes",
+    "test_dji_lost_worker_is_ended_before_ours_starts", "test_dji_stalled_worker_that_obeys_is_replaced", "test_dji_failed_and_ours_does_not_start",
+    "test_dji_left_over_does_not_block_the_next",
+    "test_dji_user_stop_wins_at_every_step",
+    "test_dji_no_fallback_without_card_or_session",
+    "test_every_start_is_djis_recorder",
     "test_guard_attach_refresh_and_loss",
     "test_guard_lost_without_ack_or_lease",
     "test_guard_handoff_for_sparrow2_reset",
@@ -226,7 +232,7 @@ def test_dvr_harness_compiles_the_real_header_and_no_analg3n_code() -> None:
     assert re.findall(r'^#include "([^"]+)"', harness, re.M) == ["n3_dvr.h"]  # not a copy of it
     for scenario in DVR_SCENARIOS:
         assert f"RUN({scenario});" in harness
-    # n3_dvr.h -> n3_avc.h, n3_play.h, n3_mp4.h, n3_mjdec.h: none descends from AnalG3N.
+    # n3_dvr.h -> n3_avc.h, n3_mp4.h: none descends from AnalG3N.
     seen, todo = set(), ["test_n3_dvr.c"]
     while todo:
         name = todo.pop()
@@ -234,7 +240,7 @@ def test_dvr_harness_compiles_the_real_header_and_no_analg3n_code() -> None:
             continue
         seen.add(name)
         todo += [n for n in re.findall(r'^\s*#\s*include\s*"([^"]+)"', _source(name), re.M) if (SDR / n).is_file()]
-    assert {"n3_dvr.h", "n3_avc.h", "n3_play.h", "n3_mp4.h"} <= seen
+    assert {"n3_dvr.h", "n3_avc.h", "n3_mp4.h"} <= seen
     assert not [n for n in seen if n.startswith(("s2_", "atan2_", "sdr/"))]
 
 
@@ -269,23 +275,21 @@ def test_orphans_cleaned_only_when_unrecoverable() -> None:
     assert "avc_orphan(" in opener and "time(NULL) - st.st_mtime > 30" in opener
 
 
-def test_display_thread_never_scans_opens_or_spawns() -> None:
+def test_display_thread_never_spawns() -> None:
     disp = _source("n3_analog_disp.c")
     dvr = _source("n3_dvr.h")
-    menu = _function(disp, "run_action")
-    bare_browse = re.compile(r"(?<!\w)browse\(\)")
-    assert not bare_browse.search(menu) and "dvr_browse()" in menu and "svc_busy()" in menu
     assert "posix_spawn" not in disp
-    for name in ("start_replay", "record_control", "dvr_poll", "dvr_collect"):
+    # The low-battery beep starts a process too: only on the HUD reader's background thread.
+    reader = _function(disp, "ui_reader_main")
+    assert disp.count("buzzer_step(") == reader.count("buzzer_step(") == 1 and "background_thread();" in reader
+    for name in ("record_control", "dvr_poll", "dvr_collect"):
         body = _function(dvr, name)
-        for blocking in ("posix_spawn", "opendir", "replay_open(", "h264_open"):
+        for blocking in ("posix_spawn", "opendir"):
             assert blocking not in body, (name, blocking)
-        assert not bare_browse.search(body), name
     # Only the service thread (or its no-thread fallback) does the blocking work.
     assert "posix_spawn" in _function(dvr, "svc_spawn")
-    assert "replay_open(" in _function(dvr, "svc_open")
     svc = _function(dvr, "svc_main")
-    assert "background_thread();" in svc and "browse()" in svc and "svc_spawn()" in svc
+    assert "background_thread();" in svc and "svc_spawn()" in svc
     assert "SCHED_OTHER" in _function(dvr, "background_thread")
 
 
@@ -304,22 +308,20 @@ def test_recorder_watchdog_runs_continuously() -> None:
 
 def test_osd_notice_for_stop_rollover_and_error() -> None:
     dvr = _source("n3_dvr.h")
-    for text in ("REC NEW FILE", "REC SAVED", "REC STOPPED", "REC STALLED", "REC ERROR - AVI STOPPED",
-                 "MP4 START FAILED"):
+    for text in ("REC NEW FILE", "REC SAVED", "REC STOPPED", "REC STALLED", "MP4 START FAILED"):
         assert text in dvr, text
     # The log keeps those; the pilot reads a sentence.
     for text in ("Saved ", "New file ", "Recording stopped", "Recording failed", "Recording stalled, restarting",
-                 "MP4 failed, recording AVI", "Clip can't be opened", "No SD card, not recording"):
+                 "No SD card, not recording"):
         assert f'"{text}' in dvr, text
     disp = _source("n3_analog_disp.c")
     view = _function(disp, "ui_now")
     assert "dvr_notice_text()" in view and "notice ? WARN_NOTICE" in view and "notice != NULL, now)" in view
-    assert "avi_error = !!(shm->hud_meta & (1u << 28));" in disp
 
 
 def test_a_refused_sd_card_asks_for_a_restart() -> None:
     """After an update the PC has started the menu helper, as su. SELinux keeps su off the SD card, so
-    MP4 and AVI both failed with "storage" until the goggles were restarted (2026-12-16)."""
+    every recording failed with "storage" until the goggles were restarted (2026-12-16)."""
     run = _function(_source("n3_avc.h"), "avc_run")
     opened = run.index("avc_start_file(internal")
     assert run.rindex("errno = 0;", 0, opened) < opened
@@ -327,7 +329,7 @@ def test_a_refused_sd_card_asks_for_a_restart() -> None:
     assert run.index("errno == EACCES", opened) < run.index("AVC storage unavailable", opened)
     poll = _function(_source("n3_dvr.h"), "dvr_poll")
     assert 'int locked = cause && !strcmp(cause, "no access");' in poll
-    assert "!locked && fallback &&" in poll and '"Restart the goggles to record"' in poll
+    assert '"Restart the goggles to record"' in poll
 
 
 def test_killed_worker_notice_does_not_echo_recording_state() -> None:
@@ -337,39 +339,10 @@ def test_killed_worker_notice_does_not_echo_recording_state() -> None:
     assert "state[0] ? state" not in poll
 
 
-def test_replay_leaves_the_realtime_class() -> None:
-    """Software H.264 replay at FIFO 20 was RT-throttled every second (bench, 2026-12-14)."""
-    dvr = _source("n3_dvr.h")
-    collect, end = _function(dvr, "dvr_collect"), _function(dvr, "end_replay")
-    assert collect.index("playing = 1;") < collect.index("display_thread_sched(0)")
-    assert end.index("playing = 0;") < end.index("display_thread_sched(1)")
-    sched = _function(dvr, "display_thread_sched")
-    assert "live ? SCHED_FIFO : SCHED_OTHER" in sched
-    disp = _source("n3_analog_disp.c")
-    assert "int rt_rc = display_thread_sched(1);" in disp
-    assert "playing = " not in disp.replace("was_playing = playing", "")  # only end_replay/dvr_collect switch it
-
-
-def test_avi_writer_handles_errors_and_dropped_frames() -> None:
-    daemon = _source("s2_sdr_daemon_n3.c")
-    write_all = _function(daemon, "dvr_write_all")
-    assert write_all.startswith("static int dvr_write_all") and "return -1" in write_all
-    worker = _function(daemon, "dvr_worker_main")
-    assert "dvr_grid_place(&grid, fps, ts)" in worker and "NULL, 0u, dvr_write_cb" in worker
-    error = worker[worker.index("if (werr) {") :]
-    error = error[: error.index("continue;")]
-    assert "g_dvr_error, 1" in error and "sys_unlink(" not in error and "dvr_flush_clip(dfd, &grid, 1)" in error
-    assert "j->ts_us       = now_us();" in daemon
-    assert "<< 28);" in daemon  # hud_meta bit 28: AVI recording error
-    assert "#define DVR_MAX_FRAMES 54000u" in (SDR / "sdr" / "dvr_mjpeg.h").read_text(encoding="utf-8")
-    flush = _function(daemon, "dvr_flush_clip")
-    assert "dvr_idx_flags(" in flush and "38u" not in flush
-
-
 def test_mp4_worker_splits_scaling_across_background_helpers() -> None:
     """Bench, 2026-12-14: with the 4-tap scaler one thread recorded 41 of 59.94 fps."""
     run = _function(_source("n3_avc.h"), "avc_run")
-    assert run.index("setpriority(PRIO_PROCESS, 0, 8)") < run.index("render_background = 1;")
+    assert run.index("setpriority(PRIO_PROCESS, 0, -4)") < run.index("render_background = 1;")
     assert run.index("render_background = 1;") < run.index("render_helpers_start();") < run.index("shm_attach(")
     lower = _function(_source("n3_analog_disp.c"), "render_lower")
     skip = lower.index("if (render_background)")
@@ -381,5 +354,5 @@ def test_dvr_start_waits_for_the_mp4_worker() -> None:
     called a working recording a failure (bench, 2026-12-14)."""
     src = (ROOT / "src/openn3display/analog.py").read_text(encoding="utf-8")
     body = src[src.index("def set_dvr("):src.index("def list_dvr_clips(")]
-    wait = body[body.index("while ! grep -q '^recording=1' avc.status analog.status"):]
-    assert "-lt 50" in wait[:200] and 'if act == "start"' in wait[:400]
+    wait = body[body.index("while ! grep -q '^recording=1' avc.status"):]
+    assert "-lt 114" in wait[:200] and 'if act == "start"' in wait[:400]

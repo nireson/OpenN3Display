@@ -34,7 +34,6 @@ typedef unsigned long      size_t;
 #include "n3_fast_gain.h"
 static int fast_fault, fast_active;
 #endif
-#include "dvr_mjpeg.h"
 #include "sdr_gain.h"
 #include "n3_gain_map.h"
 #include "n3_mem_guard.h"   /* readmem/w32 never touch L1C ITCM */
@@ -47,6 +46,7 @@ static int fast_fault, fast_active;
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
 #include "n3_iq_demod.h"    /* FM_FLG_IQ_OUT: A55 6 MHz complex IF LPF + FM discriminator (daemon only) */
+#include "n3_parfor_plan.h"  /* parfor helper count / slices / decode CPU mask (host-tested) */
 #include "n3_path_align.h"  /* PA_TABLE/PA_RESULT/PA_WORDS: daemon aligns 4-ant QUAD path modes via CMD_R32/W32 (0 hook bytes) */
 
 /* ---- Linux aarch64 syscall numbers ---- */
@@ -198,8 +198,10 @@ struct linux_dirent64 {
 #define ODJI_CAP_QUAD        (1u << 5)    /* ... and 4-antenna i8x4 QuadFusion (mask 0x0f) */
 #define ODJI_CAP_IQ_MRC      (1u << 6)    /* ... and int8 I/Q for 10 MHz QUAD (FM_FLG_IQ_OUT, no_iq_mrc) */
 #define ODJI_CAP_IQ_PAIR     (1u << 7)    /* ... and FM_FLG_IQ_OUT for one antenna at 20 MHz (with bit 6) */
+#define ODJI_CAP_MRC4_30M    (1u << 8)    /* ... and for mask 0x0f at 20 MHz: 2 or 4 chains combined (with bit 6) */
+#define ODJI_CAP_CHAIN_DROP  (1u << 9)    /* ... and FM_FLG_DROP_SHIFT: chains of mask 0x0f left out, for DUAL and one antenna */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
-#define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains at this tune (QUAD, 10 MHz) */
+#define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains (QUAD; 20 MHz: MRC4_30M hooks) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
 
 struct __attribute__((packed)) odji_req {
@@ -366,7 +368,7 @@ static void set_rt_fifo(int prio)
 {
     int p = prio;
     /* SCHED_RESET_ON_FORK: threads and the rf-switch shell spawned later start as normal
-     * tasks; the demod threads raise themselves, the DVR encoder stays background. */
+     * tasks; the demod threads raise themselves. */
     sc6(SYS_sched_setscheduler, 0, 1u /* SCHED_FIFO */ | 0x40000000u /* SCHED_RESET_ON_FORK */,
         (u64)&p, 0, 0, 0);
 }
@@ -381,16 +383,21 @@ static u64 thread_cpu_us(void)
 /* Once per loop of a FIFO decoder thread: normal scheduling (at its nice value) while it is over its
  * real-time budget. See sdr/n3_rt_budget.h. */
 static volatile u32 g_rt_drops = 0u;
+static u32 g_rt_drops_of[N3_RT_IDS];   /* the same per thread, [perf] rtd= */
+static u64 g_rt_cpu_us[N3_RT_IDS];     /* CPU time of each thread at its last check, [perf] cpu%= */
 static void rt_check(n3_rt_budget *b, int prio)
 {
     const u64 t = now_us();
     if (!n3_rt_budget_due(b, t)) return;
-    const int r = n3_rt_budget_tick(b, t, thread_cpu_us());
+    const u64 cpu = thread_cpu_us();
+    __atomic_store_n(&g_rt_cpu_us[b->id], cpu, __ATOMIC_RELAXED);
+    const int r = n3_rt_budget_tick(b, t, cpu);
     if (r > 0) set_rt_fifo(prio);
     if (r < 0) {
         int p = 0;
         sc6(SYS_sched_setscheduler, 0, 0u /* SCHED_OTHER */ | 0x40000000u, (u64)&p, 0, 0, 0);
         __atomic_add_fetch(&g_rt_drops, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_rt_drops_of[b->id], 1u, __ATOMIC_RELAXED);
     }
 }
 
@@ -749,7 +756,7 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
     return 0;
 }
 
-/* RX bandwidth code: 4u = 10 MHz (default), 5u = 20 MHz (menu Bandwidth or bench flag). It is chosen
+/* RX bandwidth code: 4u = 10 MHz, 5u = 20 MHz (the default where the hooks can). It is chosen
  * once, when Analog starts (pick_startup_bw), and never changed while streaming.
  * There is deliberately no "toggle through the other bw" helper any more: a bw
  * write is a live L1C switch, the 2026-12-14 site=5 trigger, and toggling never
@@ -757,22 +764,23 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
  * A re-clock happens only through n3_tune_and_clock on a known channel. */
 static u32 g_rf_bw = 4u;
 
-/* 20 MHz is asked for in one of three ways, checked in this order at each fresh Analog start:
+/* Where the bandwidth comes from, checked in this order at each fresh Analog start:
  *  1. analog.cmd set-bw 4|5 (the goggles menu's Bandwidth row sends it when changed): for the next start;
  *  2. the bench flag file bw5_experimental: unguarded sessions only, as before (the launcher never attaches
  *     the guard while it exists);
- *  3. rf_bw=5 in the renderer's analog.conf (conf_v >= 2), where the menu keeps its Bandwidth choice.
+ *  3. the renderer's analog.conf, where the menu keeps its Bandwidth choice: 20 MHz unless 10 was picked.
  * A menu request (1 or 3) also runs in a guarded (Settings > Analog) session. That is safe for the order of
  * operations between radio reset and live UI guard: the bandwidth is written once, at the radio setup of a
- * fresh start, before attach_guard_async brings the UI back; a 20 MHz failure later goes through
- * run_rf_switch, which never resets Sparrow2 under a bound UI (guard_reset handoff). */
+ * fresh start, before attach_guard_async brings the UI back; a 20 MHz failure later (bw5_ladder) goes through
+ * run_rf_switch, which never resets Sparrow2 under a bound UI (guard_reset handoff), and g_rf_bw changes only
+ * after that reset has run (radio_started_over). */
 #define PATH_BW5_EXPERIMENTAL ODJI_DIR "/bw5_experimental"
 #define PATH_BW5_ACTIVE       ODJI_DIR "/bw5_active"   /* for the renderer's Bandwidth row */
 #define PATH_NO_IQ_MRC        ODJI_DIR "/no_iq_mrc"    /* opt-out: QUAD on the CP's FM detector, 10 MHz only (A/B) */
 #define PATH_NO_GAIN_V2       ODJI_DIR "/no_gain_v2"   /* opt-out: gain by command and the old steps, as with older hooks */
 #define PATH_GUARD_ACK        ODJI_DIR "/analog-ack"
 #define PATH_MENU_CONF        "/data/dji/analog/analog.conf"   /* n3_analog_disp.c ANALOG_CONF_PATH */
-#define MENU_CONF_VERSION     2                                /* n3_analog_disp.c ANALOG_CONF_VERSION */
+#define MENU_CONF_VERSION     4                                /* n3_analog_disp.c ANALOG_CONF_VERSION */
 static int path_exists(const char *p)
 {
     s64 fd = sys_open(p, O_RDONLY, 0);
@@ -781,16 +789,16 @@ static int path_exists(const char *p)
     return 1;
 }
 
-/* rf_bw of the renderer's analog.conf: 4 or 5, 0 when absent, unreadable or from a conf older than
- * MENU_CONF_VERSION (those saved the bandwidth of the moment, not a choice). */
+/* 4 if 10 MHz was picked in the menu, else 5, also without a conf. A conf older than MENU_CONF_VERSION has rf_bw=4
+ * because that was the default, not because somebody picked it. */
 static u32 menu_conf_rf_bw(void)
 {
     static char buf[4096];
     s64 fd = sys_open(PATH_MENU_CONF, O_RDONLY, 0);
-    if (fd < 0) return 0u;
+    if (fd < 0) return 5u;
     s64 n = sys_read((int)fd, buf, sizeof(buf) - 1);
     sys_close((int)fd);
-    if (n <= 0) return 0u;
+    if (n <= 0) return 5u;
     buf[n] = 0;
     s32 conf_v = 0, rf_bw = 0;
     for (const char *line = buf; *line; ) {
@@ -799,16 +807,39 @@ static u32 menu_conf_rf_bw(void)
         while (*line && *line != '\n') line++;
         if (*line) line++;
     }
-    return conf_v >= MENU_CONF_VERSION && (rf_bw == 4 || rf_bw == 5) ? (u32)rf_bw : 0u;
+    return conf_v >= MENU_CONF_VERSION && rf_bw == 4 ? 4u : 5u;
 }
 
 /* PING status of the AP hook (ODJI_CAP_*, 0 from hooks without the 20 MHz ring and
  * rate check: those would put the capture ring on L1C's own buffers at bw=5). */
 static u32 g_hook_caps;
-static int g_bw5_refused;   /* 1 = stay at 10 MHz: the hook could not decode the 20 MHz rate this session */
+static int g_bw5_refused;   /* 1 = stay at 10 MHz: 20 MHz did not start this session */
 static u32 g_bw_next;       /* set-bw 4|5 for the next start; 0 = none, use the flag file or the menu's conf */
+static int g_bw5_drop;      /* 1 = 20 MHz ends with the next radio reset that really runs (bw5_ladder, run_rf_switch) */
+static u32 g_bw5_tries;     /* bw5_ladder retunes in a row */
+static int g_bw5_say;       /* 1 = log the ring rate with the next good epoch at 20 MHz */
+static int g_bw_pick_due;   /* 1 = the hook had not answered yet: pick_startup_bw() once it has */
+static int g_radio_new = 1; /* 1 = no tune sent since the radio setup. 0: this daemon has tuned the radio, so its
+                             * bandwidth stays, and at 20 MHz its number of RX chains too */
+static int g_rf_hooked;     /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
+static const char *g_bw_note = "ok";   /* why 10 MHz runs although 20 MHz was picked (analog.status bw_note=) */
 
-/* Where the request for 20 MHz comes from: 0 none (10 MHz), 1 bench flag, 2 the goggles menu. */
+/* 20 MHz on more than one antenna: whenever the hooks can (ODJI_CAP_MRC4_30M, as I/Q) and the CPU has FP16 for the
+ * detector of sdr/n3_iq_dc.h. The first tune then asks for all 4 chains whatever antenna is set, and QUAD, DUAL and one
+ * antenna differ only in the request. Opt-out for comparisons, read at each fresh Analog start: one antenna for every
+ * setting, on the older detector. */
+#define PATH_NO_BW5_MULTI ODJI_DIR "/no_bw5_multi"
+static u32 g_bw5_multi;     /* 1: this start may combine antennas at 20 MHz */
+static int g_iq_dc_ok;      /* the CPU has FP16: sdr/n3_iq_dc.h can run */
+/* Hooks with ODJI_CAP_MRC4_30M stream 20 MHz as I/Q only, so no_iq_mrc (which masks ODJI_CAP_IQ_MRC) keeps them at
+ * 10 MHz. Older hooks still have their FM detector for 20 MHz. */
+static int bw5_hook_ok(void)
+{
+    return (g_hook_caps & ODJI_CAP_BW5) &&
+           (!(g_hook_caps & ODJI_CAP_MRC4_30M) || (g_hook_caps & ODJI_CAP_IQ_MRC));
+}
+
+/* Where the request for 20 MHz comes from: 0 none (10 MHz), 1 bench flag, 2 the goggles menu or its default. */
 static int bw5_request(void)
 {
     if (g_bw_next) return g_bw_next == 5u ? 2 : 0;
@@ -820,23 +851,40 @@ static int bw5_allowed(int request)
     return request == 2 || (request == 1 && !path_exists(PATH_GUARD_ACK));
 }
 
-/* Called once per fresh Analog entry, before the first bandwidth write. */
+/* Called once per fresh Analog entry, before the first bandwidth write. When the radio setup failed the hook's
+ * capabilities are not known yet: g_bw_pick_due asks for this call again once the hook answers. */
 static void pick_startup_bw(void)
 {
+    g_bw_pick_due = !g_rf_hooked;
+    if (!g_radio_new) return;   /* a radio this daemon has tuned and nobody has set up again: never a live switch */
     g_rf_bw = 4u;
+    g_bw5_drop = 0;
+    g_bw5_tries = 0u;
+    g_bw_note = "ok";
     sys_unlink(PATH_BW5_ACTIVE);
+    if (g_bw_pick_due) return;
     const int request = bw5_request();
+    g_bw_next = 0u;             /* used up: the menu keeps its choice in the conf */
+    const u32 multi = ODJI_CAP_MRC4_30M | ODJI_CAP_IQ_MRC;
+    g_bw5_multi = g_iq_dc_ok && (g_hook_caps & multi) == multi && !path_exists(PATH_NO_BW5_MULTI) ? 1u : 0u;
     if (!request) return;
-    if (bw5_allowed(request) && !g_bw5_refused && (g_hook_caps & ODJI_CAP_BW5)) {
+    if (bw5_allowed(request) && !g_bw5_refused && bw5_hook_ok()) {
         s64 fd = sys_open(PATH_BW5_ACTIVE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) sys_close((int)fd);
         g_rf_bw = 5u;
-        out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5, picked in the menu)\n"
+        out_str(request == 2 ? "[sdr] RF bandwidth: 20 MHz (bw=5)\n"
                              : "[sdr] RF bandwidth: 20 MHz (bw=5, bench flag)\n");
+        out_str(g_bw5_multi ? "[sdr] 20 MHz on up to four antennas\n"
+                : (g_hook_caps & multi) != multi ? "[sdr] 20 MHz on one antenna (these radio hooks combine none there)\n"
+                : !g_iq_dc_ok ? "[sdr] 20 MHz on one antenna (no half-precision vectors)\n"
+                              : "[sdr] " PATH_NO_BW5_MULTI ": 20 MHz on one antenna\n");
     } else {
-        out_str(!(g_hook_caps & ODJI_CAP_BW5)
-                ? "[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n"
-                : g_bw5_refused ? "[sdr] RF bandwidth: 10 MHz (the hook could not decode the 20 MHz rate)\n"
+        g_bw_note = !bw5_hook_ok() ? "no_hook" : g_bw5_refused ? "refused" : "bench_guarded";
+        out_str(!bw5_hook_ok()
+                ? ((g_hook_caps & ODJI_CAP_BW5)
+                   ? "[sdr] RF bandwidth: 10 MHz (no_iq_mrc: these radio hooks have 20 MHz as I/Q only)\n"
+                   : "[sdr] RF bandwidth: 10 MHz (these radio hooks have no 20 MHz support)\n")
+                : g_bw5_refused ? "[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n"
                                 : "[sdr] RF bandwidth: 10 MHz (bench flag refused in guarded mode)\n");
     }
 }
@@ -993,18 +1041,39 @@ static u32 g_ant_set;
 /* 1: the last n3_tune_and_clock asked the hook for L1C's 4 RX chains (ODJI_TUNE_QUAD4R). */
 static u32 g_tune_quad4r;
 static u32 quad4r_wanted(void);
+static int bw5_multi_on(void);
+static int ant_iq_ok(void);
+static int radio_runs_4r(int fd);
 /* QUAD path modes (sdr/n3_path_align.h): the radio stores each chain's delay as path mode 2 or 3 in byte 2 of
- * PA_TABLE(ant) word 0 (0 RX0, 1 RX1, 2 ANT2, 3 ANT3). Before a QUAD4R tune, quad_path_align() moves any mode-3
- * chains to mode 2 via CMD_R32/CMD_W32 using the same tap-shift and guardrails as sdr/n3_path_align.h (0 hook bytes),
- * and quad_path_align_restore() restores the originals on revert. quad_path_mode_check() stays as the safety net: if
- * a chain's taps cannot be moved safely, QUAD falls back to DUAL. Both flags cleared by n3_tune_and_clock and
- * set-antenna quad. */
+ * PA_TABLE(ant) word 0 (0 RX0, 1 RX1, 2 ANT2, 3 ANT3). Before a QUAD4R tune (and once after it when the table held
+ * no modes yet, issue 62), quad_path_align() moves any mode-3 chains to mode 2 via CMD_R32/CMD_W32 using the same
+ * tap-shift and guardrails as sdr/n3_path_align.h (0 hook bytes), and quad_path_align_restore() restores the
+ * originals on revert. quad_path_mode_check() stays as the safety net: if a chain's taps cannot be moved safely,
+ * QUAD falls back to DUAL (at 20 MHz to one antenna). Both flags cleared by n3_tune_and_clock and set-antenna quad.
+ * At 20 MHz only the chains that L1C runs are judged and moved (pa_chains): all four with 4R, else ANT2 and ANT3.
+ * The table holds modes for RX0 and RX1 with two chains too (24 of 24 radio boots), but they do not shape the ring
+ * then: all 23 logged boots had mixed modes over the four, while DUAL met the 16-byte ring in 18 of 30 starts. */
+static u32 pa_chains(void) { return (g_rf_bw == 5u && !g_tune_quad4r) ? 0x0cu : 0x0fu; }
 static int g_quad_pa_fallback = 0;
 static int g_quad_pa_checked = 0;
 static u32 g_quad_pa_moved_mask = 0u;
 static u32 g_quad_pa_old[4][PA_WORDS];
 static u32 g_quad_pa_now[4][PA_WORDS];
-static void quad_path_align(int fd);
+/* quad_path_align(): 1 = chains moved 3 -> 2, 0 = nothing to do (aligned, refused, or a failed read/write), and
+ * PA_ALIGN_UNSET = fewer than two chains hold a path mode yet (issue 62: 4,4,4,4 before the first 10 MHz tune). */
+#define PA_ALIGN_UNSET (-1)
+static int quad_path_align(int fd);
+/* 1 when at least two chains hold a path mode (2 or 3). A radio that has not been tuned at 10 MHz since its boot can
+ * read 4,4,4,4: the first tune measures the chains and fills the table (issue 62). */
+static int quad_path_modes_populated(const u32 tab_w0[4])
+{
+    u32 n = 0u;
+    for (u32 i = 0u; i < 4u; i++) {
+        const u32 m = (tab_w0[i] >> 16) & 0xffu;
+        if (m == 2u || m == 3u) n++;
+    }
+    return n >= 2u;
+}
 /* 1 when every chain with a valid mode (2 or 3) has the same one; fewer than two valid modes are not judged. */
 static int quad_path_modes_aligned(const u32 tab_w0[4])
 {
@@ -1042,11 +1111,11 @@ static u32 quad_pa_plan_one(const u32 old_w[PA_WORDS], u32 res_valid, u32 now_w[
 }
 
 /* Wait on the radio's own clock until the hold may open (above). Each wait is checked again
- * against a fresh PING, so a late wake-up on Android moves on to the next window. */
-static void first_tune_gate(int fd)
+ * against a fresh PING, so a late wake-up on Android moves on to the next window. skip: the
+ * windows to let pass first ((g_first_tune - 1) % 3 for the tune itself, 0 for a follow-up hop). */
+static void first_tune_gate(int fd, u32 skip)
 {
     struct odji_rsp rsp;
-    u32 skip = (g_first_tune - 1u) % 3u;
     for (u32 k = 0u; k < 3u; k++) {
         u32 ping[8] = {0};
         if (s2_cmd(fd, CMD_PING, 0, 0, 0, 0, &rsp, ping, sizeof(ping), 500) != 0 || rsp.len < 4u) return;
@@ -1099,7 +1168,14 @@ static void n3_set_slot_hold(int fd, int hold)
  *   -1  USB transport failure
  *   -2  no confirmed switch after three hops
  *   -3  no confirmed switch, and L1C has stopped (its 0xc001 producer stands still):
- *       hopping on cannot help, and only a Sparrow2 reset brings it back (issues 14-16) */
+ *       hopping on cannot help, and only a Sparrow2 reset brings it back (issues 14-16)
+ * QUAD path modes (issue 62): aligned before the tune, since L1C reads PA_TABLE at the switch.
+ * A radio not yet tuned at 10 MHz since its boot can hold no modes (4,4,4,4); the tune measures
+ * them (e.g. 3,3,2,3), so they are aligned once more after it, and if a chain moved, one more
+ * retune lets L1C take the new modes. That retune keeps every rule above: each hop re-holds only
+ * after its own confirmed switch. After a setup it is two single hops (nf -> aux, aux -> nf), each
+ * in its own first_tune_gate window, so the hold is never open across a phy_arg_1; otherwise it
+ * is an ordinary retune (aux, nf). At most one such retune a call. */
 static int n3_tune_and_clock(int fd, u32 nf)
 {
     struct odji_rsp rsp;
@@ -1107,64 +1183,82 @@ static int n3_tune_and_clock(int fd, u32 nf)
     u32 rb = 0u;
     u32 aux = (nf + 1u <= 0x0adfu) ? nf + 1u : nf - 1u;
     int trc = -1;
-    int switched = 0;
-    int halted = 0;
     const int first = g_first_tune != 0u;
     /* A new tune: QUAD again (4R asked for below), and its path modes checked again before the next QUAD stream. */
     g_quad_pa_fallback = 0;
     g_quad_pa_checked = 0;
-    /* pa_prearm: 0 unless DUAL at 10 MHz. QUAD4R on every tune while QUAD runs, off on every other: L1C maps its
+    /* 20 MHz on a radio that an earlier daemon left with 4 chains: they stay (quad4r_wanted). */
+    if (g_rf_bw == 5u && g_radio_new && radio_runs_4r(fd)) { g_tune_quad4r = 1u; g_radio_new = 0; }
+    /* pa_prearm: 0 unless DUAL at 10 MHz. QUAD4R on every tune from the first QUAD tune on (quad4r_wanted): L1C maps its
      * chains at the switch, and the hook writes the request word before it (and keeps its ring above L1C's). */
     const u32 ta1 = (g_tune_prearm ? ODJI_TUNE_PA_PREARM : 0u) | (quad4r_wanted() ? ODJI_TUNE_QUAD4R : 0u);
     g_tune_quad4r = (ta1 & ODJI_TUNE_QUAD4R) ? 1u : 0u;
-    if (ta1 & ODJI_TUNE_QUAD4R) quad_path_align(fd);
-    if (first) first_tune_gate(fd);
+    g_radio_new = 0;
+    g_bw5_say = g_rf_bw == 5u;
+    /* At 20 MHz also for a radio that stays on two chains: DUAL and QUAD combine them. */
+    int pa_recheck = ((ta1 & ODJI_TUNE_QUAD4R) || bw5_multi_on()) && quad_path_align(fd) == PA_ALIGN_UNSET;
     if (ta1 & ODJI_TUNE_PA_PREARM) out_str("[sdr] exp_pa_prearm: path alignment armed with the first tune (DUAL, 10 MHz)\n");
-    start_trace(fd, "before tune");
-    n3_set_slot_hold(fd, 0);
-    start_trace(fd, "hold released");
-    s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
-    start_trace(fd, "bandwidth sent");
-    for (u32 k = 0u; k < 3u; k++) {
-        /* The first tune after a setup hops straight to nf when L1C is on another channel: that
-         * tune is itself a real slot switch (lock ms > 0, the re-hold condition below), and the
-         * one switch applies the new bandwidth, which both slots carry at 10 MHz (at 20 MHz the
-         * hook parks slot 0 on a neighbour, so the switch can only land on slot 1). One hop
-         * keeps the hold open for at most one 480 ms slot change + 35 ms instead of two, which
-         * fits between two of DJI's phy_arg_1 (first_tune_gate). Only when L1C is already on nf,
-         * or its channel can't be read, does it go through the neighbour as before (a tune to
-         * the channel in use returns at once, ms = 0). Ordinary retunes are unchanged. */
-        u32 curw = 0u;
-        const int hop_aux = !first ||
-            s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &curw, 4u, 500) != 0 || rsp.len < 4u ||
-            ((curw >> 16) & 0xffffu) == nf;
-        if (hop_aux) {
+    /* to: this pass's channel, via: the neighbour hop. Pass 0 is the tune; any later pass is the one retune above. */
+    u32 to = nf, passes_left = 0u;
+    for (u32 pass = 0u; ; pass++) {
+        const u32 via = (to == nf) ? aux : nf;
+        int switched = 0;
+        int halted = 0;
+        if (first) first_tune_gate(fd, pass ? 0u : (g_first_tune - 1u) % 3u);
+        start_trace(fd, "before tune");
+        n3_set_slot_hold(fd, 0);
+        start_trace(fd, "hold released");
+        s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
+        start_trace(fd, "bandwidth sent");
+        for (u32 k = 0u; k < 3u; k++) {
+            /* The first tune after a setup hops straight to nf when L1C is on another channel: that
+             * tune is itself a real slot switch (lock ms > 0, the re-hold condition below), and the
+             * one switch applies the new bandwidth, which both slots carry at 10 MHz (at 20 MHz the
+             * hook parks slot 0 on a neighbour, so the switch can only land on slot 1). One hop
+             * keeps the hold open for at most one 480 ms slot change + 35 ms instead of two, which
+             * fits between two of DJI's phy_arg_1 (first_tune_gate). Only when L1C is already on
+             * this pass's channel (to), or its channel can't be read, does it go through the neighbour
+             * (via) as before (a tune to the channel in use returns at once, ms = 0). Ordinary
+             * retunes are unchanged. */
+            u32 curw = 0u;
+            const int hop_via = !first ||
+                s2_cmd(fd, CMD_R32, 0x71238dacu, 1u, 0, 0, &rsp, &curw, 4u, 500) != 0 || rsp.len < 4u ||
+                ((curw >> 16) & 0xffffu) == to;
+            if (hop_via) {
+                tres[0] = 0u; tres[1] = 0u;
+                int arc = s2_cmd(fd, CMD_TUNE_5G, via, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                trace_tune(fd, via, arc, tres);
+            }
             tres[0] = 0u; tres[1] = 0u;
-            int arc = s2_cmd(fd, CMD_TUNE_5G, aux, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
-            trace_tune(fd, aux, arc, tres);
+            trc = s2_cmd(fd, CMD_TUNE_5G, to, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
+            if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == to && tres[1] > 0u) {
+                switched = 1;
+                break;
+            }
+            trace_tune(fd, to, trc, tres);
+            if (trc != 0) break; /* USB gone: the caller's recovery takes over */
+            if (l1c_c001_queue_frozen(fd) == 2) { halted = 1; break; }
         }
-        tres[0] = 0u; tres[1] = 0u;
-        trc = s2_cmd(fd, CMD_TUNE_5G, nf, ta1, 0, 0, &rsp, tres, sizeof(tres), 3000);
-        if (trc == 0 && rsp.status == 0u && (tres[0] & 0xffffu) == nf && tres[1] > 0u) {
-            switched = 1;
-            break;
+        if (!switched) {
+            out_str("[sdr] tune: no confirmed channel switch; slot hold left released\n");
+            if (halted) {
+                out_str("[sdr] tune: L1C has stopped (0xc001 counters stand still) -> needs a Sparrow2 reset\n");
+                return -3;
+            }
+            return trc != 0 ? -1 : -2;
         }
-        trace_tune(fd, nf, trc, tres);
-        if (trc != 0) break; /* USB gone: the caller's recovery takes over */
-        if (l1c_c001_queue_frozen(fd) == 2) { halted = 1; break; }
+        n3_set_slot_hold(fd, 1);
+        trace_tune(fd, to, trc, tres);
+        start_trace(fd, "held");
+        if (passes_left) { passes_left--; to = nf; continue; }
+        if (!pa_recheck) return 0;
+        pa_recheck = 0;                          /* at most one post-tune alignment a call */
+        if (quad_path_align(fd) != 1) return 0;
+        out_str(first ? "[quad] path modes moved after the tune: one more hop pair (nf -> aux -> nf)\n"
+                      : "[quad] path modes moved after the tune: one more retune\n");
+        to = first ? aux : nf;
+        passes_left = first ? 1u : 0u;
     }
-    if (!switched) {
-        out_str("[sdr] tune: no confirmed channel switch; slot hold left released\n");
-        if (halted) {
-            out_str("[sdr] tune: L1C has stopped (0xc001 counters stand still) -> needs a Sparrow2 reset\n");
-            return -3;
-        }
-        return trc != 0 ? -1 : -2;
-    }
-    n3_set_slot_hold(fd, 1);
-    trace_tune(fd, nf, trc, tres);
-    start_trace(fd, "held");
-    return 0;
 }
 
 /* ---- Read E3T CPU/SoC temperature in Celsius ---- */
@@ -1294,8 +1388,8 @@ static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (vide
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
 /* Weak-signal filters (overnight Goal 4; ANALOG_RESEARCH.md section 37.4): weak_adapt is on by default (opt-out
- * via no_weak_adapt or set-weak-adapt 0); chroma_smooth is off by default to preserve A55 decode headroom at
- * 60 fps (opt-in via exp_chroma_smooth, set-chroma-smooth 1, or the goggles menu's Advanced row).
+ * via no_weak_adapt or set-weak-adapt 0); chroma_smooth starts off here (opt-in via exp_chroma_smooth), and the
+ * renderer sends set-chroma-smooth 1 at its start: on by default in the goggles menu since 2026-12-27.
  * weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the measured picture noise.
  * chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
  * The decoder library's own default stays off (cvbs_cfg_t), and with both off its output is byte-identical
@@ -1304,12 +1398,58 @@ static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4
 #define PATH_EXP_CHROMA_SMOOTH ODJI_DIR "/exp_chroma_smooth"
 static int g_weak_adapt    = 1;       /* analog.cmd set-weak-adapt 0|1 */
 static int g_chroma_smooth = 0;       /* analog.cmd set-chroma-smooth 0|1 */
+/* Colour strength over brightness at 10 MHz (cvbs.h sideband), bench command set-sideband: 0 = off, 1 = corrected in
+ * every antenna mode, 2 = only QUAD, to the colours of DUAL / AUTO.
+ * At 20 MHz the filter cuts nothing and the colours come out 0.6 to 0.7 times as strong (ANALOG_RESEARCH.md section 50):
+ * 0 gives them the strength they have at 10 MHz, 1 and 2 leave them as received. */
+static int g_sideband  = 0;
+/* analog.cmd set-fix-off <bits>: run a step as before 2026-12-23, to compare at the same spot. 1 / 2 / 4 / 8 =
+ * CVBS_OLD_* (cvbs.h), 16 = gain rules (n3_agc_step.h). 0 = everything new. Not kept over a restart.
+ * Changing bit 16 in auto gain restarts the gain at FIX_OFF_GAIN_START: the old rules accept every level the new
+ * ones rest at, so without it nothing would change. Wait for the gain to settle (gi= in [perf], up to ~20 s).
+ * Compare with auto level off (its changes have no bit). Bit 1 is for the picture only: the faster edge search stays,
+ * so di_us with bit 1 is not that of the earlier daemon. */
+#define FIX_OFF_GAIN 16u
+#define FIX_OFF_GAIN_START 2
+static u32 g_fix_off = 0u;
+static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on the A55 (n3_iq_demod.h) */
+/* NTSC: the rows of the last strip go to the renderer while the strip is drawn (cfg.rows_done), so it scales them
+ * meanwhile instead of after the commit. Same bytes. Off: the file no_tail_overlap, or set-tail-overlap 0. */
+#define PATH_NO_TAIL_OVERLAP   ODJI_DIR "/no_tail_overlap"
+static volatile u32 g_tail_overlap = 1u;
+/* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
+ * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
+ * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
+ * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
+ * splits in two, never three (§11.5, §40.1).
+ * no_rows_ahead: the renderer's (n3_analog_disp.c), whole pictures for comparisons. Without it eight strips on NTSC, for a push
+ * after the first 30 lines (n3_scan.h).
+ * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
+#define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
+#define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
+#define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
+#define PATH_NO_ROWS_AHEAD     ODJI_DIR "/no_rows_ahead"
+/* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
+ * (n3_iq_dc.h), which needs half-precision vectors. At 20 MHz this file changes nothing: the new detector runs there
+ * always, except with no_bw5_multi (IQ_DC_ACTIVE). */
+#define PATH_NO_IQ_DC          ODJI_DIR "/no_iq_dc"
+static int g_strips8       = 0;
+static int g_rows_ahead    = 0;       /* the renderer draws the rows just ahead of the LCD's scan (the normal way) */
+static int g_di_par        = 0;       /* the decode threads share the deinterlacer's rows (demod_ensure_config) */
+static int g_old_rt        = 0;
+static int g_iq_dc         = 0;       /* the CPU has FP16 and no_iq_dc is not there */
+static int g_iq_lift       = 0;       /* exp_iq_lift is there */
+/* no_ant_iq (opt-out, for comparisons): DUAL, AUTO and single antennas as before the round of 2026-12-24, on the CP's
+ * FM detector at 10 MHz and with the old choice of chains at 20 MHz. See ant_iq_ok(). */
+#define PATH_NO_ANT_IQ         ODJI_DIR "/no_ant_iq"
+static int g_no_ant_iq     = 0;
+static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
  * link reopens (pipe_epoch_fallback). */
 #define PATH_NO_PIPE_EPOCH ODJI_DIR "/no_pipe_epoch"
 static int g_pipe_epoch = 1;          /* analog.cmd set-pipe-epoch 0|1 */
-static u64 g_di_us_acc  = 0ULL;       /* decode worker only: cvbs_render_native_rows time since the last [perf] */
+static u64 g_di_us_acc  = 0ULL;       /* decode worker and its slices: cvbs_render_native_rows time since the last [perf] */
 
 static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 /* Legacy renderers use ARGB. The YUV-capable renderer advertises support. */
@@ -1330,7 +1470,12 @@ static volatile int g_video_mode  = 0; /* 0 = COLOR, 1 = B/W long range (7.68 MS
 /* 0 = BOB (Fast), 1 = ELA (Sharp), 2 = WEAVE (640x480@60), 3 = ADAPTIVE (NEON motion-adaptive, N3 default:
  * no 16.7 ms WEAVE staleness on motion at a solid 60 fps, ANALOG_RESEARCH.md section 36) */
 static volatile int g_deinterlace = 3;
-static int g_rf_hooked    = 0;        /* 0 = stock O4 digital, 1 = volatile analog RX hook active */
+/* NTSC pictures are worked on so that they are complete early: six strips, the last one's rows handed over while it is
+ * drawn. Not in Quality (set-preset 0). PAL never. */
+static int fast_ntsc(void)
+{
+    return g_cvbs_preset == CVBS_PRESET_HYBRID;
+}
 static u32 g_nf_override  = 0;        /* optional explicit NF hex override */
 static u32 g_psd_db[256];             /* latest 256-bin FFT PSD (0..100 dB) */
 static u32 g_psd_peak[256];       /* peak-hold PSD */
@@ -1727,45 +1872,9 @@ static const char *ant_chain_name(u32 idx)
 static u32 g_live_fps = 0u;
 static u64 g_fps_win_us = 0ULL;
 static u32 g_fps_win_cnt = 0u;
-static u32 g_auto_ant_idx = 0u;  /* AUTO starts on ANT2 (a connected antenna; RX1 idles on N3), probes all 4 chains on lock */
+static u32 g_auto_ant_idx = 0u;  /* AUTO starts on ANT2 and probes on lock; the N3 hook measures ANT2 and ANT3 only */
 static s32 g_finetune_nf = 0;
 static volatile int g_locked_ntsc = 0;
-
-/* ---- Async Non-Blocking Analog MJPEG-in-AVI DVR Engine ----------------- */
-typedef struct {
-    u32  rows;
-    u32  src_fmt;
-    int  aspect_16_9;
-    int  cvbs_ok;
-    char band_lbl[8];
-    u32  ch_num;
-    u32  freq_mhz;
-    s32  sig_db;
-    u32  ant_sel;
-    int  show_banner;
-    int  rec_pill;
-    u64  dvr_sec;
-    u64  ts_us;  /* capture (submit) time: places the frame on the AVI grid */
-} dvr_job_t;
-
-static u8               g_dvr_raw[2][SHM3_MAX_H * SHM3_MAX_W * 4u] __attribute__((aligned(64)));
-static dvr_job_t        g_dvr_jobs[2];
-static u32              g_dvr_canvas[CANVAS_W * CANVAS_H] __attribute__((aligned(64)));
-static dvr_u8           g_dvr_jpg[DVR_JPEG_CAP];
-static dvr_idx_entry_t  g_dvr_idx[DVR_MAX_FRAMES];
-static u8               g_dvr_stack[65536u] __attribute__((aligned(16)));
-static volatile u32     g_dvr_wr = 0u;
-static volatile u32     g_dvr_rd = 0u;
-static volatile int     g_dvr_want = 0;
-static volatile int     g_dvr_recording = 0;
-static volatile u64     g_dvr_start_us = 0ULL;
-static volatile u32     g_dvr_frames = 0u;
-/* Set when a clip stopped on a write error (SD removed, I/O error): shown by
- * the renderer as hud_meta bit 28, cleared by the next record start. */
-static volatile int     g_dvr_error = 0;
-static int              g_dvr_thread_ok = 0;
-static char             g_dvr_clip_path[128] = {0};
-static char             g_dvr_clip_dir[96] = {0};
 
 /* ---- Live analog video publish (SHM v3) ----
  * The demod's native frame (640x480 NTSC / 640x576 PAL deinterlaced, or one field tagged
@@ -1787,11 +1896,23 @@ static void native_geom(int *rows, int *frame_h, unsigned *fmt)
 }
 
 /* cvbs_render_native_rows, timed: the deinterlace (weave / adaptive / ELA / bob) and copy of finished field rows
- * into the SHM3 slot. Summed into g_di_us_acc for the [perf] line (di_us, per field). Decode worker only. */
+ * into the SHM3 slot. Summed into g_di_us_acc for the [perf] line (di_us, per field). Decode worker, or one of its
+ * slices at a time (video_tail_rows). */
+static void parfor_dispatch(int, cvbs_slice_fn, void *);
+typedef struct { u32 *dst; int r0; } native_job_t;
+/* Rows [i0, i1) of the job, any thread: a row reads finished fields only and writes itself only. */
+static void native_slice(int i0, int i1, int slice, void *ctx)
+{
+    const native_job_t *j = (const native_job_t *)ctx;
+    (void)slice;
+    cvbs_render_native_rows(g_cv, j->dst, (int)SHM3_MAX_W, j->r0 + i0, j->r0 + i1);
+}
 static void render_native_timed(u32 *dst, int r0, int r1)
 {
     const u64 t0 = now_us();
-    cvbs_render_native_rows(g_cv, dst, (int)SHM3_MAX_W, r0, r1);
+    native_job_t j = { dst, r0 };
+    if (g_di_par && r1 > r0) parfor_dispatch(r1 - r0, native_slice, &j);   /* same bytes; returns when every row is written */
+    else                     native_slice(0, r1 - r0, 0, &j);
     g_di_us_acc += now_us() - t0;
 }
 
@@ -1823,6 +1944,22 @@ static void video_stage_rows(int field_rows_done)
     }
 }
 
+/* cfg.rows_done: more rows of the open field, during its last strip. On a decode thread, one call at a time; the
+ * commit, after the step, sends what is left. */
+static void video_tail_rows(int field_rows_done)
+{
+    if (!g_stage_open || g_stage_vsc != g_field_seq || !g_shm) return;
+    const int ready = cvbs_native_rows_ready(g_cv, field_rows_done);
+    if (ready <= (int)g_stage_rows || ready > (int)g_stage_total) return;
+    /* Not render_native_timed(): that starts a parfor job, and this runs inside one. */
+    const u64 t0 = now_us();
+    native_job_t j = { g_shm->pixels[g_stage_slot], (int)g_stage_rows };
+    native_slice(0, ready - (int)g_stage_rows, 0, &j);
+    g_di_us_acc += now_us() - t0;
+    g_stage_rows = (u32)ready;
+    shm3_stage(g_stage_slot, g_stage_rows);
+}
+
 /* FM-demodulated analog static over columns [x0..x1) of rows [y0..y1) (black outside). */
 static void draw_static_rows(u32 *dst, u32 stride, u32 w, u32 x0, u32 x1, u32 y0, u32 y1,
                              u32 seq, const s8 *bb, u32 nbytes)
@@ -1852,9 +1989,9 @@ static void draw_static_rows(u32 *dst, u32 stride, u32 w, u32 x0, u32 x1, u32 y0
     }
 }
 
-/* Top debug OSD strip (16 px, OFF by default) and legacy REC pill (only when native 1080p HUD is OFF). */
+/* Top debug OSD strip (16 px, OFF by default). */
 static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num, u32 freq_mhz,
-                         s32 sig_db, u32 ant_sel, int show_banner, int rec_pill, u64 dvr_sec)
+                         s32 sig_db, u32 ant_sel, int show_banner)
 {
     if (show_banner) {
         px_fill_buf(dst, 0, 0, CANVAS_W, 16, 0xff08121c);
@@ -1871,7 +2008,7 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
         if (ant_sel == 0u) {
             p = buf_str(p, "AUTO:"); p = buf_str(p, ant_chain_name(g_auto_ant_idx));
         } else if (ant_sel >= 5u) {
-            p = buf_str(p, "MRC:2+3");
+            p = buf_str(p, ant_sel == 6u ? "MRC:4ANT" : "MRC:2+3");
         } else {
             p = buf_str(p, ant_chain_name(ant_sel - 1u));
         }
@@ -1879,7 +2016,7 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
         if (cvbs_ok) {
             const cvbs_stats_t *st = cvbs_stats(g_cv);
             p = buf_str(p, st->std == CVBS_PAL ? "PAL " : "NTSC ");
-            p = buf_str(p, g_video_mode == 1 ? "FAST " : st->color ? "CLR " : "BW ");
+            p = buf_str(p, g_video_mode == 1 && g_rf_bw != 5u ? "FAST " : st->color ? "CLR " : "BW ");
             {
                 static const char *const dtag[4] = { "BOB ", "ELA ", "WVE ", "ADP " };
                 u32 dm = (u32)__atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
@@ -1887,30 +2024,15 @@ static void draw_osd_640(u32 *dst, int cvbs_ok, const char *band_lbl, u32 ch_num
             }
             if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS"); }
         } else {
-            if (g_video_mode == 1) p = buf_str(p, "FAST ");
+            if (g_video_mode == 1) p = buf_str(p, g_rf_bw != 5u ? "FAST " : "BW ");
             if (g_live_fps > 0u) { p = buf_u64(p, g_live_fps); p = buf_str(p, "FPS | "); }
             p = buf_str(p, "NO SIGNAL | HOLD UP: MENU");
         }
         *p = 0;
         px_text_buf(dst, 8, 5, hud, cvbs_ok ? 0xffe8f7ff : 0xff9ec0d8);
     }
-    if (rec_pill) {
-        u32 mm = (u32)((dvr_sec / 60ULL) % 100ULL);
-        u32 ss = (u32)(dvr_sec % 60ULL);
-        char rb[24];
-        rb[0] = 'R'; rb[1] = 'E'; rb[2] = 'C'; rb[3] = ' ';
-        rb[4] = (char)('0' + (mm / 10u)); rb[5] = (char)('0' + (mm % 10u));
-        rb[6] = ':';
-        rb[7] = (char)('0' + (ss / 10u)); rb[8] = (char)('0' + (ss % 10u));
-        rb[9] = 0;
-        px_fill_buf(dst, 562, 2, 74, 12, 0xff400a0a);
-        if ((dvr_sec & 1ULL) == 0ULL) px_fill_buf(dst, 566, 5, 6, 6, 0xffff3838);
-        px_text_buf(dst, 576, 5, rb, 0xffffd8d8);
-    }
 }
 
-/* DVR copies the already-rendered SHM3 rows (~0.15-0.3 ms) and wakes the low-priority
- * worker thread so floating-point scaling & JPEG compression never delay demod or OLED. */
 #if N3_CVBS_SYNC_DIAGNOSTICS
 static void sync_log_end(char *log, char *p)
 {
@@ -1993,46 +2115,7 @@ static void log_abnormal_field(const cvbs_out_t *o, u64 now, u32 epoch, u32 seq,
 }
 #endif /* N3_CVBS_SYNC_DIAGNOSTICS */
 
-static void dvr_submit_shm_video(const void *src_pixels, u32 rows, u32 src_fmt,
-                                 int cvbs_ok, const char *band_lbl, u32 ch_num,
-                                 u32 freq_mhz, s32 sig_db, u32 ant_sel,
-                                 int show_banner, int rec_pill, u64 dvr_sec)
-{
-    if (!g_dvr_thread_ok || !__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE)) return;
-    if (!src_pixels || rows == 0u || rows > SHM3_MAX_H) return;
-    u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_RELAXED);
-    u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_ACQUIRE);
-    if ((wr - rd) >= 2u) return; /* disk busy: never stall live FPV feed */
-    u32 idx = wr & 1u;
-    size_t row_bytes = (src_fmt & SHM3_FMT_YUV) ? (size_t)(SHM3_MAX_W * 2u)
-                                                : (size_t)(SHM3_MAX_W * 4u);
-    size_t ncopy = (size_t)rows * row_bytes;
-    const u64 *s64 = (const u64 *)src_pixels;
-    u64 *d64 = (u64 *)g_dvr_raw[idx];
-    size_t qwords = ncopy >> 3;
-    for (size_t k = 0; k < qwords; k++) d64[k] = s64[k];
-    dvr_job_t *j = &g_dvr_jobs[idx];
-    j->rows        = rows;
-    j->src_fmt     = src_fmt;
-    j->aspect_16_9 = g_aspect_16_9;
-    j->cvbs_ok     = cvbs_ok;
-    for (int k = 0; k < 7 && band_lbl && band_lbl[k]; k++) {
-        j->band_lbl[k] = band_lbl[k];
-        j->band_lbl[k + 1] = 0;
-    }
-    if (!band_lbl || !band_lbl[0]) { j->band_lbl[0] = '?'; j->band_lbl[1] = 0; }
-    j->ch_num      = ch_num;
-    j->freq_mhz    = freq_mhz;
-    j->sig_db      = sig_db;
-    j->ant_sel     = ant_sel;
-    j->show_banner = show_banner;
-    j->rec_pill    = rec_pill;
-    j->dvr_sec     = dvr_sec;
-    j->ts_us       = now_us();
-    __atomic_store_n(&g_dvr_wr, wr + 1u, __ATOMIC_RELEASE);
-    sc6(SYS_futex, (u64)&g_dvr_wr, (u64)FUTEX_WAKE_PRIVATE, 1u, 0, 0, 0);
-}
-
+static volatile u32 g_st_on_time = 0u;   /* % of sync pulses on time in the last field */
 static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_num,
                                    s32 sig_db, u32 ant_sel, u32 hsync_score,
                                    u32 seq, int cvbs_ok, const s8 *bb, u32 nbytes, u64 cap_us)
@@ -2062,10 +2145,6 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
     if (hud_font < 0 || hud_font > 3) hud_font = 0;
     if (hud_size < 0 || hud_size > 3) hud_size = 1;
     if (hud_color < 0 || hud_color > 7) hud_color = 0;
-    const int recording   = __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0;
-    const u64 dvr_sec     = (recording && g_dvr_start_us > 0ULL && tnow > g_dvr_start_us)
-                                ? ((tnow - g_dvr_start_us) / 1000000ULL) : 0ULL;
-    const int rec_pill    = recording ? 1 : 0;
 
     /* SHM flags:
      *   bit 0     : 4:3 pillarboxed
@@ -2080,7 +2159,10 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
      *   bit 15    : hud_layout (0=G3 BAR, 1=SIDE MIDDLE)
      *   bits 16..17: hud_side (0=OFF, 1=RIGHT, 2=LEFT)
      *   bit 18    : field ended on natural schedule
-     *   bit 19    : bit 18 is meaningful */
+     *   bit 19    : bit 18 is meaningful
+     *   bit 21    : SHM3_FLAG_TAIL
+     *   bit 20    : sync pulses arrive on time. hsync_score only counts concealed rows, and
+     *               without a transmitter none are concealed: it stays at 100 */
     int std_ntsc = cvbs_ok ? (cvbs_stats(g_cv)->std == CVBS_NTSC) : (g_locked_ntsc ? 1 : 0);
     int left_mid  = (!g_aspect_16_9 && hud_side == 2 && hud_layout == 1) ? 1 : 0;
     int right_mid = (!g_aspect_16_9 && hud_side == 1 && hud_layout == 1) ? 1 : 0;
@@ -2096,19 +2178,17 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                  (((u32)hud_layout & 1u) << 15) |
                  (((u32)hud_side   & 3u) << 16) |
                  ((cvbs_ok && g_on_time_ref) ? (1u << 18) : 0u) |
-                 (1u << 19);
-    u32 dvr_clamp = (dvr_sec > 8191ULL) ? 8191u : (u32)dvr_sec;
+                 (1u << 19) |
+                 (std_ntsc && fast_ntsc() && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? SHM3_FLAG_TAIL : 0u) |
+                 (__atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED) >= 50u ? (1u << 20) : 0u);
     u32 ch_m1     = (ch_num >= 1u && ch_num <= 8u) ? (ch_num - 1u) : 0u;
     u32 hud_meta  = (g_auto_ant_idx & 3u) |
                     ((band_lbl_to_idx(band_lbl) & 0xfu) << 2) |
                     ((ch_m1 & 7u) << 6) |
                     ((cvbs_ok ? 1u : 0u) << 9) |
-                    ((recording ? 1u : 0u) << 10) |
-                    ((dvr_clamp & 0x1fffu) << 11) |
                     (((u32)hud_side & 3u) << 24) |
                     ((show_banner ? 1u : 0u) << 26) |
-                    (1u << 27) | /* G3H_META_VALID_BIT */
-                    ((__atomic_load_n(&g_dvr_error, __ATOMIC_RELAXED) ? 1u : 0u) << 28);
+                    (1u << 27);  /* G3H_META_VALID_BIT */
 
     if (shm_ensure_mapped() != 0 || !g_shm) {
         if (cvbs_ok) {
@@ -2118,16 +2198,13 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
                              g_aspect_16_9 ? CANVAS_W : (CANVAS_W - 80u), 0u, CANVAS_H, seq, bb, nbytes);
         }
         draw_osd_640(g_canvas.pixels, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
-                     show_banner, rec_pill, dvr_sec);
+                     show_banner);
         shm_commit_draw_buf(0xffffffffu, 1u, freq_mhz, sig_db, ant_sel, hsync_score, seq);
-        dvr_submit_shm_video(g_canvas.pixels, CANVAS_H, 0u, cvbs_ok, band_lbl, ch_num,
-                             freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
         g_stage_open = 0;
         return;
     }
 
     u32 slot;
-    u32 dvr_rows = 0u, dvr_fmt = 0u;
     if (cvbs_ok) {
         int rows = 0, frame_h = 0;
         unsigned fmt = 0u;
@@ -2142,29 +2219,20 @@ static void render_live_video_band(u32 freq_mhz, const char *band_lbl, u32 ch_nu
         if ((int)g_stage_rows < rows) {
             render_native_timed(g_shm->pixels[slot], (int)g_stage_rows, rows);
         }
-        dvr_rows = (u32)rows;
-        dvr_fmt  = (u32)fmt;
     } else {
         u32 fh = g_locked_ntsc ? 480u : 576u;
         slot = shm3_begin(CVBS_W, fh, fh, 0u);
         draw_static_rows(g_shm->pixels[slot], SHM3_MAX_W, CVBS_W, 0u, CVBS_W, 0u, fh,
                          seq, bb, nbytes);
-        dvr_rows = fh;
-        dvr_fmt  = 0u;
     }
     g_stage_open = 0;
 
     {
         u32 *ovl = g_shm->ovl;
         for (u32 i = 0u; i < SHM3_OVL_W * SHM3_OVL_H; i++) ovl[i] = 0u;
-        if (show_banner || rec_pill) {
-            draw_osd_640(ovl, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel,
-                         show_banner, rec_pill, dvr_sec);
-        }
+        if (show_banner) draw_osd_640(ovl, cvbs_ok, band_lbl, ch_num, freq_mhz, sig_db, ant_sel, show_banner);
     }
     shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);
-    dvr_submit_shm_video(g_shm->pixels[slot], dvr_rows, dvr_fmt, cvbs_ok, band_lbl, ch_num,
-                         freq_mhz, sig_db, ant_sel, show_banner, rec_pill, dvr_sec);
 }
 
 static void render_live_video_canvas(u32 freq_mhz, const char *band_lbl, u32 ch_num,
@@ -2326,13 +2394,14 @@ static volatile u32   g_bb_ch             = 5u;
 /* Live decoder numbers for analog.status (the menu's LIVE STATS and ANTENNA rows), set once per perf window. */
 static volatile u32 g_st_dec_us = 0u, g_st_conc_pct = 0u, g_st_fp16 = 0u, g_st_chain = 0u, g_st_dual_fb = 0u;
 static volatile u32 g_st_valid = 0u;
-static volatile u32 g_st_on_time = 0u;
+static volatile u32 g_st_run = 0u;   /* ant_chain_name() index + 1 of the running stream request, 0 = none yet */
+static const char *bw_note(void);
 static volatile s32 g_st_carrier_khz = 0; /* the transmitter beside the tuned channel; means something while on_time > 0 */
 static volatile u32 g_st_freezes = 0u, g_st_freeze_max = 0u;   /* n3_freeze.h: since the daemon started */
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
-    char buf[768], *p = buf;
+    char buf[928], *p = buf;
     s32 tc = read_soc_temp_c();
     int rf_hk = __atomic_load_n(&g_rf_hooked, __ATOMIC_RELAXED);
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
@@ -2342,11 +2411,6 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "usb_halt_clears="); p = buf_u64(p, (u64)g_usb_halt_clears); p = buf_str(p, "\n");
-    p = buf_str(p, "recording="); p = buf_u64(p, (u64)(__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE) ? 1 : 0)); p = buf_str(p, "\n");
-    p = buf_str(p, "dvr_frames="); p = buf_u64(p, (u64)__atomic_load_n(&g_dvr_frames, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
-    if (g_dvr_clip_path[0]) {
-        p = buf_str(p, "dvr_file="); p = buf_str(p, g_dvr_clip_path); p = buf_str(p, "\n");
-    }
     p = buf_str(p, "die=");       p = buf_str(p, rf_hk ? "Sparrow2-Analog-RX\n" : "Stock-O4-Digital\n");
     p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
     p = buf_str(p, "air_sw=");    p = buf_str(p, rf_hk ? "s2-volatile-rx\n" : "stock-o4\n");
@@ -2355,6 +2419,15 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
     p = buf_str(p, "tuned_band="); p = buf_u64(p, __atomic_load_n(&g_bb_band, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     p = buf_str(p, "tuned_ch=");   p = buf_u64(p, __atomic_load_n(&g_bb_ch, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
     p = buf_str(p, "version=" ANALG3N_VERSION "\n");
+    const u32 run = __atomic_load_n(&g_st_run, __ATOMIC_RELAXED);
+    const char *const ant_now = ant_chain_name(run ? run - 1u : __atomic_load_n(&g_st_chain, __ATOMIC_RELAXED));
+    if (rf_hk) {   /* what runs, and why it is not what was picked: the menu's Bandwidth and Antenna rows */
+        p = buf_str(p, "bw=");      p = buf_str(p, g_rf_bw == 5u ? "20\n" : "10\n");
+        p = buf_str(p, "bw_note="); p = buf_str(p, bw_note()); p = buf_str(p, "\n");
+    }
+    if (run && !__atomic_load_n(&g_st_valid, __ATOMIC_RELAXED)) {   /* before the first perf window (~2 s) */
+        p = buf_str(p, "ant_active="); p = buf_str(p, ant_now); p = buf_str(p, "\n");
+    }
     if (__atomic_load_n(&g_st_valid, __ATOMIC_RELAXED)) {
         const u32 on_time = __atomic_load_n(&g_st_on_time, __ATOMIC_RELAXED);
         p = buf_str(p, "hsync_on_time="); p = buf_u64(p, on_time); p = buf_str(p, "\n");
@@ -2365,8 +2438,9 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
         p = buf_str(p, "dec_us=");     p = buf_u64(p, (u64)__atomic_load_n(&g_st_dec_us, __ATOMIC_RELAXED));   p = buf_str(p, "\n");
         p = buf_str(p, "conc_pct=");   p = buf_u64(p, (u64)__atomic_load_n(&g_st_conc_pct, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "fp16=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_fp16, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
-        p = buf_str(p, "ant_active="); p = buf_str(p, ant_chain_name(__atomic_load_n(&g_st_chain, __ATOMIC_RELAXED))); p = buf_str(p, "\n");
+        p = buf_str(p, "ant_active="); p = buf_str(p, ant_now); p = buf_str(p, "\n");
         p = buf_str(p, "dual_fallback="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_dual_fb, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "rt_drops=");      p = buf_u64(p, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freezes=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_freezes, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freeze_max_ms="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_freeze_max, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
     }
@@ -2389,8 +2463,8 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
 
 /* Keep the memory the video needs in RAM: a page that was thrown out is read back from the disk while the
  * video thread waits. Only pages that are in use are locked. Locking everything up front took 22 MB on
- * analog-n3, and the goggles died in that test (a7239d4). The buffers of the AVI recorder, the spectrum
- * page and the capture command stay unlocked, also while they are in use. */
+ * analog-n3, and the goggles died in that test (a7239d4). The buffers of the spectrum page and
+ * the capture command stay unlocked, also while they are in use. */
 static void lock_hot_memory(void)
 {
     const s64 rc = sc6(SYS_mlockall, MCL_CURRENT | MCL_ONFAULT, 0, 0, 0, 0, 0);
@@ -2398,10 +2472,6 @@ static void lock_hot_memory(void)
         const u64 from = ((u64)&(buf) + 4095u) & ~4095ULL, to = ((u64)&(buf) + sizeof(buf)) & ~4095ULL; \
         if (to > from) sc6(SYS_munlock, from, to - from, 0, 0, 0, 0); \
     } while (0)
-    UNLOCK(g_dvr_raw);
-    UNLOCK(g_dvr_jpg);
-    UNLOCK(g_dvr_canvas);
-    UNLOCK(g_dvr_idx);
     UNLOCK(g_canvas);
     UNLOCK(g_iq_buf);
 #undef UNLOCK
@@ -2557,30 +2627,97 @@ static int g_dual_crashed = 0;
 #define ANT_DUAL    5u
 #define ANT_QUAD    6u
 #define ANT_DEFAULT ANT_QUAD
-/* The setting as it can run now. DUAL becomes AUTO after its fallback, and at 20 MHz: the hook refuses two antennas
- * there (0xe0000006), which would cost a radio reset on every start. QUAD runs at 10 MHz when the hook advertises
- * ODJI_CAP_QUAD, else DUAL; at 20 MHz always AUTO: 4 chains of i8x4 at 30.72 MSPS are 491.52 MB/s, which laps the
- * 2.3 ms short ring within one 1 ms AP tick (202 holes live). One antenna is 245.76 MB/s and streams as I/Q. */
+/* 20 MHz combines antennas with a hook that can (ODJI_CAP_MRC4_30M, as I/Q), unless no_bw5_multi. */
+static int bw5_multi_on(void)
+{
+    const u32 need = ODJI_CAP_MRC4_30M | ODJI_CAP_IQ_MRC;
+    return g_rf_bw == 5u && g_bw5_multi && (g_hook_caps & need) == need &&
+           __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
+}
+static int ant_iq_on(void);
+/* What DUAL and QUAD run as at 20 MHz. The mask there is always 0x0f, every chain L1C runs (0x0c is refused): DUAL is
+ * two antennas when RX0 and RX1 can be left out (ant_iq_on), or when L1C runs only two; else it is all four. AUTO when
+ * they cannot be combined. In aligned path modes that is 8 bytes a sample, 245.76 MB/s, as with one antenna; 16 bytes
+ * (mixed modes) would lap the ring, and the hook refuses them. */
+static u32 bw5_ant(u32 ant)
+{
+    if (!bw5_multi_on() || g_dual_fallback || g_quad_pa_fallback) return 0u;
+    return !g_tune_quad4r || (ant == ANT_DUAL && ant_iq_on()) ? ANT_DUAL : ANT_QUAD;
+}
+/* The setting as it can run now. DUAL becomes AUTO after its fallback; at 20 MHz bw5_ant() decides, and an older hook
+ * refuses two antennas there (0xe0000006). QUAD runs at 10 MHz when the hook advertises ODJI_CAP_QUAD, else DUAL. */
 static u32 ant_in_use(u32 ant)
 {
+    if (ant >= ANT_DUAL && g_rf_bw == 5u) return bw5_ant(ant);
     if (ant == ANT_QUAD) {
-        if (g_dual_fallback || g_rf_bw == 5u) return 0u;
+        if (g_dual_fallback) return 0u;
         /* The hook streams QUAD only through the CP at full rate: 0xe0000006 for B/W FAST or without the CP.
          * Chains in different path modes (g_quad_pa_fallback): DUAL. */
         const int quad_ok = (g_hook_caps & ODJI_CAP_QUAD) && g_video_mode != 1 && !g_quad_pa_fallback &&
                             __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
         return quad_ok ? ANT_QUAD : ANT_DUAL;
     }
-    return (ant >= ANT_DUAL && (g_dual_fallback || g_rf_bw == 5u)) ? 0u : ant;
+    return (ant >= ANT_DUAL && g_dual_fallback) ? 0u : ant;
 }
-/* QUAD at 10 MHz asks for L1C's 4 RX chains. Once L1C is in 4R during a 10 MHz session, keep 4R latched on:
- * live-verified on N3 that tearing down 4R -> 2R on a mid-session retune halts L1C (0xc001 stops). Keeping 4R
+/* DUAL, AUTO and single antennas on QUAD's path: L1C runs all 4 chains, the request is QUAD's (mask 0x0f, int8 I/Q) and
+ * names the chains that the hook leaves out (FM_FLG_DROP_SHIFT). The picture then comes from n3_iq_dc.h, which follows
+ * the DC steps of the radio (one a ms) sample by sample. The CP's own detector takes one DC value for 512 samples: a
+ * step inside them leaves up to 33 us of a line too bright or too dark (docs/ANALOG_RESEARCH.md section 41.1). Switching
+ * between the settings changes only the request: no retune, no new DMA start.
+ * Needs a hook with ODJI_CAP_CHAIN_DROP and a CPU with FP16. Everything runs as before without them, with no_ant_iq or
+ * no_iq_dc, in B/W FAST at 10 MHz, on a radio with 2 chains, in mixed path modes, and after a fallback.
+ * g_ant_iq_off: the ring for it was refused, or the radio left USB with it. Until a new channel, antenna or start. */
+static int g_ant_iq_off;
+static int ant_iq_ok(void)
+{
+    const u32 need = ODJI_CAP_QUAD | ODJI_CAP_IQ_MRC | ODJI_CAP_CHAIN_DROP;
+    if (g_no_ant_iq || g_ant_iq_off || g_dual_fallback || (g_hook_caps & need) != need) return 0;
+    if (g_rf_bw == 5u) return bw5_multi_on();
+    return g_rf_bw == 4u && g_iq_dc && g_video_mode != 1 && __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
+}
+/* ... and L1C has the 4 chains now. */
+static int ant_iq_on(void) { return g_tune_quad4r && !g_quad_pa_fallback && ant_iq_ok(); }
+/* Chains to leave out for what ant_chain_name() calls `chain` (ring order RX0, RX1, ANT2, ANT3); 0 = QUAD. */
+static u32 ant_drop_mask(u32 chain)
+{
+    static const u8 run[5] = { 0x4u, 0x8u, 0x1u, 0x2u, 0xcu };   /* ANT2, ANT3, RX0, RX1, DUAL */
+    return chain < 5u ? 0x0fu & ~(u32)run[chain] : 0u;
+}
+/* QUAD at 10 MHz asks for L1C's 4 RX chains, and so does every setting that runs on QUAD's path (ant_iq_ok). Once L1C
+ * is in 4R during a 10 MHz session, keep 4R latched on: live-verified on N3 that tearing down 4R -> 2R on a mid-session retune halts L1C (0xc001 stops). Keeping 4R
  * latched keeps the AP hook's g_l1c_4r ring at 0x73280000..0x73309fff (above L1C's 4R buffers 0x73200000..0x73277fff),
- * so QUAD, DUAL and AUTO all run with zero SHARERAM overlap and instant switching. 20 MHz (bw=5) always returns 0. */
+ * so QUAD, DUAL and AUTO all run with zero SHARERAM overlap and instant switching.
+ * At 20 MHz the first tune after a radio setup fixes the number of chains (4 when they can be combined), and no
+ * later tune changes it in either direction: 4R -> 2R is known to stop L1C, 2R -> 4R at 20 MHz was never tried. */
 static u32 quad4r_wanted(void)
 {
+    if (g_rf_bw == 5u) {
+        if (!g_radio_new) return g_tune_quad4r;
+        return bw5_multi_on() && !g_dual_fallback ? 1u : 0u;
+    }
     if (g_rf_bw != 4u || !(g_hook_caps & ODJI_CAP_QUAD)) return 0u;
-    return (g_tune_quad4r || ant_in_use(g_ant_set) == ANT_QUAD) ? 1u : 0u;
+    return (g_tune_quad4r || ant_in_use(g_ant_set) == ANT_QUAD || ant_iq_ok()) ? 1u : 0u;
+}
+/* The 4R request word (L1C DTCM 0x7124fff4: cleared at every radio boot, written by the hook before each tune).
+ * Not 0 = the last tune of this radio boot asked for 4 chains. Asked only of hooks that take 4R at 20 MHz. */
+static int radio_runs_4r(int fd)
+{
+    struct odji_rsp rsp;
+    u32 q4 = 0u;
+    return (g_hook_caps & ODJI_CAP_MRC4_30M) &&
+           s2_cmd(fd, CMD_R32, 0x7124fff4u, 1u, 0, 0, &rsp, &q4, 4u, 500) == 0 && rsp.len >= 4u && q4 - 1u < 3u;
+}
+/* Why the running bandwidth or number of antennas is not what was picked, for analog.status (bw_note=): one word,
+ * "ok" when it is. n3_menu.h knows the same words. */
+static const char *bw_note(void)
+{
+    if (g_rf_bw != 5u) return g_bw_note;
+    if (g_bw5_drop) return "refused";                    /* 10 MHz follows with the reset */
+    if (g_ant_set < ANT_DUAL) return "ok";
+    const u32 run = bw5_ant(g_ant_set);
+    if (run == g_ant_set) return "ok";
+    if (run == 0u) return bw5_multi_on() ? "ant_refused" : "one_antenna";
+    return run == ANT_QUAD ? "four_antennas" : "two_antennas";
 }
 static int quad_pa_read_chain(int fd, u32 ant, u32 w[PA_WORDS], u32 *res_valid)
 {
@@ -2614,33 +2751,40 @@ static int quad_pa_holds(int fd, u32 ant, const u32 w[PA_WORDS], u32 from, u32 t
     }
     return 1;
 }
-/* Before CMD_TUNE_5G for a 10 MHz QUAD4R tune: align all 4 RX chains to path mode 2 if they landed on mixed
- * modes (2 vs 3) at radio boot. Plans all mode-3 chains before writing any; rolls back on readback mismatch. */
-static void quad_path_align(int fd)
+/* Before CMD_TUNE_5G for a QUAD4R tune, or any 20 MHz tune that may combine antennas: align the chains L1C runs (pa_chains) to
+ * path mode 2 if they landed on mixed modes (2 vs 3) at radio boot. Plans all mode-3 chains before writing any; rolls
+ * back on readback mismatch.
+ * Returns 1 when chains moved, PA_ALIGN_UNSET when the table holds no modes yet (n3_tune_and_clock checks
+ * again after the tune, issue 62), else 0. */
+static int quad_path_align(int fd)
 {
     struct odji_rsp rsp;
     u32 tab[4] = {0};
     for (u32 i = 0u; i < 4u; i++) {
-        if (s2_cmd(fd, CMD_R32, PA_TABLE(i), 1u, 0, 0, &rsp, &tab[i], 4u, 500) != 0 || rsp.len < 4u) return;
+        if (s2_cmd(fd, CMD_R32, PA_TABLE(i), 1u, 0, 0, &rsp, &tab[i], 4u, 500) != 0 || rsp.len < 4u) return 0;
     }
-    if (quad_path_modes_aligned(tab)) {
-        char lb[80], *lp = lb;
-        lp = buf_str(lp, "[quad] path modes aligned (m0..m3=");
+    const u32 chains = pa_chains();
+    u32 run_tab[4];
+    for (u32 i = 0u; i < 4u; i++) run_tab[i] = (chains >> i) & 1u ? tab[i] : 0u;   /* 0: no mode, not judged */
+    const int populated = quad_path_modes_populated(run_tab);
+    if (!populated || quad_path_modes_aligned(run_tab)) {
+        char lb[96], *lp = lb;
+        lp = buf_str(lp, populated ? "[quad] path modes aligned (m0..m3=" : "[quad] path modes not set yet (m0..m3=");
         for (u32 i = 0u; i < 4u; i++) {
             if (i > 0u) *lp++ = ',';
             lp = buf_s64(lp, (s64)((tab[i] >> 16) & 0xffu));
         }
         lp = buf_str(lp, ")\n");
         out_str(lb);
-        return;
+        return populated ? 0 : PA_ALIGN_UNSET;
     }
     u32 old_w[4][PA_WORDS], now_w[4][PA_WORDS];
     u32 want_mask = 0u;
     for (u32 i = 0u; i < 4u; i++) {
-        const u32 m = (tab[i] >> 16) & 0xffu;
+        const u32 m = (run_tab[i] >> 16) & 0xffu;
         if (m != 3u) continue;
         u32 res_valid = 0u;
-        if (quad_pa_read_chain(fd, i, old_w[i], &res_valid) != 0) return;
+        if (quad_pa_read_chain(fd, i, old_w[i], &res_valid) != 0) return 0;
         const u32 code = quad_pa_plan_one(old_w[i], res_valid, now_w[i]);
         if (code != PA_MOVED) {
             char lb[96], *lp = lb;
@@ -2650,11 +2794,11 @@ static void quad_path_align(int fd)
             lp = buf_u64(lp, code);
             lp = buf_str(lp, "\n");
             out_str(lb);
-            return;
+            return 0;
         }
         want_mask |= (1u << i);
     }
-    if (!want_mask) return;
+    if (!want_mask) return 0;
     u32 written_mask = 0u;
     for (u32 i = 0u; i < 4u; i++) {
         if (!(want_mask & (1u << i))) continue;
@@ -2669,7 +2813,7 @@ static void quad_path_align(int fd)
             lp = buf_u64(lp, i);
             lp = buf_str(lp, ", rolled back\n");
             out_str(lb);
-            return;
+            return 0;
         }
         written_mask |= (1u << i);
     }
@@ -2691,6 +2835,7 @@ static void quad_path_align(int fd)
     }
     lp = buf_str(lp, ")\n");
     out_str(lb);
+    return 1;
 }
 /* Restore any chains moved by quad_path_align() before handing Sparrow2 back to stock DJI digital. */
 static void quad_path_align_restore(int fd)
@@ -2707,8 +2852,8 @@ static void quad_path_align_restore(int fd)
     g_quad_pa_moved_mask = 0u;
 }
 /* Before the first QUAD stream request of a tune: word 0 of PA_TABLE(0..3) over CMD_R32 (radio RAM, never the
- * L1C ITCM). Chains in different path modes: g_quad_pa_fallback, so ant_in_use() runs QUAD as DUAL. A failed
- * read keeps QUAD (fail-open). Reads only, no radio write. */
+ * L1C ITCM). Running chains in different path modes: g_quad_pa_fallback, so ant_in_use() runs QUAD as DUAL, or at
+ * 20 MHz one antenna. A failed read keeps QUAD (fail-open). Reads only, no radio write. */
 static void quad_path_mode_check(int fd)
 {
     struct odji_rsp rsp;
@@ -2721,7 +2866,9 @@ static void quad_path_mode_check(int fd)
             return;
         }
     }
-    if (quad_path_modes_aligned(tab)) return;
+    u32 run_tab[4];
+    for (u32 i = 0u; i < 4u; i++) run_tab[i] = (pa_chains() >> i) & 1u ? tab[i] : 0u;
+    if (quad_path_modes_aligned(run_tab)) return;
     g_quad_pa_fallback = 1;
     char lb[96], *lp = lb;
     lp = buf_str(lp, "[quad] path mode mismatch (m0..m3=");
@@ -2729,15 +2876,16 @@ static void quad_path_mode_check(int fd)
         if (i > 0u) *lp++ = ',';
         lp = buf_s64(lp, (s64)((tab[i] >> 16) & 0xffu));
     }
-    lp = buf_str(lp, "), falling back to DUAL\n");
+    lp = buf_str(lp, g_rf_bw == 5u ? "), one antenna at 20 MHz\n" : g_ant_set == ANT_QUAD ? "), falling back to DUAL\n"
+                                   : "), this antenna setting on the CP detector\n");
     out_str(lb);
 }
 /* 10 MHz QUAD4R refused at a cold start for its ring rate (stream site 5, 0xe0000006): the hook probes the rate and
- * found something other than 15.36 MSPS at 16 B a slot. On the bench about 1 cold start in 4 armed at 7.68 MSPS
- * (488 samples a line, hsync 0 %, start tune 260-305 ms). A retune in place re-arms the DMA cold and should clear it
- * (not yet bench-verified), so retune up to QUAD_RATE_RETRIES times in a row (a good epoch resets the count), then
- * fall back to one antenna (g_dual_fallback). 0 = not this case, 1 = retune now, 2 = fall back. bw=5 has its own
- * branch. */
+ * found something other than 15.36 MSPS at 8 B a sample (meas ~206,489). ~412,978 is the 16 B ring of chains in mixed
+ * path modes, 0 a ring that does not flow. A retune in place aligns the path modes again (quad_path_align) and re-arms
+ * the DMA cold, so retune up to QUAD_RATE_RETRIES times in a row (a good epoch resets the count), then fall back to
+ * one antenna (g_dual_fallback). 0 = not this case, 1 = retune now, 2 = fall back. bw=5 has its own branch.
+ * The "7.68 MSPS" starts of older hooks (meas ~206k, 488 samples a line, hsync 0 %) were this 8 B ring, read at 16 B. */
 #define QUAD_RATE_RETRIES 2u
 static int quad_rate_action(u32 site, s64 rc, u32 sel_ant, u32 rf_bw, u32 tries)
 {
@@ -2745,6 +2893,82 @@ static int quad_rate_action(u32 site, s64 rc, u32 sel_ant, u32 rf_bw, u32 tries)
     return (tries < QUAD_RATE_RETRIES) ? 1 : 2;
 }
 static volatile u32 g_ant_probe_idx = 0u;
+
+/* 20 MHz: the same check before the first request of a tune on several antennas. Mixed modes that could not be aligned
+ * go to one antenna at once: the hook would refuse the ring, and a retune would not change it. */
+static void bw5_path_check(int fd, u32 ant)
+{
+    if (g_rf_bw != 5u || g_quad_pa_checked || (ant_in_use(ant) < ANT_DUAL && !ant_iq_on())) return;
+    quad_path_mode_check(fd);
+    if (ant >= ANT_DUAL && ant_in_use(ant) == 0u) { g_ant_probe_idx = 0u; g_ant_probe_rem = 1u; }
+}
+
+/* 20 MHz: a cold start that the hook refused for its ring rate (stream site 5, 0xe0000006; measured rate at
+ * 0x6118001c). The hook stopped its DMA, so nothing streams until something is done:
+ *   1. retune in place, up to BW5_RETUNES times: it aligns the path modes again and re-arms cold;
+ *   2. several antennas with a picture before: one antenna, still at 20 MHz, on the chains L1C runs, because a reset takes
+ *      the picture away for longer. Before the first picture step 3 comes at once: 20 MHz is only the default, and all
+ *      antennas at 10 MHz are worth more than one at 20. Not QUAD -> DUAL: with 4 chains running
+ *      DUAL would be the same request (mask 0x0f), and going back to 2 chains stops L1C;
+ *   3. 10 MHz, through a radio reset. The bandwidth never changes on the running radio (g_bw5_drop).
+ * Under a bound UI (guarded) step 3 is asked for, not done: run_rf_switch hands it to the launcher, and ends the
+ * session after GUARD_RESET_WAIT_US if nobody takes the UI down. A start that has used all its radio setups ends.
+ * tries: refusals answered with a retune; 0 again after step 2 and after BW5_GOOD_US without a refusal. So a row of
+ * refusals is at most 3 with several antennas and 3 with one, with 2 + 2 retunes, and then one reset. */
+#define BW5_RETUNES 2u
+#define BW5_GOOD_US 10000000ULL
+enum { BW5_NONE, BW5_RETUNE, BW5_ONE_ANT, BW5_RESET_10, BW5_ASK_RESET_10, BW5_END };
+static u64 g_bw5_refused_us;   /* the last refusal */
+static int bw5_ladder(u32 rf_bw, u32 site, s64 rc, u32 sel_ant, u32 tries, int in_flight, int guarded, u32 setups,
+                      u32 setups_max)
+{
+    if (rf_bw != 5u || site != 5u || (u32)rc != 0xe0000006u) return BW5_NONE;
+    if (tries < BW5_RETUNES) return BW5_RETUNE;
+    if (sel_ant >= ANT_DUAL && (in_flight || setups >= setups_max)) return BW5_ONE_ANT;
+    if (!in_flight && setups >= setups_max) return BW5_END;
+    return guarded ? BW5_ASK_RESET_10 : BW5_RESET_10;
+}
+static const char *ant_count_text(u32 sel_ant)
+{
+    return sel_ant == ANT_QUAD ? "4 antennas" : sel_ant == ANT_DUAL ? "2 antennas" : "1 antenna";
+}
+static u32 ring_rate_word(int fd)   /* the hook's last rate probe: ring words a CPU cycle, Q20 */
+{
+    struct odji_rsp rsp;
+    u32 meas = 0u;
+    return s2_cmd(fd, CMD_R32, 0x6118001cu, 1u, 0, 0, &rsp, &meas, 4u, 500) == 0 && rsp.len >= 4u ? meas : 0u;
+}
+/* Once a tune at 20 MHz: what streams. ~412978 with dup=0 is 30.72 MSPS at 8 B a sample; with dup=1 the same word
+ * would be 15.36 MSPS at 16 B. */
+static void bw5_log_start(int fd, u32 sel_ant, u32 dup)
+{
+    char lb[128], *lp = lb;
+    lp = buf_str(lp, "[sdr] 20 MHz: streaming on ");
+    lp = buf_str(lp, ant_count_text(sel_ant));
+    lp = buf_str(lp, ", ring rate meas=");
+    lp = buf_u64(lp, ring_rate_word(fd));
+    lp = buf_str(lp, " dup=");
+    lp = buf_u64(lp, dup);
+    *lp++ = '\n'; *lp = 0;
+    out_str(lb);
+}
+static void bw5_log(u32 sel_ant, u32 meas, int act)
+{
+    static const char *const what[] = {
+        "", " -> retune in place", " -> one antenna, still 20 MHz", " -> radio reset, then 10 MHz",
+        " -> asking for a radio reset, then 10 MHz", " -> no radio setups left, ending Analog" };
+    char lb[160], *lp = lb;
+    lp = buf_str(lp, "[sdr] 20 MHz: ring rate refused (");
+    lp = buf_str(lp, ant_count_text(sel_ant));
+    lp = buf_str(lp, ", meas=");
+    lp = buf_u64(lp, meas);
+    lp = buf_str(lp, ", wants ~412978, retunes=");
+    lp = buf_u64(lp, g_bw5_tries);
+    lp = buf_str(lp, ")");
+    lp = buf_str(lp, what[act]);
+    *lp++ = '\n'; *lp = 0;
+    out_str(lb);
+}
 
 /* Fast Raceband R1-R8 scan (~0.35 s) used on initial Analog entry when default channel is empty */
 static int quick_scan_raceband(int fd, u32 *io_band, u32 *io_ch, u32 *io_freq)
@@ -3087,6 +3311,16 @@ static u32 g_start_tries;   /* radio setups run since set-mode analog, while the
 
 /* g_first_tune for the first tune after a radio setup: the number of that setup, at least 1. */
 static u32 first_tune_no(void) { return g_start_tries ? g_start_tries : 1u; }
+/* At 20 MHz the first tune after a radio setup fixes the number of chains (quad4r_wanted), and the tunes of a scan
+ * (CMD_SCAN_CH) ask for none. A scan that would come first gets a tune before it: without it the tune after the scan
+ * takes the running radio from 2 to 4 chains. */
+static void bw5_tune_before_scan(int fd, u32 nf)
+{
+    if (g_rf_bw != 5u || !g_radio_new || !nf) return;
+    g_first_tune = first_tune_no();
+    (void)n3_tune_and_clock(fd, nf);
+    g_first_tune = 0u;
+}
 
 static void start_status(const char *state, const char *text)
 {
@@ -3133,6 +3367,22 @@ static void start_give_up(void)
 }
 _Static_assert(START_TRIES_MAX == 3u, "start_give_up() names the number");
 
+/* A radio setup, reset or revert ran to its end: L1C starts over with its 2 stock chains at 10 MHz. The only place
+ * where a session leaves 20 MHz. */
+static void radio_started_over(void)
+{
+    g_radio_new = 1;
+    if (!g_bw5_drop) return;
+    g_bw5_drop = 0;
+    g_bw5_refused = 1;
+    g_rf_bw = 4u;
+    g_bw_note = "refused";
+    sys_unlink(PATH_BW5_ACTIVE);
+    g_dual_fallback = g_dual_crashed;   /* the antenna setting runs again at 10 MHz */
+    out_str("[sdr] RF bandwidth: 10 MHz (20 MHz did not start)\n");
+}
+
+#define RF_SWITCH_REFUSED (-2)   /* the UI is bound: the radio was not touched */
 static int run_rf_switch(const char *action)
 {
     const int revert = (action[0] == 'r' && action[1] == 'e' && action[2] == 'v');
@@ -3140,7 +3390,7 @@ static int run_rf_switch(const char *action)
         err_str("s2_sdr_daemon: refusing Sparrow2 ");
         err_str(action);
         err_str(" while dji_glasses is bound\n");
-        if (revert) return -1;
+        if (revert) return RF_SWITCH_REFUSED;
         u64 tnow = now_us();
         if (g_guard_reset_us == 0ULL) {
             g_guard_reset_us = tnow;
@@ -3151,7 +3401,7 @@ static int run_rf_switch(const char *action)
             err_str("s2_sdr_daemon: UI still bound after the handoff wait; requesting Analog stop\n");
             touch_file(ODJI_DIR "/disp_stop");
         }
-        return -1;
+        return RF_SWITCH_REFUSED;
     }
     g_guard_reset_us = 0ULL;
     const char *script = PATH_RF_SWITCH;
@@ -3160,6 +3410,9 @@ static int run_rf_switch(const char *action)
         sys_close((int)vfd);
         script = PATH_RF_SWITCH_V;
     }
+    /* Two setups at 20 MHz without a picture, whatever stopped them: the next one runs at 10. 20 MHz is the default, so
+     * goggles that cannot run it must not end every start without a picture. */
+    if (!revert && g_rf_bw == 5u && g_start_tries >= START_TRIES_MAX - 1u) g_bw5_drop = 1;
     if (!revert) g_start_tries++;   /* only here: a refusal above is not a try */
     s64 pid = sc6(SYS_clone, (u64)SIGCHLD, 0, 0, 0, 0, 0);
     if (pid < 0) return -1;
@@ -3182,7 +3435,9 @@ static int run_rf_switch(const char *action)
         if (w < 0) return -1;
         break;
     }
-    return ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1;
+    const int rc = ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1;
+    if (rc == 0) radio_started_over();
+    return rc;
 }
 
 static int probe_hook_live(int *fdp)
@@ -3207,10 +3462,12 @@ static int probe_hook_live(int *fdp)
          * of the cap (ant_in_use, the stream request) sees the same choice. */
         if ((g_hook_caps & ODJI_CAP_IQ_MRC) && path_exists(PATH_NO_IQ_MRC)) {
             g_hook_caps &= ~ODJI_CAP_IQ_MRC;
-            out_str("[sdr] " PATH_NO_IQ_MRC ": QUAD on the CP FM detector (10 MHz), 20 MHz lag-2 FM\n");
+            out_str((g_hook_caps & ODJI_CAP_MRC4_30M)
+                    ? "[sdr] " PATH_NO_IQ_MRC ": QUAD on the CP FM detector (10 MHz), no 20 MHz\n"
+                    : "[sdr] " PATH_NO_IQ_MRC ": QUAD on the CP FM detector (10 MHz), 20 MHz one antenna, lag-2 FM\n");
         } else if (g_hook_caps & ODJI_CAP_IQ_MRC) {
             out_str((g_hook_caps & ODJI_CAP_IQ_PAIR)
-                    ? "[sdr] I/Q on the A55: 10 MHz QUAD coherent MRC, 20 MHz one antenna pair-averaged\n"
+                    ? "[sdr] I/Q on the A55: coherent MRC at 10 and 20 MHz, one antenna at 20 MHz pair-averaged\n"
                     : "[sdr] I/Q on the A55: 10 MHz QUAD coherent MRC (hook without 20 MHz I/Q: lag-2 FM)\n");
         }
         g_gain_v2 = (g_hook_caps & ODJI_CAP_GAIN_V2) && !path_exists(PATH_NO_GAIN_V2);
@@ -3236,7 +3493,9 @@ static int ensure_analog_rf(int *fdp)
 {
     if (probe_hook_live(fdp)) return 0;
     out_str("s2_sdr_daemon: running on-device volatile Analog RF setup...\n");
-    int rc = run_rf_switch("setup");
+    /* "setup" returns 0 without a reset when the script gets an answer from a hook that did not answer here. At
+     * 20 MHz radio_started_over() would then change the bandwidth or the chains of a running radio. */
+    int rc = run_rf_switch(g_rf_bw == 5u ? "reset-setup" : "setup");
     if (rc != 0) {
         err_str("s2_sdr_daemon: volatile Analog RF setup failed\n");
         g_rf_hooked = 0;
@@ -3464,6 +3723,7 @@ static volatile u32   g_bb_freq           = 5806u;
 static volatile u32   g_bb_ant            = 0u;
 static volatile u32   g_bb_chain          = 3u;
 static volatile u32   g_bb_vmode          = 0u;
+static volatile u32   g_bb_mono           = 0u;   /* black and white at the full rate (fast mode at 20 MHz) */
 static volatile u32   g_bb_reset_epoch    = 0u;
 static volatile int   g_bb_active         = 0;
 static volatile int   g_bb_pause_req      = 0;
@@ -3500,10 +3760,9 @@ static __attribute__((naked, noinline)) s64 spawn_worker_thread(void (*fn)(void)
     );
 }
 
-/* ---- Adaptive 2/3-Core Zero-Livelock Futex Slice Pool for E3T Quad Cortex-A55 ----
- * Uses 2 threads (demod + 1 helper) on quarter-strips (<100 rows) so demod(2) + sdr-view(2)
- * fit cleanly in 4 Cortex-A55 cores with ZERO oversubscription, and 3 threads on full fields!
- * Futex completion barrier eliminates spin-wait livelock completely if a helper is preempted. */
+/* ---- 2/3-thread futex slice pool for the CVBS decoder (cvbs_cfg_t.parfor) ----
+ * The decode thread plus up to two helpers. Coherent QUAD shares out rows on demand.
+ * The futex completion barrier never spins for long if a helper is preempted. */
 static u8                       g_par_stack[2][65536u] __attribute__((aligned(16)));
 static volatile u32             g_par_kick[2] = { 0u, 0u };
 static volatile u32             g_par_done[2] = { 0u, 0u };
@@ -3513,6 +3772,9 @@ static volatile int             g_par_rows    = 0;
 static volatile cvbs_slice_fn g_par_fn     = NULL;
 static void *volatile           g_par_ctx     = NULL;
 static int                      g_par_ok      = 0;
+static u32 g_bb_quad_iq;          /* USB thread publishes the actual stream route */
+static int g_par_shared;          /* snapshot for this job, published by g_par_kick */
+static int g_par_next __attribute__((aligned(64)));
 
 static void futex_wait(volatile u32 *addr, u32 expected)
 {
@@ -3582,13 +3844,14 @@ static int bw5_v2_on(void)
  * the first tune after a radio setup asks the AP hook to arm n3_path_align.h before it switches, so a DUAL start whose
  * antennas came up in different path modes (dup=1, 16 B/sample) is aligned by that switch instead of by a heal retune
  * after the first stream. On by default; off with set-pa-prearm 0 in analog.cmd or the file no_pa_prearm. Sent only
- * for DUAL at 10 MHz (so also for QUAD that runs as DUAL on hooks without ODJI_CAP_QUAD) and only to a hook that
- * reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
+ * for DUAL at 10 MHz (so also for QUAD that runs as DUAL on hooks without ODJI_CAP_QUAD), not for DUAL on 4 chains
+ * (ant_iq_ok: quad_path_align() does it for all four), and only to a hook that reports ODJI_CAP_PA_PREARM. The first-tune order (single hop, first_tune_gate) is unchanged. */
 #define PATH_NO_PA_PREARM ODJI_DIR "/no_pa_prearm"
 static volatile u32 g_pa_prearm = 1u;
 static u32 pa_prearm_on(u32 ant)
 {
-    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) == ANT_DUAL ? 1u : 0u;
+    return g_pa_prearm && (g_hook_caps & ODJI_CAP_PA_PREARM) && g_rf_bw == 4u && ant_in_use(ant) == ANT_DUAL &&
+           !ant_iq_ok() ? 1u : 0u;
 }
 /* 24 KiB USB TX requests in the hook (ported from djAI): 12x fewer USB transfers. */
 #define FM_FLAG_BIGREQ 4096u
@@ -3722,11 +3985,15 @@ static void bb_ring_put(const u8 *src, u32 n)
 }
 
 /* FM flag FM_FLG_IQ_OUT (ODJI_CAP_IQ_MRC): the hook streams int8 (I, Q) pairs (10 MHz QUAD coherent MRC, 20 MHz one
- * antenna pair-averaged), 2 B a 15.36 MSPS sample. They become int8 FM here, on the stream thread, before the ring: g_bb_ring, its holes, the dump
+ * antenna pair-averaged), 2 B a 15.36 MSPS sample. They become int8 FM on the I/Q thread before the ring: g_bb_ring, its holes, the dump
  * and the arrival times all see the same bytes as from the CP's own detector, one byte a sample. The hook's
  * FM_FILL_WORD (gap filler, CP timeout) arrives as runs of (I, Q) = (+127, -128) and leaves as the same number of FM
  * marker bytes; the filter restarts after each run. */
 #define FM_FLG_IQ_OUT    (1u << 17)
+#define FM_FLG_A55_DC    (1u << 18)   /* n3_iq_dc.h runs here: the weights of s2_quad_pi.h (20 MHz on 2 or 4 antennas,
+                                       * and 10 MHz QUAD) then leave DC steps to it. Hooks up to v0.6.3 do not read it. */
+#define FM_FLG_DROP_SHIFT 20u         /* bits 20..23: chains to leave out, with FM_FLG_IQ_OUT and mask 0x0f only */
+#include "n3_iq_dc.h"        /* detector with DC tracking, in place of n3_iq_demod_block */
 #define IQ_FILL_RUN      32u                       /* samples: shorter runs of (+127, -128) are signal */
 #define IQ_FM_TILE       16384u                    /* FM bytes per n3_iq_demod_block call (32 KiB of I/Q) */
 static n3_iq_demod_t g_iq_dem;
@@ -3736,9 +4003,43 @@ static u32 g_iq_fill_left;                         /* a marker run reached the e
 static u32 g_iq_hold;                              /* (+127, -128) samples at the end of the last push, < IQ_FILL_RUN:
                                                     * marker run or signal is decided by what follows */
 static u8  g_iq_odd, g_iq_odd_n;                   /* an I byte whose Q is in the next push */
-static u8  g_iq_fm[IQ_FM_TILE] __attribute__((aligned(64)));
+static u8  g_iq_fm[IQ_FM_TILE + N3_DC_HOLD_MAX] __attribute__((aligned(64)));
+/* exp_iq_lift, 10 MHz only: FIR taps that lift weak sync tips at the edge of the radio's 10 MHz filter. Offline:
+ * fewer lost lines on weak recordings, up to 13 % more luma error where an echo puts a dip into the picture. */
+#define PATH_EXP_IQ_LIFT       ODJI_DIR "/exp_iq_lift"
+static n3_iqdc_t g_iq_dcs;
+/* For I/Q. 10 MHz I/Q is QUAD, or fewer antennas on its path (ant_iq_ok): unless no_iq_dc. 20 MHz I/Q has the same
+ * 15.36 MSPS: always in a session that may combine antennas (g_bw5_multi), on one antenna too. There one DC a job of
+ * the hook lags every step of the radio's DC, and in the model the picture of 2 or 4 antennas was then worse than that
+ * of one from 14 dB up. */
+#define IQ_DC_ACTIVE()  (g_rf_bw == 5u ? g_bw5_multi != 0u : g_iq_dc != 0)
+static int g_iq_dc_run;                            /* this epoch's I/Q goes through g_iq_dcs (bb_read_epoch) */
 
 static inline int iq_is_fill(const u8 *p) { return p[0] == 0x7fu && p[1] == 0x80u; }
+
+/* g_iq_dcs looks ahead and holds back up to N3_DC_HOLD_MAX samples (24 us). iq_tail_len() is their number, and
+ * iq_tail_out() puts their FM bytes into the ring: before marker bytes, and wherever the stream does not go on (then on
+ * the USB thread, right behind iq_demod_flush(), so the I/Q thread is idle). An epoch that continues the last one needs
+ * neither. A stream that stalls keeps them until the read fails or the decoder is paused; both call it. */
+static u32 iq_tail_len(void)
+{
+    return g_iq_dc_run ? n3_iqdc_pending(&g_iq_dcs) : 0u;
+}
+
+static void iq_tail_out(void)
+{
+    if (iq_tail_len()) bb_ring_put(g_iq_fm, n3_iqdc_flush(&g_iq_dcs, (int8_t *)g_iq_fm));
+}
+
+/* The detector starts over: after a marker run (gap), or with nothing kept (fresh). */
+static void iq_dem_reset(int fresh)
+{
+    n3_iq_demod_reset(&g_iq_dem);
+    if (!g_iq_dc_run) return;
+    iq_tail_out();
+    if (fresh) n3_iqdc_reset(&g_iq_dcs);
+    else       n3_iqdc_restart(&g_iq_dcs);
+}
 
 /* Samples from p[0] on that are markers (stops at n). */
 static u32 iq_fill_len(const u8 *p, u32 n)
@@ -3765,7 +4066,11 @@ static void iq_put_signal(const u8 *iq, u32 ns)
 {
     if (g_iq_fill_left) {   /* the marker run ended exactly at the end of the last push */
         g_iq_fill_left = 0u;
-        n3_iq_demod_reset(&g_iq_dem);
+        iq_dem_reset(0);
+    }
+    if (g_iq_dc_run) {
+        bb_ring_put(g_iq_fm, n3_iqdc_push(&g_iq_dcs, (const int8_t *)iq, ns, (int8_t *)g_iq_fm));
+        return;
     }
     n3_iq_demod_block(&g_iq_dem, (const int8_t *)iq, (int8_t *)g_iq_fm, ns);
     bb_ring_put(g_iq_fm, ns);
@@ -3773,9 +4078,10 @@ static void iq_put_signal(const u8 *iq, u32 ns)
 
 static void iq_put_run(u32 f, u32 at_end)
 {
+    iq_tail_out();
     iq_put_marks(f, !g_iq_fill_left);
     g_iq_fill_left = at_end;
-    if (!at_end) n3_iq_demod_reset(&g_iq_dem);
+    if (!at_end) iq_dem_reset(0);
 }
 
 /* ns whole (I, Q) samples -> ns FM bytes into the ring (a short trailing (+127, -128) run waits for the next push,
@@ -3788,7 +4094,7 @@ static void iq_demod_samples(const u8 *iq, u32 ns)
         0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80,
         0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80, 0x7f, 0x80 };
     if (g_iq_restart) {
-        n3_iq_demod_reset(&g_iq_dem);
+        iq_dem_reset(1);
         g_iq_fill_left = 0u;
         g_iq_hold = 0u;
         g_iq_restart = 0;
@@ -3822,7 +4128,12 @@ static void iq_demod_samples(const u8 *iq, u32 ns)
         u32 e = i + (f > 0u ? f : 1u);
         const u32 lim = (ns - i > IQ_FM_TILE) ? i + IQ_FM_TILE : ns;
         while (e < lim) {
-            if (iq_is_fill(iq + 2u * e)) {
+            /* Any full run starting in the next 32 samples, or short run
+             * extending to the end, must include sample 31. One non-marker
+             * there rules out the whole window, including across tile edges. */
+            if (lim - e >= IQ_FILL_RUN && !iq_is_fill(iq + 2u * (e + IQ_FILL_RUN - 1u))) {
+                e += IQ_FILL_RUN;
+            } else if (iq_is_fill(iq + 2u * e)) {
                 const u32 r = iq_fill_len(iq + 2u * e, ns - e);
                 if (r >= IQ_FILL_RUN || e + r == ns) break;
                 e += r;
@@ -3860,7 +4171,7 @@ static void bb_ring_push(const u8 *src, u32 n)
 /* Read one epoch's samples (len USB bytes) for a request with FM flags `flags`. */
 static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const struct odji_req *next);
 
-/* I/Q demod thread. The USB thread (Core 0, FIFO 45) only copies I/Q bytes into g_iq_ring; iq_demod_main (Cores 1-2,
+/* I/Q demod thread. The USB thread (Core 0, FIFO 45) only copies I/Q bytes into g_iq_ring; iq_demod_main (Core 0,
  * FIFO 38) runs the stage above (iq_ring_push -> n3_iq_demod_block -> bb_ring_put). With the demodulator on the USB
  * thread a 32 KiB tile could hold the endpoint unread across a 1 ms tick and the hook's ring snapped (bench: 1.3
  * holes/s, 1:1 with AP ring snaps). Single producer (the USB thread), single consumer (the I/Q thread).
@@ -3873,7 +4184,9 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
  * everything the stage wrote. Waiting is futex only, on both sides: no FIFO thread spins. */
 #define IQ_SPSC_SZ     1048576u                    /* 34 ms of 30.72 MB/s I/Q (QUAD 10 MHz) */
 #define IQ_SPSC_MASK   (IQ_SPSC_SZ - 1u)
-#define IQ_SPSC_CHUNK  32768u                      /* bytes per stage call on the I/Q thread */
+#define IQ_SPSC_CHUNK  8192u                       /* bytes per stage call on the I/Q thread: 0.27 ms of QUAD I/Q
+                                                    * (32 KiB was 1.07 ms), so FM bytes reach g_bb_ring and the
+                                                    * decoder in smaller steps (ANALOG_RESEARCH §40.1) */
 #define IQ_GAP_N       16u                         /* overflow records (power of 2) */
 static u8           g_iq_ring[IQ_SPSC_SZ] __attribute__((aligned(64)));
 static volatile u64 g_iq_wr __attribute__((aligned(64)));  /* USB thread only */
@@ -3959,6 +4272,7 @@ static int iq_gap_at(u64 rd)
     if (!g_iq_restart) { ns = ((ns + g_iq_odd_n) >> 1) + g_iq_hold; g_iq_hold = 0u; g_iq_odd_n = 0u; }
     else               ns >>= 1;
     if (ns > 0xffffffffULL) ns = 0xffffffffULL;
+    iq_tail_out();
     iq_put_marks((u32)ns, 1);
     g_iq_restart = 1;   /* what follows does not continue what came before the drop */
     __atomic_store_n(&g_iq_gap_tail, t + 1u, __ATOMIC_RELEASE);
@@ -3980,6 +4294,19 @@ static u32 iq_chunk(u64 rd, u64 wr)
     return (u32)n;
 }
 
+/* I/Q thread: when the decoder waits for a sample inside this chunk, end the chunk right behind it, so its FM bytes
+ * are published before the rest is demodulated. The loop goes on with the rest at once: nothing is held back, and a
+ * decoder that starts to wait later is woken by the chunk already running, as without the cut. IQ_FILL_RUN covers
+ * samples the stage may hold (g_iq_hold); whole filter tiles keep the click blanker's windows where they were. With
+ * n3_iq_dc.h up to N3_DC_HOLD_MAX more are held: then the next round of the loop cuts again. */
+static u32 iq_cut_at_need(u32 n)
+{
+    const u64 need = __atomic_load_n(&g_bb_wake_target, __ATOMIC_ACQUIRE), pos = g_bb_wr;
+    if (need == ~0ULL || need <= pos) return n;
+    const u64 cut = 2u * ((need - pos + IQ_FILL_RUN + N3_IQ_TILE - 1u) / N3_IQ_TILE * N3_IQ_TILE);
+    return cut < n ? (u32)cut : n;
+}
+
 static void iq_demod_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);   /* if SCHED_FIFO is refused or the budget runs out */
@@ -3987,6 +4314,7 @@ static void iq_demod_main(void)
     set_rt_fifo(38);          /* above the decode threads (30), below the USB3 reader (45) */
     n3_rt_budget rb;          /* 75 % drain, 120 ms bucket: the QUAD 10 MHz startup load stays real-time */
     n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_IQ_DRAIN_PCT, N3_RT_IQ_FULL_US);
+    rb.id = N3_RT_IQ;
     u64 rd = g_iq_rd;
     for (;;) {
         rt_check(&rb, 38);
@@ -4002,7 +4330,7 @@ static void iq_demod_main(void)
         }
         if (iq_gap_at(rd)) continue;
         if (rd != wr) {
-            const u32 n = iq_chunk(rd, wr);
+            const u32 n = iq_cut_at_need(iq_chunk(rd, wr));
             iq_ring_push(g_iq_ring + (u32)(rd & (u64)IQ_SPSC_MASK), n);
             rd += n;
             __atomic_store_n(&g_iq_rd, rd, __ATOMIC_RELEASE);
@@ -4033,14 +4361,21 @@ static void bb_stream_push(const u8 *src, u32 n)
 static int bb_read_epoch(int fd, u32 len, u32 flags, u32 timeout_ms, const struct odji_req *next)
 {
     const int iq = (flags & FM_FLG_IQ_OUT) ? 1 : 0;
-    if (iq != g_stream_iq) {
+    const int dc = iq && IQ_DC_ACTIVE();
+    const u8 lift = dc && g_iq_lift && g_rf_bw == 4u;   /* 20 MHz cuts nothing there */
+    if (iq != g_stream_iq || dc != g_iq_dc_run || lift != g_iq_dcs.lift_on) {
         iq_demod_flush(0);   /* the last I/Q bytes reach the ring before the first FM byte */
+        iq_tail_out();
         g_iq_restart = 1;
-        out_str(iq ? "[sdr] stream: int8 I/Q, A55 IF filter + FM detector\n" : "[sdr] stream: int8 FM from the CP\n");
+        g_iq_dc_run = dc;
+        g_iq_dcs.lift_on = lift;
+        if (dc) out_str("[sdr] stream: int8 I/Q, FM detector with DC tracking\n");
+        else out_str(iq ? "[sdr] stream: int8 I/Q, A55 IF filter + FM detector\n" : "[sdr] stream: int8 FM from the CP\n");
     }
     g_stream_iq = iq;
     const int rc = bulk_read_stream_to_ring(fd, len, timeout_ms, next);
     if (rc != 0) iq_demod_flush(1);  /* the failed epoch's I/Q backlog is dropped, not demodulated */
+    if (rc != 0) iq_tail_out();
     if (rc != 0) g_iq_restart = 1;   /* the next epoch does not continue this one */
     return rc;
 }
@@ -4053,6 +4388,7 @@ static void bb_signal_epoch(int reset_demod)
         __atomic_store_n(&g_bb_reset_epoch, re, __ATOMIC_RELEASE);
     }
     iq_demod_flush(0);   /* the epoch starts behind every byte read so far */
+    iq_tail_out();
     g_iq_restart = 1;   /* new route, channel or restart: the I/Q filter and detector start over */
     u64 wr = __atomic_load_n(&g_bb_wr, __ATOMIC_ACQUIRE);
     dump_note(wr, 0xffffffffu); /* worker epoch reset marker */
@@ -4067,6 +4403,7 @@ static void bb_signal_epoch(int reset_demod)
 static void bb_pause_worker(void)
 {
     iq_demod_flush(0);   /* no I/Q thread write into the ring while the decoder is paused */
+    iq_tail_out();
     __atomic_store_n(&g_bb_pause_req, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bb_active, 0, __ATOMIC_RELEASE);
     u32 ws = __atomic_load_n(&g_bb_wake_seq, __ATOMIC_RELAXED) + 1u;
@@ -4345,7 +4682,7 @@ static int s2_cmd_stream_to_ring(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3
     __atomic_store_n(&g_bb_tx_diag,  (rsp->status >> 6)  & 0x3ffu,  __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_overruns, rsp->status & 0x3fu,           __ATOMIC_RELAXED);
     if (g_dump_buf) iq_demod_flush(0);   /* bbdump: the event's ring position includes every byte read */
-    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED), rsp->status);
+    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) + (g_dump_buf ? iq_tail_len() : 0u), rsp->status);
     if (bb_read_epoch(fd, rsp->len, a3, tmo, &req) != 0) return -1;
     return 0;
 }
@@ -4364,7 +4701,7 @@ static int spec_consume(int fd, u32 tmo)
     __atomic_store_n(&g_bb_tx_diag,  (rsp.status >> 6)  & 0x3ffu,  __ATOMIC_RELAXED);
     __atomic_store_n(&g_bb_overruns, rsp.status & 0x3fu,           __ATOMIC_RELAXED);
     if (g_dump_buf) iq_demod_flush(0);
-    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED), rsp.status);
+    dump_note(__atomic_load_n(&g_bb_wr, __ATOMIC_RELAXED) + (g_dump_buf ? iq_tail_len() : 0u), rsp.status);
     return bb_read_epoch(fd, rsp.len, g_spec_req.a3, tmo, NULL);
 }
 
@@ -4381,13 +4718,34 @@ static void spec_discard(int fd)
     }
 }
 
+/* USB and I/Q preempt whichever decode thread lands on Core 0. Let the
+ * others take its unstarted rows. A worker owns its scratch ID throughout.
+ * Kick/done publish the job and its results. Only the row claim needs RMW. */
+static void par_run_rows(int total, u32 nhelp, u32 id, cvbs_slice_fn fn, void *ctx)
+{
+    if (!g_par_shared) {
+        int y0, y1;
+        n3_parfor_slice(total, nhelp, id, &y0, &y1);
+        fn(y0, y1, (int)id, ctx);
+        return;
+    }
+    int left = id == 0u && !g_old_rt ? n3_parfor_caller_max(total) : total;   /* the helpers always finish the rest */
+    for (; left > 0; left -= N3_PARFOR_BATCH) {
+        const int y = __atomic_fetch_add(&g_par_next, N3_PARFOR_BATCH, __ATOMIC_RELAXED);
+        if (y >= total) return;
+        const int end = y + N3_PARFOR_BATCH;
+        fn(y, end < total ? end : total, (int)id, ctx);
+    }
+}
+
 static void par_helper_loop(int id)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
-    set_cpu_affinity(7u); /* Cores 0-2: 3 cores for 3 CVBS threads; Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
     n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    rb.id = N3_RT_HELP0 + id;
     u32 seen = 0u;
     for (;;) {
         rt_check(&rb, 30);
@@ -4403,15 +4761,7 @@ static void par_helper_loop(int id)
         u32 nhelp = g_par_active;
         cvbs_slice_fn fn = g_par_fn;
         void *ctx = g_par_ctx;
-        int y0, y1;
-        if (nhelp <= 1u) {
-            y0 = total / 2;
-            y1 = total;
-        } else {
-            y0 = (id == 0) ? (total / 3) : ((total * 2) / 3);
-            y1 = (id == 0) ? ((total * 2) / 3) : total;
-        }
-        if (fn && y1 > y0) fn(y0, y1, id + 1, ctx);
+        par_run_rows(total, nhelp, (u32)id + 1u, fn, ctx);
         __atomic_store_n(&g_par_done[id], seen, __ATOMIC_RELEASE);
         __asm__ volatile("dmb ish" ::: "memory");
         if (__atomic_load_n(&g_par_waiter, __ATOMIC_ACQUIRE) != 0u) {
@@ -4423,17 +4773,26 @@ static void par_helper_loop(int id)
 static void par_helper_0(void) { par_helper_loop(0); }
 static void par_helper_1(void) { par_helper_loop(1); }
 
-static u32 g_par_calls, g_par_disp;                 /* telemetry: parfor calls, of them run on helpers */
+static u32 g_par_calls, g_par_disp, g_par_disp3;   /* telemetry: parfor calls, of them on helpers, on two helpers */
+static u32 g_par_balanced;
 
+/* Slices and helper count: n3_parfor_plan.h. Three threads from 24 rows on (8 rows a slice) when the decode mask
+ * has three cores; two on a two-core mask (exp_dec_cores12). Before §40.2 two helpers needed >= 45 rows. */
 static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
 {
     g_par_calls++;
-    if (!g_par_ok || total_rows < 24) {
+    const u32 nhelp = g_par_ok ? n3_parfor_helpers(total_rows, g_dec_cpus) : 0u;
+    if (nhelp == 0u) {
         fn(0, total_rows, 0, ctx);
         return;
     }
-    u32 nhelp = (total_rows >= 45) ? 2u : 1u;
     g_par_disp++;
+    if (nhelp == 2u) g_par_disp3++;
+    g_par_shared = nhelp == 2u && __atomic_load_n(&g_bb_quad_iq, __ATOMIC_RELAXED);
+    if (g_par_shared) {
+        __atomic_store_n(&g_par_next, 0, __ATOMIC_RELAXED);
+        g_par_balanced++;
+    }
     g_par_rows   = total_rows;
     g_par_active = nhelp;
     g_par_fn     = fn;
@@ -4445,7 +4804,7 @@ static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
         __atomic_store_n(&g_par_kick[i], want[i], __ATOMIC_RELEASE);
         futex_wake(&g_par_kick[i], 1u);
     }
-    fn(0, (nhelp <= 1u) ? (total_rows / 2) : (total_rows / 3), 0, ctx);
+    par_run_rows(total_rows, nhelp, 0u, fn, ctx);
     for (u32 i = 0u; i < nhelp; i++) {
         u32 spin = 0u;
         while (__atomic_load_n(&g_par_done[i], __ATOMIC_ACQUIRE) != want[i]) {
@@ -4526,11 +4885,17 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
 {
     u32 cp_on   = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
     u32 want_fs = (vmode == 1u) ? 7680000u : (cp_on ? 15360000u : 10240000u);
-    int deint   = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
+    /* What the frame looks like changes between two fields: inside one, the decoder would lose its lock. */
+    static int deint, fp16, preset;
+    if (!g_cv_inited || reset_demod || !cvbs_field_open(g_cv)) {
+        deint  = __atomic_load_n(&g_deinterlace, __ATOMIC_RELAXED);
+        fp16   = g_fp16_on && cpu_has_fp16();
+        preset = g_cvbs_preset;
+    }
     cvbs_cfg_t c;
     c.fs         = want_fs;
     c.std        = (g_std_override == 1) ? CVBS_NTSC : (g_std_override == 2) ? CVBS_PAL : CVBS_AUTO;
-    c.mode       = (vmode == 1u) ? CVBS_MODE_MONO : CVBS_MODE_COLOR;
+    c.mode       = (vmode == 1u || __atomic_load_n(&g_bb_mono, __ATOMIC_RELAXED)) ? CVBS_MODE_MONO : CVBS_MODE_COLOR;
     c.deint      = deint < 0 ? 0 : deint > 3 ? 3 : deint;
     c.invert     = g_invert_fm;
     c.ntsc_vsign = g_ntsc_vflip ? 1 : -1;
@@ -4538,20 +4903,28 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
     c.no_tnr     = 0;
     c.sat_pct    = g_sat_pct;
     c.auto_level = g_auto_level;
-    c.preset     = g_renderer_yuv ? g_cvbs_preset : CVBS_PRESET_QUALITY;
+    c.preset     = g_renderer_yuv ? preset : CVBS_PRESET_QUALITY;
     c.channel_filter = cp_on && __atomic_load_n(&g_bb_iq_pref, __ATOMIC_RELAXED);
-    c.fp16       = g_fp16_on && cpu_has_fp16();
+    c.fp16       = fp16;
     /* c is filled field by field (not cleared): the magic tells the decoder the tuning fields below are set. */
     c.ext_magic  = CVBS_CFG_EXT_MAGIC;
-    c.despike    = (u8)(g_despike ? 1 : 0);
+    c.despike    = g_despike;
     c.mono_comb  = (u8)(g_mono_comb ? 1 : 0);
     c.contrast   = (s8)clamp_int(g_contrast, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.brightness = (s8)clamp_int(g_brightness, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.gamma      = (s8)clamp_int(g_gamma, -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
     c.sharpness  = (u8)clamp_int(g_sharpness, 0, CVBS_SHARP_MAX);
-    c.n_strips   = CVBS_STRIPS;   /* 6 and 8 strips were measured and rejected (section 36: RT throttle) */
+    /* PAL: 4 strips; 8 only with the exp_strips8 bench file (§36 W3/W4 rejected 6 / 8 strips on dec_us ~13 ms, measured
+     * while 30- and 40-row strips still ran parfor on two threads: §40.2) */
+    const int fast = g_locked_ntsc && fast_ntsc();
+    c.n_strips   = g_strips8 || (g_rows_ahead && fast) ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;
     c.weak_adapt    = (u8)(g_weak_adapt ? 1 : 0);
-    c.chroma_smooth = (u8)(g_chroma_smooth ? 1 : 0);
+    c.chroma_smooth = g_chroma_smooth;
+    c.rows_done     = fast && __atomic_load_n(&g_tail_overlap, __ATOMIC_RELAXED) ? video_tail_rows : NULL;
+    g_di_par        = fast;
+    c.old_way       = (u8)(g_fix_off & CVBS_OLD_ALL);
+    const u32 on_a55 = __atomic_load_n(&g_fm_on_a55, __ATOMIC_RELAXED);
+    c.sideband      = (u8)(!cp_on ? 0 : g_rf_bw == 5u ? (on_a55 && !g_sideband ? 4 : 0) : g_sideband == 1 ? (on_a55 ? 2 : 1) : g_sideband == 2 && on_a55 ? 3 : 0);
     if (reset_demod || !g_cv_inited || g_cv_fs != want_fs) {
         cvbs_init(g_cv, &c);
         g_cv_inited = 1;
@@ -4669,10 +5042,13 @@ static void demod_worker_main(void)
 
     log_use_ring(&g_log_video);
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
-    set_cpu_affinity(7u); /* Cores 0-2: 3 cores for 3 CVBS threads; Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
-    n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    if (g_old_rt) n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
+    else          n3_rt_budget_start_cap(&rb, now_us(), thread_cpu_us(), N3_RT_DEC_DRAIN_PCT, N3_RT_DEC_FULL_US);
+    rb.id = N3_RT_DEC;
+    u64 p_cpu[N3_RT_IDS] = { 0ULL }, p_cpu_wall = now_us();   /* at the last [perf] line */
 
     for (;;) {
         rt_check(&rb, 30);
@@ -4844,7 +5220,7 @@ static void demod_worker_main(void)
             field_poor = 0;
 
             if (++p_fields >= 128u) {
-                char pb[768], *pp = pb;   /* ~560 B typical */
+                char pb[832], *pp = pb;   /* ~600 B typical, up to ~50 more with n3_iq_dc.h */
                 __atomic_store_n(&g_st_dec_us, (u32)(p_dec_us / p_fields), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_conc_pct, (u32)((u64)p_conc * 100u / ((u64)p_fields * (u64)(rows > 0 ? rows : 1))), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_st_fp16, (u32)(g_fp16_on && cpu_has_fp16()), __ATOMIC_RELAXED);
@@ -4862,6 +5238,8 @@ static void demod_worker_main(void)
                 pp = buf_str(pp, " steps="); pp = buf_u64(pp, (u64)p_steps);
                 pp = buf_str(pp, " par="); pp = buf_u64(pp, (u64)g_par_calls); pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_disp);
                 pp = buf_str(pp, "/"); pp = buf_u64(pp, (u64)g_par_ok);
+                pp = buf_str(pp, " par3="); pp = buf_u64(pp, (u64)g_par_disp3);   /* of them on three threads */
+                pp = buf_str(pp, " bal="); pp = buf_u64(pp, (u64)g_par_balanced);
                 pp = buf_str(pp, " ren_us="); pp = buf_u64(pp, p_ren_us / p_fields);
                 pp = buf_str(pp, " di_us="); pp = buf_u64(pp, g_di_us_acc / p_fields);   /* native rows, per field */
                 pp = buf_str(pp, " arr2buf_us="); pp = buf_u64(pp, p_arr_n ? p_arr_us / p_arr_n : 0ULL);
@@ -4887,6 +5265,17 @@ static void demod_worker_main(void)
                 if (bw5_v2_on()) pp = buf_str(pp, " bw5v2=1");   /* only while the 20 MHz rules v2 are sent */
                 pp = buf_str(pp, " usb_ms="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_bb_usb_ms, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " rtdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED));
+                /* decode thread, helper 1, helper 2, I/Q thread: real time given up (since start), CPU since the last line */
+                pp = buf_str(pp, " rtd=");
+                for (int i = 0; i < N3_RT_IDS; i++) { if (i) *pp++ = ','; pp = buf_u64(pp, (u64)__atomic_load_n(&g_rt_drops_of[i], __ATOMIC_RELAXED)); }
+                pp = buf_str(pp, " cpu%=");
+                for (int i = 0; i < N3_RT_IDS; i++) {
+                    const u64 cpu = __atomic_load_n(&g_rt_cpu_us[i], __ATOMIC_RELAXED);
+                    if (i) *pp++ = ',';
+                    pp = buf_u64(pp, r1 > p_cpu_wall ? (cpu - p_cpu[i]) * 100u / (r1 - p_cpu_wall) : 0ULL);
+                    p_cpu[i] = cpu;
+                }
+                p_cpu_wall = r1;
                 pp = buf_str(pp, " freezes="); pp = buf_u64(pp, (u64)fz.count);
                 pp = buf_str(pp, " freeze_max_ms="); pp = buf_u64(pp, (u64)fz.longest_ms);
                 pp = buf_str(pp, " restarts="); pp = buf_u64(pp, (u64)fz.restarts);
@@ -4900,6 +5289,20 @@ static void demod_worker_main(void)
                 /* I/Q thread: pushes dropped on a full ring (since start), largest backlog since the last line */
                 pp = buf_str(pp, " iqdrop="); pp = buf_u64(pp, (u64)__atomic_load_n(&g_iq_drops, __ATOMIC_RELAXED));
                 pp = buf_str(pp, " iqpk_kb="); pp = buf_u64(pp, (u64)(__atomic_exchange_n(&g_iq_peak, 0u, __ATOMIC_RELAXED) >> 10));
+                /* Gain index and input level now, steps switched off by set-fix-off */
+                pp = buf_str(pp, " gi="); pp = buf_u64(pp, (u64)g_rf_gain_idx);
+                pp = buf_str(pp, " pk="); pp = buf_u64(pp, (u64)cur_pk);
+                pp = buf_str(pp, " fix="); pp = buf_u64(pp, (u64)g_fix_off);
+                /* Where the DC tracking detector may run: in use now, DC steps and step fits since the last line */
+                if (g_iq_dc || (g_rf_bw == 5u && g_bw5_multi)) {
+                    static u32 s_steps, s_fits;
+                    const u32 st = __atomic_load_n(&g_iq_dcs.steps, __ATOMIC_RELAXED);
+                    const u32 ft = __atomic_load_n(&g_iq_dcs.fits, __ATOMIC_RELAXED);
+                    pp = buf_str(pp, " iqdc="); pp = buf_u64(pp, (u64)g_iq_dc_run);
+                    pp = buf_str(pp, " iqdcst="); pp = buf_u64(pp, (u64)(st - s_steps));
+                    pp = buf_str(pp, " iqdcfit="); pp = buf_u64(pp, (u64)(ft - s_fits));
+                    s_steps = st; s_fits = ft;
+                }
                 *pp++ = '\n';
                 log_write(1, pb, (size_t)(pp - pb));
                 p_fields = p_steps = p_late = p_conc = 0u;
@@ -4959,7 +5362,7 @@ static void pipe_drain(void)
 }
 
 /* 0, or -1 when the data did not all reach the file (EIO, ENOSPC, card gone). */
-static int dvr_write_all(int fd, const void *buf, size_t len)
+static int write_all(int fd, const void *buf, size_t len)
 {
     const u8 *p = (const u8 *)buf;
     size_t rem = len;
@@ -4972,297 +5375,6 @@ static int dvr_write_all(int fd, const void *buf, size_t len)
     }
     return 0;
 }
-static int dvr_write_cb(void *ctx, const void *buf, dvr_u32 len)
-{
-    return dvr_write_all((int)(s64)ctx, buf, len);
-}
-
-static u64 dvr_free_mib(const char *path)
-{
-    u64 sf[16];
-    for (int i = 0; i < 16; i++) sf[i] = 0ULL;
-    if (sc6(SYS_statfs, (u64)path, (u64)sf, 0, 0, 0, 0) != 0) return 0ULL;
-    u64 bsize = sf[1];
-    u64 bavail = sf[4];
-    if (bsize == 0ULL || bavail == 0ULL) return 0ULL;
-    return (bsize * bavail) >> 20;
-}
-
-/* A card is its own file system below /mnt/media_rw (a tmpfs). Without one nothing is recorded. */
-static int dvr_sd_mounted(void)
-{
-    u64 card[16] = {0}, parent[16] = {0};
-    return sc6(SYS_statfs, (u64)"/mnt/media_rw/sdcard0", (u64)card, 0, 0, 0, 0) == 0 &&
-           sc6(SYS_statfs, (u64)"/mnt/media_rw", (u64)parent, 0, 0, 0, 0) == 0 && card[0] != parent[0];
-}
-
-#define DVR_MIN_FREE_MIB 256ULL
-static int dvr_open_clip(char path_out[128])
-{
-    static const char root[] = "/mnt/media_rw/sdcard0/DCIM/OpenN3Display";
-    if (!dvr_sd_mounted()) return -1;
-    sys_mkdir("/mnt/media_rw/sdcard0/DCIM", 0775);
-    sys_mkdir(root, 0775);
-    if (dvr_free_mib(root) < DVR_MIN_FREE_MIB + 2ULL) return -1;
-    for (u32 num = 1u; num <= 9999u; num++) {
-        char *p = path_out;
-        p = buf_str(p, root);
-        p = buf_str(p, "/N3_");
-        *p++ = (char)('0' + ((num / 1000u) % 10u));
-        *p++ = (char)('0' + ((num / 100u)  % 10u));
-        *p++ = (char)('0' + ((num / 10u)   % 10u));
-        *p++ = (char)('0' + (num % 10u));
-        p = buf_str(p, ".avi");
-        s64 fd = sys_open(path_out, O_WRONLY | O_CREAT | O_EXCL, 0664);
-        if (fd >= 0) {
-            dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-            dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, 60u, 0u, 0u, 0u);
-            if (dvr_write_all((int)fd, hdr, sizeof(hdr))) {
-                sys_close((int)fd);
-                sys_unlink(path_out); /* header only: nothing recorded yet */
-                return -1;
-            }
-            buf_str(g_dvr_clip_dir, root);
-            return (int)fd;
-        }
-        /* missing or unwritable folder (ENOENT, EACCES, EROFS): no other name will work */
-        if (fd == -2 || fd == -13 || fd == -30) break;
-    }
-    return -1;
-}
-
-/* Header (and on close the idx1) for the grid written so far. 0 or -1. */
-static int dvr_flush_clip(int fd, const dvr_grid_t *g, int write_idx1)
-{
-    if (fd < 0) return 0;
-    u32 nframes = g->nframes < DVR_MAX_FRAMES ? g->nframes : DVR_MAX_FRAMES;
-    int rc = 0;
-    u32 idx1_total = 0u;
-    if (write_idx1 && nframes > 0u) {
-        u32 idx_payload = nframes * 16u;
-        dvr_u8 ih[8];
-        dvr_fourcc(ih, 'i','d','x','1');
-        dvr_le32(ih + 4, idx_payload);
-        sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
-        rc |= dvr_write_all(fd, ih, 8u);
-        for (u32 i = 0u; i < nframes && !rc; i++) {
-            dvr_u8 e[16];
-            dvr_fourcc(e, '0','0','d','c');
-            dvr_le32(e + 4, dvr_idx_flags(&g_dvr_idx[i]));
-            dvr_le32(e + 8, g_dvr_idx[i].offset);
-            dvr_le32(e + 12, g_dvr_idx[i].size);
-            rc |= dvr_write_all(fd, e, 16u);
-        }
-        idx1_total = rc ? 0u : 8u + idx_payload;
-    }
-
-    dvr_u8 hdr[DVR_AVI_HDR_SIZE];
-    dvr_build_avi_header(hdr, CANVAS_W, CANVAS_H, g->fps ? g->fps : 60u, nframes, g->movi_bytes, idx1_total);
-    sys_lseek(fd, 0, SEEK_SET);
-    rc |= dvr_write_all(fd, hdr, sizeof(hdr));
-    sys_lseek(fd, (s64)(DVR_AVI_HDR_SIZE + g->movi_bytes), SEEK_SET);
-    return rc;
-}
-
-static inline u32 dvr_mix_argb(u32 a, u32 b, int w)
-{
-    int r0 = (int)((a >> 16) & 0xffu), r1 = (int)((b >> 16) & 0xffu);
-    int g0 = (int)((a >> 8)  & 0xffu), g1 = (int)((b >> 8)  & 0xffu);
-    int b0 = (int)(a & 0xffu),         b1 = (int)(b & 0xffu);
-    int r = r0 + (((r1 - r0) * w) >> 8);
-    int g = g0 + (((g1 - g0) * w) >> 8);
-    int bl = b0 + (((b1 - b0) * w) >> 8);
-    return 0xff000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)bl;
-}
-
-static inline u32 dvr_yuv_argb(int y, int cb, int cr)
-{
-    int yy = (y - 16) * 298, u = cb - 128, v = cr - 128;
-    int r = (yy + 459 * v + 128) >> 8;
-    int g = (yy - 55 * u - 136 * v + 128) >> 8;
-    int b = (yy + 541 * u + 128) >> 8;
-    if (r < 0) r = 0; else if (r > 255) r = 255;
-    if (g < 0) g = 0; else if (g > 255) g = 255;
-    if (b < 0) b = 0; else if (b > 255) b = 255;
-    return 0xff000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
-}
-
-static void dvr_compose_canvas(const u8 *raw, const dvr_job_t *j, u32 *dst)
-{
-    const int rows = (int)j->rows;
-    const int is_yuv = (j->src_fmt & SHM3_FMT_YUV) ? 1 : 0;
-    const int is_fld = (j->src_fmt & SHM3_FMT_FIELD) ? 1 : 0;
-    const int par    = (j->src_fmt & SHM3_FMT_PARITY) ? 1 : 0;
-    const int ow     = j->aspect_16_9 ? (int)CANVAS_W : 480;
-    const int ox     = ((int)CANVAS_W - ow) / 2;
-    const int hmax   = rows - 1;
-    int x0[CANVAS_W], wx[CANVAS_W];
-
-    for (int x = 0; x < ow; x++) {
-        int fx_q8 = j->aspect_16_9 ? (x << 8) : (((2 * x + 1) * (int)CVBS_W * 128) / ow - 128);
-        if (fx_q8 < 0) fx_q8 = 0;
-        int ix = fx_q8 >> 8;
-        int fw = fx_q8 & 255;
-        if (ix >= (int)CVBS_W - 1) { ix = (int)CVBS_W - 2; fw = 255; }
-        x0[x] = ix;
-        wx[x] = fw;
-    }
-
-    for (int y = 0; y < (int)CANVAS_H; y++) {
-        u32 *o = dst + y * (int)CANVAS_W;
-        for (int x = 0; x < ox; x++) o[x] = 0xff000000u;
-        for (int x = ox + ow; x < (int)CANVAS_W; x++) o[x] = 0xff000000u;
-
-        int fy_q8 = is_fld ? ((((2 * y + 1) * (2 * rows) * 128) / (int)CANVAS_H - 128 - (par << 8)) >> 1)
-                           : (((2 * y + 1) * rows * 128) / (int)CANVAS_H - 128);
-        int iy = fy_q8 >> 8;
-        int wy = fy_q8 & 255;
-        if (fy_q8 < 0) { iy = 0; wy = 0; }
-        else if (iy >= hmax) { iy = hmax; wy = 0; }
-        int iy1 = (iy < hmax) ? (iy + 1) : iy;
-
-        if (is_yuv) {
-            const u8 *A = raw + (size_t)iy * (SHM3_MAX_W * 2u);
-            const u8 *B = raw + (size_t)iy1 * (SHM3_MAX_W * 2u);
-            for (int i = 0; i < ow; i++) {
-                int ix = x0[i], w = wx[i], c = (int)CVBS_W + (ix >> 1);
-                int ya = A[ix] + (((A[ix + 1] - A[ix]) * w) >> 8);
-                int yb = B[ix] + (((B[ix + 1] - B[ix]) * w) >> 8);
-                int yv = ya + (((yb - ya) * wy) >> 8);
-                o[ox + i] = dvr_yuv_argb(yv, (A[c] + B[c] + 1) >> 1,
-                                         (A[c + (int)(CVBS_W / 2u)] + B[c + (int)(CVBS_W / 2u)] + 1) >> 1);
-            }
-        } else {
-            const u32 *A = (const u32 *)(raw + (size_t)iy * (SHM3_MAX_W * 4u));
-            const u32 *B = (const u32 *)(raw + (size_t)iy1 * (SHM3_MAX_W * 4u));
-            if (j->aspect_16_9 && rows == (int)CANVAS_H && wy == 0) {
-                for (int i = 0; i < (int)CANVAS_W; i++) o[i] = A[i];
-            } else {
-                for (int i = 0; i < ow; i++) {
-                    int ix = x0[i], w = wx[i];
-                    u32 pa = (w == 0) ? A[ix] : dvr_mix_argb(A[ix], A[ix + 1], w);
-                    u32 pb = (w == 0) ? B[ix] : dvr_mix_argb(B[ix], B[ix + 1], w);
-                    o[ox + i] = (wy == 0) ? pa : dvr_mix_argb(pa, pb, wy);
-                }
-            }
-        }
-    }
-    draw_osd_640(dst, j->cvbs_ok, j->band_lbl, j->ch_num, j->freq_mhz,
-                 j->sig_db, j->ant_sel, j->show_banner, j->rec_pill, j->dvr_sec);
-}
-
-static void dvr_log_clip(const char *what, const char *path, const dvr_grid_t *g)
-{
-    char m[220], *mp = m;
-    mp = buf_str(mp, what);
-    mp = buf_str(mp, path);
-    mp = buf_str(mp, " frames="); mp = buf_u64(mp, g->nframes);
-    mp = buf_str(mp, " placeholders="); mp = buf_u64(mp, g->placeholders);
-    mp = buf_str(mp, " dropped="); mp = buf_u64(mp, g->dropped);
-    mp = buf_str(mp, " fps="); mp = buf_u64(mp, g->fps);
-    *mp++ = '\n';
-    log_write(1, m, (size_t)(mp - m));
-}
-
-static void dvr_worker_main(void)
-{
-    set_cpu_affinity(0x0eu); /* Cores 1-3: never compete with USB3 bulk reaper on Core 0 */
-    sc6(SYS_setpriority, 0, 0, (u64)(s64)10, 0, 0, 0); /* pure background CFS: never preempt disp/demod */
-    int dfd = -1;
-    dvr_grid_t grid;
-    char clip_path[128];
-    clip_path[0] = 0;
-    for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
-
-    for (;;) {
-        int want = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE);
-        if (want && dfd < 0) {
-            dfd = dvr_open_clip(clip_path);
-            if (dfd >= 0) {
-                for (u32 i = 0; i < sizeof grid; i++) ((u8 *)&grid)[i] = 0;
-                if (!__atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE))
-                    g_dvr_start_us = now_us(); /* a rollover keeps the session clock */
-                g_dvr_frames = 0u;
-                buf_str(g_dvr_clip_path, clip_path);
-                __atomic_store_n(&g_dvr_rd, __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_recording, 1, __ATOMIC_RELEASE);
-                char m[180], *mp = m;
-                mp = buf_str(mp, "[dvr] recording started: ");
-                mp = buf_str(mp, clip_path); *mp++ = '\n';
-                log_write(1, m, (size_t)(mp - m));
-            } else {
-                __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-                err_str("[dvr] failed to open recording clip\n");
-            }
-        } else if (!want && dfd >= 0) {
-            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            sys_close(dfd);
-            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            dfd = -1;
-            dvr_log_clip("[dvr] recording saved: ", clip_path, &grid);
-        }
-
-        if (dfd < 0) {
-            sleep_ms(50);
-            continue;
-        }
-
-        /* Allow for a maximum JPEG, the complete idx1, and block rounding. */
-        if (dvr_free_mib(g_dvr_clip_dir) < DVR_MIN_FREE_MIB + 2ULL) {
-            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-            err_str("[dvr] storage reserve reached; finalizing clip\n");
-            continue;
-        }
-        u32 rd = __atomic_load_n(&g_dvr_rd, __ATOMIC_RELAXED);
-        u32 wr = __atomic_load_n(&g_dvr_wr, __ATOMIC_ACQUIRE);
-        if (rd == wr) {
-            sleep_ms(5);
-            continue;
-        }
-
-        u32 slot_idx = rd & 1u;
-        const dvr_job_t *job = &g_dvr_jobs[slot_idx];
-        u64 ts = job->ts_us;
-        u32 fps = dvr_grid_fps(job->rows, (job->src_fmt & SHM3_FMT_FIELD) ? 1 : 0);
-        dvr_compose_canvas(g_dvr_raw[slot_idx], job, g_dvr_canvas);
-        __atomic_store_n(&g_dvr_rd, rd + 1u, __ATOMIC_RELEASE);
-        int gap = dvr_grid_place(&grid, fps, ts);
-        if (gap < 0) continue; /* its grid slot is already filled */
-        dvr_u32 jsz = dvr_encode_jpeg_argb(g_dvr_canvas, CANVAS_W, CANVAS_H,
-                                           g_dvr_jpg, DVR_JPEG_CAP);
-        if (jsz == 0u) continue;
-        int werr = 0;
-        for (int i = 0; i < gap && !werr && grid.nframes + 1u < DVR_MAX_FRAMES; i++)
-            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, NULL, 0u, dvr_write_cb, (void *)(s64)dfd);
-        if (!werr)
-            werr = dvr_avi_put(&grid, g_dvr_idx, DVR_MAX_FRAMES, g_dvr_jpg, jsz, dvr_write_cb, (void *)(s64)dfd);
-        g_dvr_frames = grid.nframes;
-        if (!werr && (grid.nframes % 60u) < (u32)gap + 1u)
-            werr = dvr_flush_clip(dfd, &grid, 0); /* header checkpoint about once a second */
-        if (werr) {
-            /* Keep what is on the card: best-effort header/idx1, never unlink. */
-            (void)dvr_flush_clip(dfd, &grid, 1);
-            sys_close(dfd);
-            dfd = -1;
-            __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_dvr_recording, 0, __ATOMIC_RELEASE);
-            dvr_log_clip("[dvr] write error; recording stopped, clip kept: ", clip_path, &grid);
-            continue;
-        }
-        if (grid.nframes >= DVR_MAX_FRAMES || grid.movi_bytes >= (1u << 30)) {
-            /* Roll over to the next clip at 15 min or 1 GiB (u32 AVI offsets, FAT32);
-             * g_dvr_want stays set, so the next loop opens N3_<n+1>.avi. */
-            if (dvr_flush_clip(dfd, &grid, 1)) __atomic_store_n(&g_dvr_error, 1, __ATOMIC_RELEASE);
-            sys_close(dfd);
-            dfd = -1;
-            dvr_log_clip("[dvr] clip full; continuing in a new file: ", clip_path, &grid);
-        }
-    }
-}
-
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
@@ -5309,6 +5421,24 @@ int c_main(int argc, char **argv)
     g_chroma_smooth = path_exists(PATH_EXP_CHROMA_SMOOTH) ? 1 : 0;
     if (!g_weak_adapt) out_str("[sdr] " PATH_NO_WEAK_ADAPT ": noise-adaptive deinterlace / grain / comb thresholds off\n");
     if (g_chroma_smooth) out_str("[sdr] " PATH_EXP_CHROMA_SMOOTH ": vertical chroma smoothing and coring on\n");
+    /* Bench opt-ins (before the decode threads start: they read g_dec_cpus once). */
+    g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;
+    g_tail_overlap = path_exists(PATH_NO_TAIL_OVERLAP) ? 0u : 1u;
+    if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
+    g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
+    g_rows_ahead = path_exists(PATH_NO_ROWS_AHEAD) ? 0 : 1;
+    if (g_rows_ahead) out_str("[sdr] rows ahead of the scan: 8 decoder strips per NTSC field\n");
+    g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
+    n3_iqdc_init(&g_iq_dcs);
+    g_iq_dc_ok = cpu_has_fp16();
+    g_iq_dc = g_iq_dc_ok && !path_exists(PATH_NO_IQ_DC);
+    g_no_ant_iq = path_exists(PATH_NO_ANT_IQ) ? 1 : 0;
+    if (g_no_ant_iq) out_str("[sdr] " PATH_NO_ANT_IQ ": DUAL, AUTO and single antennas on the CP detector\n");
+    if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
+    if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
+                                     : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
+    if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
+    if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };
@@ -5395,6 +5525,8 @@ int c_main(int argc, char **argv)
     shm_share_start();
     lock_hot_memory();
     log_use_ring(&g_log_usb);   /* in use once aux_worker_main runs (g_aux_ok) */
+    g_iq_lift = g_iq_dc && path_exists(PATH_EXP_IQ_LIFT);
+    if (g_iq_lift) out_str("[sdr] " PATH_EXP_IQ_LIFT ": weak sync tips lifted\n");
     int p0_ok = (spawn_worker_thread(par_helper_0, g_par_stack[0] + sizeof(g_par_stack[0]), CLONE_THREAD_FLAGS) > 0);
     int p1_ok = (spawn_worker_thread(par_helper_1, g_par_stack[1] + sizeof(g_par_stack[1]), CLONE_THREAD_FLAGS) > 0);
     g_par_ok = (p0_ok && p1_ok) ? 1 : 0;
@@ -5402,7 +5534,6 @@ int c_main(int argc, char **argv)
     if (!worker_ok) err_str("s2_sdr_daemon: decode worker thread failed to start, analog shows static only\n");
     g_iq_thread_ok = (spawn_worker_thread(iq_demod_main, g_iq_stack + sizeof(g_iq_stack), CLONE_THREAD_FLAGS) > 0);
     if (!g_iq_thread_ok) err_str("s2_sdr_daemon: I/Q demod thread failed to start, I/Q is demodulated on the USB thread\n");
-    g_dvr_thread_ok = (spawn_worker_thread(dvr_worker_main, g_dvr_stack + sizeof(g_dvr_stack), CLONE_THREAD_FLAGS) > 0);
     __atomic_store_n(&g_aux_ok,
                      spawn_worker_thread(aux_worker_main, g_aux_stack + sizeof(g_aux_stack), CLONE_THREAD_FLAGS) > 0,
                      __ATOMIC_RELEASE);
@@ -5438,9 +5569,9 @@ int c_main(int argc, char **argv)
                             (u32)g_video_mode, (u32)g_locked_ntsc, 0u };
             s64 dfd = sys_open(PATH_BBDUMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (dfd >= 0) {
-                dvr_write_all((int)dfd, hdr, sizeof(hdr));
-                dvr_write_all((int)dfd, g_dump_ev, (size_t)g_dump_nev * 24u);
-                dvr_write_all((int)dfd, g_dump_buf, (size_t)g_dump_len);
+                write_all((int)dfd, hdr, sizeof(hdr));
+                write_all((int)dfd, g_dump_ev, (size_t)g_dump_nev * 24u);
+                write_all((int)dfd, g_dump_buf, (size_t)g_dump_len);
                 sys_close((int)dfd);
             }
             sys_munmap(g_dump_buf, (size_t)g_dump_cap);
@@ -5512,6 +5643,7 @@ int c_main(int argc, char **argv)
                                 /* Already analog (menu apply re-sends this line): SET_BW stops the
                                  * warm DMA on the M7, a sample gap the worker is never told about. */
                                 if (fresh) {
+                                    if (g_bw_pick_due) pick_startup_bw();   /* the setup before this one failed */
                                     g_start_trace = 1;
                                     start_trace(fd, "radio online");
                                     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);
@@ -5524,6 +5656,7 @@ int c_main(int argc, char **argv)
                                     u32 cur_nf = mhz_to_nf(cur_freq);
                                     u32 sres[8] = {0};
                                     u32 cur_rms = 0;
+                                    bw5_tune_before_scan(fd, cur_nf);
                                     if (cur_nf && s2_cmd(fd, CMD_SCAN_CH, cur_nf, 0x0003c000u, 0, 0,
                                                          &rsp, sres, sizeof(sres), 2500) == 0) {
                                         cur_rms = sres[4] > sres[6] ? sres[4] : sres[6];
@@ -5557,6 +5690,7 @@ int c_main(int argc, char **argv)
                                             last_recov_us = 0ULL;
                                         }
                                         g_dual_fallback = g_dual_crashed;
+                                        g_ant_iq_off = 0;
                                         if (g_rf_gain_mode != 0 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
                                             reapply_rf_gain(fd);
                                         }
@@ -5608,9 +5742,6 @@ int c_main(int argc, char **argv)
                                 write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                             }
                         } else if (starts_with(line, "set-mode digital")) {
-                            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
-                            for (int dw = 0; dw < 30 && __atomic_load_n(&g_dvr_recording, __ATOMIC_ACQUIRE); dw++)
-                                sleep_ms(20);
                             int was_active = (cur_mode != 0 || g_rf_hooked != 0);
                             cur_mode = 0;
                             start_wait = 0;
@@ -5633,11 +5764,14 @@ int c_main(int argc, char **argv)
                             write_analog_status(0, -110, frames, (u32)((now_us() - t_start) / 1000000ULL));
                         } else if (starts_with(line, "search ")) {
                             if (ensure_analog_rf(&fd) == 0) {
+                                /* A search can be the way into Analog: it needs the bandwidth of a start. */
+                                if (cur_mode != 1 || g_bw_pick_due) pick_startup_bw();
                                 pipe_drain();
                                 if (g_rf_gain_mode == 0 && g_rf_gain_idx != 12) {
                                     /* full sensitivity during band scan; by command, a scan sends no stream requests */
                                     apply_rf_gain_idx_ex(fd, 12, g_gain_v2);
                                 }
+                                bw5_tune_before_scan(fd, mhz_to_nf(cur_freq));
                                 int do_all = starts_with(line + 7, "all");
                                 u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
                                 run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
@@ -5656,7 +5790,6 @@ int c_main(int argc, char **argv)
                                     sys_close((int)ffd);
                                 }
                                 if (want_digital) {
-                                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                                     cur_mode = 0;
                                     start_wait = 0;
                                     last_tuned_nf = 0u;
@@ -5685,6 +5818,7 @@ int c_main(int argc, char **argv)
                                     dup_fix_tries = 0u;
                                     site5_reclock = 0;
                                     g_dual_fallback = g_dual_crashed;
+                                    g_ant_iq_off = 0;
                                     pipe_pending_reset = 1;
                                     g_ant_probe_idx = 0u;
                                     g_ant_probe_rem = (ant_in_use(cur_ant) == 0u) ? 1u : 0u;
@@ -5712,12 +5846,14 @@ int c_main(int argc, char **argv)
                             if (cur_ant != prev_ant) {
                                 g_dual_fallback = 0;
                                 g_dual_crashed = 0;
+                                g_ant_iq_off = 0;
                                 if (cur_ant == 0u) {
                                     g_ant_probe_idx = 0u;
                                     g_ant_probe_rem = 1u;
                                 }
                             }
-                            if (cur_ant == ANT_QUAD) {   /* asked for QUAD: check its path modes again */
+                            /* asked for QUAD (at 20 MHz DUAL too): check its path modes again */
+                            if (cur_ant == ANT_QUAD || (cur_ant == ANT_DUAL && g_rf_bw == 5u)) {
                                 g_quad_pa_fallback = 0;
                                 g_quad_pa_checked = 0;
                             }
@@ -5733,6 +5869,11 @@ int c_main(int argc, char **argv)
                                     fd = -1;
                                     g_usb_2k_framing = 0;
                                 }
+                            }
+                            if (g_rf_bw == 5u && cur_ant != prev_ant) g_bw5_say = 1;
+                            if (g_rf_bw == 5u && cur_ant != prev_ant && cur_ant >= ANT_DUAL && ant_in_use(cur_ant) == 0u) {
+                                g_ant_probe_idx = 0u;    /* DUAL or QUAD that runs on one antenna: find the better one */
+                                g_ant_probe_rem = 1u;
                             }
                         } else if (starts_with(line, "set-gain ")) {
                             int gidx = -1;
@@ -5867,6 +6008,8 @@ int c_main(int argc, char **argv)
                             g_dcfit = (parse_dec(line + 10) != 0) ? 1u : 0u;   /* next stream request */
                         } else if (starts_with(line, "set-bw5-v2 ")) {
                             g_bw5_v2 = (parse_dec(line + 11) != 0) ? 1u : 0u;  /* next stream request, 20 MHz only */
+                        } else if (starts_with(line, "set-tail-overlap ")) {
+                            __atomic_store_n(&g_tail_overlap, parse_dec(line + 17) != 0 ? 1u : 0u, __ATOMIC_RELAXED);
                         } else if (starts_with(line, "set-pa-prearm ")) {
                             g_pa_prearm = (parse_dec(line + 14) != 0) ? 1u : 0u;  /* next first tune, DUAL 10 MHz only */
                         } else if (starts_with(line, "set-ntsc-vflip ")) {
@@ -5890,6 +6033,19 @@ int c_main(int argc, char **argv)
                             g_weak_adapt = parse_dec(line + 15) ? 1 : 0;
                         } else if (starts_with(line, "set-chroma-smooth ")) {
                             g_chroma_smooth = parse_dec(line + 18) ? 1 : 0;
+                        } else if (starts_with(line, "set-sideband ")) {
+                            g_sideband = clamp_int(parse_dec(line + 13), 0, 2);
+                        } else if (starts_with(line, "set-fix-off ")) {
+                            const u32 fix_was = g_fix_off;
+                            g_fix_off = (u32)clamp_int(parse_dec(line + 12), 0, 31);
+                            if (((fix_was ^ g_fix_off) & FIX_OFF_GAIN) && g_rf_gain_mode == 0 && cur_mode == 1 && fd >= 0) {
+                                apply_rf_gain_idx(fd, FIX_OFF_GAIN_START);
+                                n3_agc_reset_streaks(&g_agc);
+                            }
+                            char fb[64], *fp = buf_str(fb, "[sdr] fixes off mask=");
+                            fp = buf_u64(fp, g_fix_off);
+                            fp = buf_str(fp, "\n");
+                            out_str(fb);
                         } else if (starts_with(line, "set-contrast ")) {
                             g_contrast = clamp_int(parse_dec(line + 13), -CVBS_ADJ_MAX, CVBS_ADJ_MAX);
                         } else if (starts_with(line, "set-brightness ")) {
@@ -5906,23 +6062,13 @@ int c_main(int argc, char **argv)
                             /* Startup only: a live bw change stalls the L1C 0xc001 consumer about once
                              * in 3-5 switches (AR section 20.3). This picks the next Analog start. */
                             g_bw_next = (parse_dec(line + 7) == 5) ? 5u : 4u;
+                            if (g_bw_next == 5u && g_rf_bw != 5u) {   /* picked again: the next start tries it again */
+                                g_bw5_refused = 0;
+                                g_bw_note = g_rf_hooked && !bw5_hook_ok() ? "no_hook" : "ok";
+                            }
                             out_str(g_bw_next == 4u
                                     ? "[sdr] set-bw: 10 MHz from the next Analog start\n"
                                     : "[sdr] set-bw: 20 MHz from the next Analog start, if the radio hooks have it\n");
-                        } else if (starts_with(line, "record-toggle")) {
-                            int nw = __atomic_load_n(&g_dvr_want, __ATOMIC_ACQUIRE) ? 0 : 1;
-                            if (nw && cur_mode != 1) nw = 0; /* only record active analog feed */
-                            if (nw) __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
-                            __atomic_store_n(&g_dvr_want, nw, __ATOMIC_RELEASE);
-                            write_analog_status(cur_mode && cur_dbm > -80, cur_dbm, frames,
-                                                (u32)((now_us() - t_start) / 1000000ULL));
-                        } else if (starts_with(line, "record-start")) {
-                            if (cur_mode == 1) {
-                                __atomic_store_n(&g_dvr_error, 0, __ATOMIC_RELEASE);
-                                __atomic_store_n(&g_dvr_want, 1, __ATOMIC_RELEASE);
-                            }
-                        } else if (starts_with(line, "record-stop")) {
-                            __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                         } else if (starts_with(line, "bbdump ")) {
                             u64 mib = (u64)parse_dec(line + 7);
                             if (!g_dump_buf && mib >= 1u && mib <= 64u) {
@@ -5981,7 +6127,7 @@ int c_main(int argc, char **argv)
                                 if (mc > 2048u) mc = 2048u;
                                 if (s2_cmd(fd, CMD_R32, maddr + mdone, mc / 4u, 0, 0, &rsp, g_iq_buf, 2048u, 2000) != 0 ||
                                     rsp.len != mc) break;
-                                dvr_write_all((int)mfd, g_iq_buf, mc);
+                                write_all((int)mfd, g_iq_buf, mc);
                                 mdone += mc;
                             }
                             if (mfd >= 0) sys_close((int)mfd);
@@ -6048,13 +6194,14 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_poll_max_us, poll_us, __ATOMIC_RELAXED);
             int is_probe = 0;
             u32 asel;
-            /* once a tune, before the first QUAD (FM_FLG_IQ_OUT) request: chains in different path modes -> DUAL */
-            if (!g_quad_pa_checked && ant_in_use(cur_ant) == ANT_QUAD) quad_path_mode_check(fd);
+            bw5_path_check(fd, cur_ant);
+            /* once a tune, before the first request on QUAD's path: chains in different path modes -> DUAL */
+            if (!g_quad_pa_checked && (ant_in_use(cur_ant) == ANT_QUAD || ant_iq_on())) quad_path_mode_check(fd);
             const u32 sel_ant = ant_in_use(cur_ant);
             if (sel_ant >= 1u && sel_ant <= 4u) {
                 asel = sel_ant - 1u; /* 1=ANT2(0), 2=ANT3(1), 3=RX0(2), 4=RX1(3) */
-            } else if (sel_ant == ANT_QUAD) {
-                asel = 0x0fu;        /* QUAD MRC RX0+RX1+ANT2+ANT3 (0x0f i8x4!) */
+            } else if (sel_ant == ANT_QUAD || (sel_ant == ANT_DUAL && g_rf_bw == 5u)) {
+                asel = 0x0fu;        /* QUAD MRC RX0+RX1+ANT2+ANT3 (0x0f i8x4!); at 20 MHz DUAL too, RX0/RX1 empty */
             } else if (sel_ant >= 5u) {
                 asel = 4u;           /* DUAL MRC ANT2+ANT3 (0x0c, 100% clean continuous 8 B/samp MRC!) */
             } else if (sel_ant == 0u && g_ant_probe_rem > 0u &&
@@ -6065,7 +6212,12 @@ int c_main(int argc, char **argv)
             } else {
                 asel = g_auto_ant_idx & 3u;
             }
-            int cur_vmode = g_video_mode;
+            const u32 chain_id = (sel_ant == ANT_DUAL) ? 4u : asel;   /* ant_chain_name(): DUAL at 20 MHz is mask 0x0f too */
+            const u32 drop = !is_probe && ant_iq_on() ? ant_drop_mask(chain_id) : 0u;
+            if (drop) asel = 0x0fu;
+            /* The 2:1 decimator of fast mode does not exist at 20 MHz (the hook refuses it): full rate there, and the
+             * decoder leaves the colour out (g_bb_mono). */
+            int cur_vmode = (g_rf_bw == 5u) ? 0 : g_video_mode;
             u32 cp_on = __atomic_load_n(&g_cp_ready, __ATOMIC_ACQUIRE);
             u32 probe_bytes = cp_on ? (g_locked_ntsc ? FM_FIELD_NTSC_B : FM_FIELD_PAL_B)
                                     : (g_locked_ntsc ? FM_FIELD_NTSC_10M_B : FM_FIELD_PAL_10M_B);
@@ -6088,17 +6240,20 @@ int c_main(int argc, char **argv)
             if (!is_probe && g_gapfill) fm_flags |= FM_FLAG_GAP_FILL;
             if (!is_probe && cp_on && dcfit_on()) fm_flags |= FM_FLAG_DC_FIT;
             if (g_bigreq)               fm_flags |= FM_FLAG_BIGREQ;
-            if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && sel_ant == ANT_QUAD))) fm_flags |= FM_FLAG_BW5_V2;
-            /* I/Q out, demodulated here (n3_iq_demod.h): 10 MHz QUAD as coherent 4-antenna MRC, and 20 MHz on one
-             * antenna (ant_in_use() never gives QUAD or DUAL there) pair-averaged 30.72 -> 15.36 MSPS by the CP,
+            if (cp_on && (bw5_v2_on() || (g_bw5_v2 && (g_hook_caps & ODJI_CAP_BW5_V2) && (sel_ant == ANT_QUAD || drop)))) fm_flags |= FM_FLAG_BW5_V2;
+            /* I/Q out, demodulated here (n3_iq_demod.h): 10 MHz QUAD as coherent 4-antenna MRC, fewer antennas the same
+             * way with the other chains left out (drop), and 20 MHz on one
+             * antenna or as coherent MRC of 2 or 4 (bw5_ant) pair-averaged 30.72 -> 15.36 MSPS by the CP,
              * which replaces lag-2 FM and gets the 6 MHz IF LPF. Twice the USB bytes for the same FM bytes in the
              * ring (30.72 MB/s). 20 MHz needs ODJI_CAP_IQ_PAIR too: a hook with bit 6 alone refuses one antenna as
              * I/Q, which would send every 20 MHz start back to 10 MHz. no_iq_mrc masks bit 6: QUAD on the CP FM
-             * detector, 20 MHz back to lag-2. */
+             * detector, 20 MHz on the FM detector of an older hook (bw5_hook_ok). */
             if (!is_probe && cp_on && cur_vmode != 1 &&
-                (sel_ant == ANT_QUAD || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&
+                (sel_ant == ANT_QUAD || drop || (g_rf_bw == 5u && (g_hook_caps & ODJI_CAP_IQ_PAIR))) &&
                 (g_hook_caps & ODJI_CAP_IQ_MRC))
-                fm_flags |= FM_FLG_IQ_OUT;
+                fm_flags |= FM_FLG_IQ_OUT | (drop << FM_FLG_DROP_SHIFT);
+            if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;
+            if (!is_probe) __atomic_store_n(&g_fm_on_a55, (fm_flags & FM_FLG_IQ_OUT) ? 1u : 0u, __ATOMIC_RELAXED);
             const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;
             if (is_probe && now_us() < g_div_stale_until_us) {
                 g_ant_probe_rem = 0u; /* frozen-scan cooldown: don't burn worker on stale probes */
@@ -6214,7 +6369,7 @@ int c_main(int argc, char **argv)
 
                 /* Continuous streaming epoch into g_bb_ring (4 fields, ~82 ms PAL / ~69 ms NTSC);
                  * the next one is pipelined behind it (see g_spec_req). */
-                static u32 s_last_stream_asel  = 0xffffffffu;
+                static u32 s_last_stream_chain = 0xffffffffu;   /* the antennas, also where the mask is the same */
                 static int s_last_stream_vmode = -1;
                 /* Publish the parameters first: the epoch signal wakes the worker, which would
                  * otherwise decode one window with the old vmode / sample rate. */
@@ -6222,10 +6377,13 @@ int c_main(int argc, char **argv)
                 __atomic_store_n(&g_bb_band,  cur_band,        __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ch,    cur_ch,          __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_ant,   sel_ant,         __ATOMIC_RELAXED);
-                __atomic_store_n(&g_bb_chain, asel,            __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_quad_iq, asel == 0x0fu && (fm_flags & FM_FLG_IQ_OUT), __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_chain, chain_id,        __ATOMIC_RELAXED);
+                __atomic_store_n(&g_st_run, chain_id + 1u,     __ATOMIC_RELAXED);
+                __atomic_store_n(&g_bb_mono, (u32)(g_rf_bw == 5u && g_video_mode == 1), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_bb_vmode, (u32)cur_vmode,  __ATOMIC_RELEASE);
-                if (pipe_pending_reset || asel != s_last_stream_asel || cur_vmode != s_last_stream_vmode) {
-                    s_last_stream_asel  = asel;
+                if (pipe_pending_reset || (chain_id | asel << 8) != s_last_stream_chain || cur_vmode != s_last_stream_vmode) {
+                    s_last_stream_chain = chain_id | asel << 8;
                     s_last_stream_vmode = cur_vmode;
                     bb_signal_epoch(pipe_pending_reset);
                     pipe_pending_reset = 0;
@@ -6240,10 +6398,19 @@ int c_main(int argc, char **argv)
                     dead_streak = 0u;
                     site5_reclock = 0;
                     quad_rate_tries = 0u;
+                    /* It streams without the reset that was asked for: forget the request, or the next one would
+                     * find the wait already over and end the session at once. */
+                    if (g_guard_reset_us && now_us() - g_guard_reset_us > GUARD_RESET_WAIT_US) g_guard_reset_us = 0ULL;
+                    if (g_bw5_tries && now_us() - g_bw5_refused_us >= BW5_GOOD_US) g_bw5_tries = 0u;
+                    g_bw5_drop = 0;            /* and so does 20 MHz, after a new channel while the reset was awaited */
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
                     u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
 
+                    if (g_bw5_say && g_rf_bw == 5u) {
+                        g_bw5_say = 0;
+                        bw5_log_start(fd, sel_ant, (__atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED) >> 9) & 1u);
+                    }
                     /* Live dup=1 self-heal: if DUAL 2+3 (0x0c) ever lands in 16 B/sample duplicated
                      * beats (dup=1), execute one clean bw=5->4 re-clock to restore 8 B/sample (dup=0, ovr=0)! */
                     u32 cur_dup = (__atomic_load_n(&g_bb_tx_diag, __ATOMIC_RELAXED) >> 9) & 1u;
@@ -6288,6 +6455,8 @@ int c_main(int argc, char **argv)
                     ) {
                         u64 agc_now_us = now_us();
                         int agc_locked = n3_agc_locked(__atomic_load_n(&g_last_good_us, __ATOMIC_RELAXED), agc_now_us);
+                        g_agc.old_rules = (g_fix_off & FIX_OFF_GAIN) != 0u;
+                        g_agc.int8 = !g_agc.old_rules && g_gain_v2 && asel == 0x0fu; /* 8-bit samples, whatever antennas are combined: rest higher */
                         s32 agc_idx = n3_agc_step(&g_agc, agc_now_us, cur_pk_iq, g_rf_gain_idx, agc_locked);
                         if (agc_idx != g_rf_gain_idx) {
                             apply_rf_gain_idx(fd, agc_idx);
@@ -6320,44 +6489,78 @@ int c_main(int argc, char **argv)
                      * chain ran clean. Come back on the best single antenna instead of looping. */
                     /* Latch DUAL off only when the radio actually dropped off USB (site 13 =
                      * POLLHUP), not on every stream error (audit P0-7). */
-                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u && g_rf_bw != 5u) {
+                    if (cur_ant >= 5u && !g_dual_fallback && g_stream_err_site == 13u && ant_in_use(cur_ant) >= ANT_DUAL) {
                         g_dual_fallback = 1;
                         g_dual_crashed = 1;
                         g_ant_probe_idx = 0u;
                         g_ant_probe_rem = 1u;
                         out_str("[sdr] DUAL lost the radio -> best single antenna until antenna/mode change\n");
                     }
+                    if (drop && cur_ant < ANT_DUAL && g_stream_err_site == 13u) {
+                        g_ant_iq_off = 1;
+                        out_str("[sdr] the radio left USB -> this antenna setting on the CP detector until a new channel or antenna\n");
+                    }
                     int site5 = (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000005u);
                     int q_frozen = (site5 && !site5_reclock) ? l1c_c001_queue_frozen(fd) : 0;
-                    const int quad_rate = quad_rate_action(g_stream_err_site, g_stream_err_rc, sel_ant, g_rf_bw,
+                    /* A refused ring is QUAD's ring for every setting on its path: retuned in place like QUAD's, then
+                     * the setting goes back to its own path (10 MHz: g_ant_iq_off, 20 MHz: g_dual_fallback). */
+                    const u32 ring_ant = drop ? ANT_QUAD : sel_ant;
+                    const int quad_rate = quad_rate_action(g_stream_err_site, g_stream_err_rc, ring_ant, g_rf_bw,
                                                            quad_rate_tries);
-                    if (g_stream_err_site == 5u && (u32)g_stream_err_rc == 0xe0000006u && g_rf_bw == 5u) {
-                        /* The hook measured a ring rate at bw=5 that it cannot decode and did not start.
-                         * Back to 10 MHz through a full radio reset, not a live bandwidth switch. */
-                        out_str("[sdr] 20 MHz: ring rate not decodable -> Sparrow2 reset, back to 10 MHz\n");
-                        g_bw5_refused = 1;
-                        g_rf_bw = 4u;
-                        sys_unlink(PATH_BW5_ACTIVE);
+                    const char *const set_name = sel_ant ? ant_chain_name(chain_id) : "AUTO";
+                    const int bw5 = bw5_ladder(g_rf_bw, g_stream_err_site, g_stream_err_rc, ring_ant, g_bw5_tries,
+                                               !start_wait, g_rf_bw == 5u && ui_bound(), g_start_tries, START_TRIES_MAX);
+                    if (bw5 != BW5_NONE) {
+                        /* 20 MHz: the hook measured a ring rate that it cannot decode and did not start. */
+                        bw5_log(sel_ant, ring_rate_word(fd), bw5);
+                        g_bw5_refused_us = now_us();
                         g_ant_probe_rem = 0u;
                         bb_pause_worker();
                         bb_signal_epoch(0);
-                        close_sparrow2_bulk10(fd);
-                        fd = -1;
-                        g_usb_2k_framing = 0;
-                        site5_reclock = 1;
-                        dead_streak = 1u;
-                        recov_fast_tries = 2u;
-                        last_recov_us = 0ULL;
+                        int leave_20 = (bw5 != BW5_RETUNE && bw5 != BW5_ONE_ANT);
+                        if (bw5 == BW5_RETUNE) {
+                            g_bw5_tries++;
+                            const u32 nf = last_tuned_nf ? last_tuned_nf
+                                                         : (g_nf_override ? g_nf_override : mhz_to_nf(cur_freq));
+                            const int trc = nf ? n3_tune_and_clock(fd, nf) : 0;
+                            if (nf && trc != -1) last_tuned_nf = nf;
+                            leave_20 = (trc == -3);   /* L1C stopped: only a reset helps, and it does not try 20 MHz again */
+                            if (!leave_20 && g_rf_gain_idx >= 0 && g_rf_gain_idx <= 13 && g_rf_gain_idx != 12) {
+                                reapply_rf_gain(fd);
+                            }
+                            sleep_ms(15);
+                            pipe_pending_reset = 1;
+                        } else if (bw5 == BW5_ONE_ANT) {
+                            g_bw5_tries = 0u;
+                            g_dual_fallback = 1;      /* until a new channel, antenna setting or start */
+                            g_ant_probe_idx = 0u;
+                            g_ant_probe_rem = 1u;
+                            pipe_pending_reset = 1;
+                        }
+                        if (leave_20) {
+                            /* The recovery below resets the radio, or asks for it under a bound UI. 10 MHz from the
+                             * moment that reset has run (radio_started_over), never before. */
+                            g_bw5_drop = 1;
+                            close_sparrow2_bulk10(fd);
+                            fd = -1;
+                            g_usb_2k_framing = 0;
+                            site5_reclock = 1;
+                            dead_streak = 1u;
+                            recov_fast_tries = 2u;
+                            last_recov_us = 0ULL;
+                        }
                     } else if (quad_rate == 1) {
-                        /* 10 MHz QUAD cold start at the wrong ring rate (the hook stopped its DMA): retune in
+                        /* 10 MHz 4-chain cold start at the wrong ring rate (the hook stopped its DMA): retune in
                          * place, the next epoch arms cold again. Same steps as the site=5 re-arm below. */
                         quad_rate_tries++;
                         {
                             struct odji_rsp drsp;
                             u32 meas = 0u;
                             (void)s2_cmd(fd, CMD_R32, 0x6118001cu, 1u, 0, 0, &drsp, &meas, 4u, 500);
-                            char rb_msg[128], *rp = rb_msg;
-                            rp = buf_str(rp, "[sdr] QUAD 10 MHz: cold start ring rate is not 15.36 MSPS (meas=");
+                            char rb_msg[160], *rp = rb_msg;
+                            rp = buf_str(rp, "[sdr] 4-chain ring at 10 MHz (");
+                            rp = buf_str(rp, set_name);
+                            rp = buf_str(rp, "): cold start ring rate is not 15.36 MSPS (meas=");
                             rp = buf_u64(rp, meas);
                             rp = buf_str(rp, ") -> retune in place (");
                             rp = buf_u64(rp, quad_rate_tries);
@@ -6379,13 +6582,19 @@ int c_main(int argc, char **argv)
                         sleep_ms(15);
                         pipe_pending_reset = 1;
                     } else if (quad_rate == 2) {
-                        /* Bench-verified: once a cold start arms at 7.68 MSPS (meas ~206k), in-place retunes do not
-                         * clear it. Before the first picture (start_wait, bounded by START_TRIES_MAX), do one orderly
-                         * Sparrow2 reset so QUAD4R comes up at 15.36 MSPS; mid-flight, never reset — fall back instead. */
+                        /* Two retunes did not bring the ring to 15.36 MSPS at 8 B a sample (mixed path modes that
+                         * could not be aligned, or no flow). Before the first picture (start_wait, bounded by
+                         * START_TRIES_MAX), do one orderly Sparrow2 reset; mid-flight, never reset — fall back instead. */
                         quad_rate_tries = 0u;
                         bb_pause_worker();
                         bb_signal_epoch(0);
-                        if (start_wait && g_start_tries < START_TRIES_MAX) {
+                        if (drop) {
+                            out_str("[sdr] 4-chain ring at 10 MHz (");
+                            out_str(set_name);
+                            out_str("): rate still wrong after 2 retunes -> this antenna setting on the CP detector\n");
+                            g_ant_iq_off = 1;
+                            pipe_pending_reset = 1;
+                        } else if (start_wait && g_start_tries < START_TRIES_MAX) {
                             out_str("[sdr] QUAD 10 MHz: ring rate still wrong after 2 retunes -> Sparrow2 reset\n");
                             g_ant_probe_rem = 0u;
                             close_sparrow2_bulk10(fd);
@@ -6420,7 +6629,7 @@ int c_main(int argc, char **argv)
                         recov_fast_tries = 2u; /* skip fast re-probes of a radio that won't stream */
                         last_recov_us = 0ULL;
                     } else if (site5 && !site5_reclock) {
-                        if (sel_ant == 0u) {
+                        if (sel_ant == 0u && !drop) {
                             g_auto_ant_idx ^= 1u; /* avoid chain-specific Sparrow2 slow-start (ANT2 <-> ANT3) */
                         }
                         out_str("[sdr] DMA arm timeout (site=5 0xe0000005), L1C queue healthy -> re-arming in place...\n");
@@ -6490,7 +6699,6 @@ int c_main(int argc, char **argv)
                 } else if (start_wait && g_start_tries >= START_TRIES_MAX) {
                     /* Every setup of this start failed, or none brought a picture. */
                     start_give_up();
-                    __atomic_store_n(&g_dvr_want, 0, __ATOMIC_RELEASE);
                     cur_mode = 0;
                     start_wait = 0;
                     last_tuned_nf = 0u;
@@ -6499,10 +6707,16 @@ int c_main(int argc, char **argv)
                     recov_fast_tries = 0u;
                     last_recov_us = 0ULL;
                 } else if (dead_streak >= 3u || (site5_reclock && dead_streak >= 1u)) {
-                    out_str("s2_sdr_daemon: radio answers but won't stream -> direct Sparrow2 reset + Analog RF setup...\n");
-                    dead_streak = 0u;
-                    site5_reclock = 0;
-                    ok_rec = (run_rf_switch("reset-setup") == 0) && probe_hook_live(&fd);
+                    if (!(g_bw5_drop && g_guard_reset_us))   /* said when it was asked for */
+                        out_str("s2_sdr_daemon: radio answers but won't stream -> direct Sparrow2 reset + Analog RF setup...\n");
+                    const int sw = run_rf_switch("reset-setup");
+                    /* Refused under a bound UI while 20 MHz has to end: ask again until the launcher has taken the UI
+                     * down. A probe instead would find the hook alive and go on with the radio as it is. */
+                    if (sw != RF_SWITCH_REFUSED || !g_bw5_drop) {
+                        dead_streak = 0u;
+                        site5_reclock = 0;
+                    }
+                    ok_rec = (sw == 0) && probe_hook_live(&fd);
                     if (ok_rec) {
                         recov_fast_tries = 0u;
                         g_ant_probe_rem = 1u;
@@ -6514,6 +6728,7 @@ int c_main(int argc, char **argv)
                 }
                 if (ok_rec && fd >= 0) {
                     u32 rb = 0;
+                    if (g_bw_pick_due) pick_startup_bw();   /* the start's own setup had failed */
                     g_start_trace = 1;
                     start_trace(fd, "radio online");
                     s2_cmd(fd, CMD_SET_BW, g_rf_bw, 0, 0, 0, &rsp, &rb, 4u, 3000);

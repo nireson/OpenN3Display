@@ -334,17 +334,21 @@ def _boot(tmp_path, *, ends_after=None, clears_at=(0,), uninstall_at=None):
     part = part.replace("/cache/upgrade_test/", "./up/").replace(">/dev/null 2>&1 </dev/null &", "")
     # The stored command has to keep its real path.
     part = re.sub(r'CMD="[^"]*"', 'CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"', part)
+
+    def tenths(seconds):
+        return "" if seconds is None else str(round(seconds * 10))
+
     clear = "rm -f ./up/UP_INFO_BLK_UP_TEST_SAVED_CMD; : > ./up/upgrade_info"
-    script = f"""BOOT=1; T=0
+    script = f"""BOOT=1; T=0  # tenths of a second
 log() {{ echo "$1" >> ./log; }}
 sync() {{ :; }}
 busybox() {{ "$@"; }}
 tick() {{
-    case " {' '.join(map(str, clears_at))} " in *" $T "*) {clear} ;; esac
-    [ "$T" != "{uninstall_at}" ] || rm -f ./up/*
-    [ "$T" != "{ends_after}" ] || exit 9
+    case " {' '.join(map(tenths, clears_at))} " in *" $T "*) {clear} ;; esac
+    [ "$T" != "{tenths(uninstall_at)}" ] || rm -f ./up/*
+    [ "$T" != "{tenths(ends_after)}" ] || exit 9
 }}
-sleep() {{ n=$1; while [ $n -gt 0 ]; do T=$((T + 1)); tick; n=$((n - 1)); done; }}
+sleep() {{ case $1 in 0.?) n=${{1#0.}} ;; *) n=$(($1 * 10)) ;; esac; while [ $n -gt 0 ]; do T=$((T + 1)); tick; n=$((n - 1)); done; }}
 tick
 """ + part
     _run_sh(script, tmp_path)
@@ -359,6 +363,12 @@ def test_persist_trigger_survives_a_short_boot(tmp_path):
     # 2026-12-15: boot 313 ended before the 8 s wait was over, so boot 314 had no ADB and no menu.
     assert _boot(tmp_path, ends_after=2)
     assert _boot(tmp_path)
+
+
+def test_persist_trigger_survives_the_second_clear(tmp_path):
+    # 2026-12-27: upgrade_test clears the trigger again when it exits, right after it started
+    # persist.sh. Boot 411 ended within the second that followed, so boot 412 had no Analog.
+    assert _boot(tmp_path, clears_at=(0, 0.1), ends_after=0.3)
 
 
 @pytest.mark.parametrize("clears_at", [(0,), (1,), (3,), (9,), (0, 2, 5)])

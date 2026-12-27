@@ -327,19 +327,6 @@ def save_state(st: dict[str, Any]) -> None:
     _write_atomic(state_dir() / STATE_NAME, json.dumps(st, indent=1))
 
 
-def first_notice(version: str) -> bool:
-    """True the first time this is asked for ``version``: the notice is shown once per version."""
-    st = load_state()
-    if st.get("notified") == version:
-        return False
-    st["notified"] = version
-    try:
-        save_state(st)
-    except OSError:
-        pass
-    return True
-
-
 # ------------------------------------------------------------------ Check
 
 
@@ -449,7 +436,8 @@ def detect_layout(*, frozen: bool | None = None, executable: str | None = None,
         return Layout("source", Path(__file__).resolve().parents[2], Path(sys.executable))
     exe = Path(executable or sys.executable).resolve()
     inside = Path(meipass or getattr(sys, "_MEIPASS", "") or exe.parent).resolve()
-    if inside == exe.parent or exe.parent in inside.parents:
+    # Only these two: a single .exe in the user's folder or a drive's root has its temporary folder below it as well.
+    if inside in (exe.parent, exe.parent / "_internal"):
         return Layout("portable", exe.parent, exe)  # --onedir: the files sit next to the exe
     return Layout("single", exe, exe)  # --onefile: unpacked to a temporary folder
 

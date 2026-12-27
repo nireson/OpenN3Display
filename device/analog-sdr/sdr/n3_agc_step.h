@@ -24,18 +24,49 @@
  * a tune, and again when the input overloads while there is no picture, which covers a VTX
  * that is switched on later. Once it has ended, a locked picture gets the locked rule.
  *
- * Both states keep the two-notch step at 1200 for a level near the ADC limit. */
+ * Both states keep the two-notch step at 1200 for a level near the ADC limit.
+ *
+ * A level of N3_AGC_PK_HOT or more is an overload whatever the decoder says: it can hold its grid on a
+ * picture with a third of its lines in sync, and the locked rule then takes 2.8 s a notch. It switches the
+ * quick rule on; two epochs in a row are still needed, so a single peak does not cost a step.
+ *
+ * int8: the stream is QUAD, 4 x int8, and pk is 16 times the code. A level of 70 is then a carrier of 7 codes,
+ * where the steps of the samples are louder than the receiver noise. Below index 12 the gain goes up from
+ * N3_AGC_UP_INT8 instead. A notch is 6.0 dB at most (n3_gain_map.h, only with ODJI_CAP_GAIN_V2: the older table
+ * has a step of 15 to 17 dB), so a raise ends at 300 or less and a step down from 850 at 425 or more: the two
+ * limits cannot answer each other at a steady level (a level that swings by 10 dB or more can still move the gain
+ * back and forth). Index 12 keeps 90: receiver noise alone reads about 106 there.
+ *
+ * A locked int8 picture under N3_AGC_DIM_INT8 (3 codes) also skips the 2.5 s wait on the way up: a transmitter that
+ * flies away fast otherwise leaves the samples at 1 to 2 codes for several seconds. Not without a picture, and not
+ * after a step down: with deep fades every 1.5 to 2.5 s the quick rules up and down otherwise answer each other. */
 
 #define N3_AGC_COOL_US     2500000ull
 #define N3_AGC_LOCK_US      500000ull /* a good field this recent counts as locked */
 #define N3_AGC_IDX_MAX     13
 #define N3_AGC_PK_OVERLOAD 1200u
+#ifndef N3_AGC_PK_HOT
+#define N3_AGC_PK_HOT      850u
+#endif
+#ifndef N3_AGC_UP_INT8
+#define N3_AGC_UP_INT8     150u
+#endif
+
+#ifndef N3_AGC_DIM_INT8
+#define N3_AGC_DIM_INT8    50u  /* int8 only: under this the gain goes up without the 2.5 s wait */
+#endif
+#ifndef N3_AGC_DIM_CNT
+#define N3_AGC_DIM_CNT     8u
+#endif
 
 struct n3_agc {
     unsigned long long last_step_us;
     unsigned hi, lo;   /* consecutive high / low epochs */
     unsigned stale;    /* epochs whose level still belongs to the previous gain */
     int fast;          /* overload not cleared yet: step down quickly even when locked */
+    int old_rules;     /* 1: no quick step down while locked (bench comparison; the caller also leaves int8 at 0) */
+    int int8;          /* set by the caller before every step: int8 QUAD with the measured gain table */
+    int down;          /* the last step went down */
 };
 
 static inline void n3_agc_reset_streaks(struct n3_agc *a)
@@ -57,8 +88,9 @@ static inline int n3_agc_locked(unsigned long long last_good_us, unsigned long l
     return last_good_us != 0ull && now_us < last_good_us + N3_AGC_LOCK_US;
 }
 
-static inline int n3_agc_stepped(struct n3_agc *a, unsigned long long now_us, int idx, unsigned hi)
+static inline int n3_agc_stepped(struct n3_agc *a, unsigned long long now_us, int idx, unsigned hi, int down)
 {
+    a->down = down;
     a->hi = hi;
     a->lo = 0u;
     a->stale = 1u;
@@ -76,24 +108,27 @@ static inline void n3_agc_inband(struct n3_agc *a)
 static inline int n3_agc_step(struct n3_agc *a, unsigned long long now_us, unsigned pk, int idx, int locked)
 {
     const int cool = now_us >= a->last_step_us + N3_AGC_COOL_US;
-    const unsigned up_thr = (idx <= 6) ? 70u : ((idx == 12) ? 90u : 115u);
+    const unsigned up_thr = (a->int8 && idx < 12) ? N3_AGC_UP_INT8 : (idx <= 6) ? 70u : ((idx == 12) ? 90u : 115u);
     const unsigned up_cnt = (idx <= 6) ? 8u : 5u;
     const unsigned dn_thr = (idx >= 13) ? 750u : 850u;
     const unsigned stale = a->stale;
 
     a->stale = stale ? stale - 1u : 0u;
     if (!stale && pk < dn_thr) a->fast = 0;
-    else if (!stale && !locked) a->fast = 1;
+    else if (!stale && (!locked || (pk >= N3_AGC_PK_HOT && !a->old_rules))) a->fast = 1;
     const int quick = !locked || a->fast;
     const unsigned again = quick ? 1u : 0u; /* a step already earned counts as the first high epoch */
-    if (pk >= N3_AGC_PK_OVERLOAD && idx >= 7 && stale < 2u) return n3_agc_stepped(a, now_us, idx - 2, again);
+    if (pk >= N3_AGC_PK_OVERLOAD && idx >= 7 && stale < 2u) return n3_agc_stepped(a, now_us, idx - 2, again, 1);
     if (pk >= dn_thr && idx > 0 && (cool || quick)) {
         a->lo = 0u;
         if (quick && stale) return idx;
-        if (++a->hi >= (quick ? 2u : 4u)) return n3_agc_stepped(a, now_us, idx - 1, again);
+        if (++a->hi >= (quick ? 2u : 4u)) return n3_agc_stepped(a, now_us, idx - 1, again, 1);
+    } else if (a->int8 && locked && !stale && (cool || !a->down) && idx < 12 && pk < N3_AGC_DIM_INT8) {
+        a->hi = 0u; /* 3 codes or less: the samples cost more than a wrong step, which the quick rule takes back */
+        if (++a->lo >= N3_AGC_DIM_CNT) return n3_agc_stepped(a, now_us, idx + 1, 0u, 0);
     } else if (cool && pk < up_thr && idx < N3_AGC_IDX_MAX) {
         a->hi = 0u;
-        if (++a->lo >= up_cnt) return n3_agc_stepped(a, now_us, idx + 1, 0u);
+        if (++a->lo >= up_cnt) return n3_agc_stepped(a, now_us, idx + 1, 0u, 0);
     } else {
         a->hi = a->lo = 0u;
     }

@@ -11,7 +11,7 @@
  *     - Start Analog  : button, named after the chosen channel; says "Starting Analog..." once pressed
  *     - Band          : R / F / E / B / A
  *     - Channel       : 1 .. 8 (shows live MHz)
- *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
+ *     - Before you fly: Picture shape, Status line (analog.conf)
  *     - Test picture  : button, 6 s
  *
  * "Start Analog" writes /data/local/tmp/odji/menu_trigger so the
@@ -49,7 +49,6 @@
 #define ID_ANALOG_START   0x404
 #define ID_ANALOG_LABEL   0x405
 #define ID_ANALOG_SHAPE   0x406
-#define ID_ANALOG_REC     0x407
 #define ID_ANALOG_STATUS  0x408
 #define ID_ANALOG_TEST    0x409
 #define ID_OPTIONS        0x010   /* added to a list row's id: its page of options */
@@ -137,7 +136,6 @@ static uint64_t g_ds_vmt_mode[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_band[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_shape[VMT_DS_QWORDS];
-static uint64_t g_ds_vmt_rec[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
@@ -182,8 +180,12 @@ static void load_choice(void)
     seen = st.st_mtim;
 }
 
+/* Before anything is read or saved here: what an earlier version saved is dropped, once. */
+static void settings_ready(void) { (void)conf_start_fresh(PATH_ANALOG_CONF, PATH_CHOICE_CONF, ANALOG_CONF_VERSION); }
+
 static void save_choice(void)
 {
+    settings_ready();
     int fd = open(PATH_CHOICE_CONF, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     const char buf[4] = { (char)('0' + g_sel_band), ' ', (char)('0' + g_sel_ch), '\n' };
@@ -230,15 +232,6 @@ static void *ds_ch_name(void *self, int idx)
 
 static int ds_shape_size(void *self) { (void)self; return 2; }
 static void *ds_shape_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "4:3" : "16:9"); }
-
-/* List order MP4, MP4 + HUD, AVI; dvr_mode is 0, 2, 1. The table is its own inverse. */
-static const int k_rec_modes[3] = { 0, 2, 1 };
-static int ds_rec_size(void *self) { (void)self; return 3; }
-static void *ds_rec_name(void *self, int idx)
-{
-    (void)self;
-    return g_ew_str(idx == 1 ? "MP4 + HUD" : idx == 2 ? "AVI" : "MP4");
-}
 
 static int ds_status_size(void *self) { (void)self; return 2; }
 static void *ds_status_name(void *self, int idx) { (void)self; return g_ew_str(idx == 1 ? "Off" : "On"); }
@@ -346,29 +339,19 @@ static void set_ch(void *obj, int val)
 }
 
 /* analog.conf is the renderer's own settings file; it reads it when Analog starts. */
-static int get_shape(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "aspect169", 1) ? 0 : 1; }
+static int get_shape(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "aspect169", CONF_ASPECT169_DEFAULT) ? 0 : 1; }
 static void set_shape(void *obj, int val)
 {
     (void)obj;
+    settings_ready();
     if (val == 0 || val == 1) (void)conf_set_int(PATH_ANALOG_CONF, "aspect169", !val);
-}
-
-static int get_rec(void *obj)
-{
-    (void)obj;
-    int mode = conf_get_int(PATH_ANALOG_CONF, "dvr_mode", 0);
-    return mode >= 0 && mode < 3 ? k_rec_modes[mode] : 0;
-}
-static void set_rec(void *obj, int val)
-{
-    (void)obj;
-    if (val >= 0 && val < 3) (void)conf_set_int(PATH_ANALOG_CONF, "dvr_mode", k_rec_modes[val]);
 }
 
 static int get_status(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "osd", 1) != 0; }
 static void set_status(void *obj, int val)
 {
     (void)obj;
+    settings_ready();
     (void)conf_set_int(PATH_ANALOG_CONF, "osd", val != 0);
 }
 /* The same as a list: 0 On, 1 Off */
@@ -409,8 +392,6 @@ static const struct {
       (void *)get_ch, (void *)set_ch },
     { ID_ANALOG_SHAPE, "Picture shape", g_ds_vmt_shape, (void *)ds_shape_size, (void *)ds_shape_name,
       (void *)get_shape, (void *)set_shape },
-    { ID_ANALOG_REC, "Recording", g_ds_vmt_rec, (void *)ds_rec_size, (void *)ds_rec_name,
-      (void *)get_rec, (void *)set_rec },
     { ID_ANALOG_STATUS, "Status line", g_ds_vmt_status, (void *)ds_status_size, (void *)ds_status_name,
       (void *)get_status_idx, (void *)set_status_idx },
 };
@@ -483,7 +464,6 @@ static void hook_define_menu(void *tree)
     add_list(sub_analog, "Channel", ID_ANALOG_CH);
     if (g_label4) g_add_item2(sub_analog, g_ew_str("Before you fly"), ID_ANALOG_LABEL);
     add_list(sub_analog, "Picture shape", ID_ANALOG_SHAPE);
-    add_list(sub_analog, "Recording", ID_ANALOG_REC);
     if (g_switch4)
         g_add_item2(sub_analog, g_ew_str("Status line"), ID_ANALOG_STATUS);
     else
@@ -603,6 +583,7 @@ static void mod_n3_menu_init(void)
     g_inited = 1;
     if (!check_crash_guard()) return;
     if (resolved) guard_arm();
+    settings_ready();
     load_choice();
 
     g_ew_new_obj  = (fn_ew_new_obj_t)dlsym(RTLD_DEFAULT, "EwNewObjectIndirect");

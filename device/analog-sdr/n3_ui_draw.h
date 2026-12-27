@@ -7,6 +7,7 @@
  * enlarged afterwards shows each pixel as a block of 3x3 (user report, 2026-12-15). */
 #ifndef N3_UI_DRAW_H
 #define N3_UI_DRAW_H
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "n3_hud.h"
@@ -21,6 +22,7 @@
 
 /* Barlow Medium 10, 12, 13 units, Bold 13 and 17 units high (n3_ui_font.h, in this order) */
 enum { UI_LABEL, UI_STATUS, UI_BODY, UI_VALUE, UI_TITLE, UI_FONTS };
+#define UI_INLINE inline __attribute__((always_inline))   /* one copy that draws, one that records */
 #define UI_SCALE 3                                        /* display pixels per unit; the font has it built in */
 #define UI_PANEL 0xFF10151Bu
 #define UI_LINE  0xFF2C353Fu
@@ -68,18 +70,16 @@ typedef struct {
     const n3_menu *menu; const hud_view *hud;
     const char *channel; unsigned mhz; int db;            /* "A1"; mhz 0: unknown */
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
-    int rec_s, status_line;                               /* rec_s -1: not recording */
+    int rec_s, status_line;                               /* rec_s -1: not recording, -2: starting */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
-    const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
-    const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
     const char *value[SET_COUNT];
     int tall;                                             /* the picture is 4:3 */
     int picture_adjusted, filters_on;                     /* More: any picture setting changed; filters on, 0..4 */
     uint64_t hits;                                        /* stood out in the last search: bit band * 8 + ch */
     int batt_pct;                                         /* DJI's battery percentage; -1: no reading */
     int trend;                                            /* the signal rose (1) or fell (-1) by 3 dB lately */
-    int left_shown;                                       /* smart hide: draw the bottom left corner */
-    const char *ant_label; int ant_waves;                 /* the antenna that runs: "Quad", 2 */
+    int left_shown;                                       /* smart hide: the bottom left corner's texts */
+    const char *ant_label; unsigned ants;                 /* the antennas that run: "Dual", ANTS_2 | ANTS_3 */
     int wide;                                             /* the receiver runs at 20 MHz */
     const char *trying;                                   /* "Trying R5, 5806 MHz" while a search tries channels */
     unsigned anim_ms;
@@ -98,8 +98,16 @@ typedef struct {
 typedef struct {
     overlay_rect area[UI_AREAS];  /* in units, topmost first; every item is inside one */
     unsigned areas, count;
+    unsigned status;              /* the status line's first item; count when it is off */
+    const struct ui_cache *cache; /* n3_ui_cache.h; NULL: draw every item */
     ui_item item[UI_ITEMS];
 } ui_list;
+
+static void ui_clear(ui_list *l)
+{
+    l->areas = l->count = l->status = 0;
+    l->cache = NULL;
+}
 
 static ui_item *ui_add(ui_list *l, int x, int y, int w, int h, uint32_t color)
 {
@@ -239,6 +247,15 @@ static inline uint8_t ui_mix(uint8_t under, uint8_t color, int w) /* w 0..256 */
     return (uint8_t)(under + (((color - under) * w + 128) >> 8));
 }
 
+#include "n3_ui_cache.h"
+
+/* The one way an item changes a pixel; with a rec it is recorded instead. w 0..256. */
+static UI_INLINE void ui_put(uint8_t *out, int x, uint8_t color, int w, struct ui_rec *rec)
+{
+    if (rec) ui_rec_put(rec, x, w);
+    else out[x] = w == 256 ? color : ui_mix(out[x], color, w);
+}
+
 /* Cover 0..16 of one pixel of a box; dx and dy from its top left corner. */
 static inline int ui_box_cover(const ui_item *it, int dx, int dy)
 {
@@ -249,40 +266,37 @@ static inline int ui_box_cover(const ui_item *it, int dx, int dy)
     return dx < r && dy < r ? ui_corner[it->r][dy][dx] : 16;
 }
 
-static void ui_box_y(uint8_t *out, const ui_item *it, int dy)
+static UI_INLINE void ui_box_y(uint8_t *out, const ui_item *it, int dy, struct ui_rec *rec)
 {
-    const int r = it->r * UI_SCALE;
-    uint8_t *row = out + it->x;
+    const int r = it->r * UI_SCALE, end = it->x + it->w;
     for (int i = 0; i < r; i++) {
         const int w = 16 * ui_box_cover(it, i, dy);
-        row[i] = ui_mix(row[i], it->color.y, w);
-        row[it->w - 1 - i] = ui_mix(row[it->w - 1 - i], it->color.y, w);
+        ui_put(out, it->x + i, it->color.y, w, rec);
+        ui_put(out, end - 1 - i, it->color.y, w, rec);
     }
-    memset(row + r, it->color.y, (size_t)(it->w - 2 * r));
+    if (!rec) memset(out + it->x + r, it->color.y, (size_t)(it->w - 2 * r));
+    else for (int x = it->x + r; x < end - r; x++) ui_put(out, x, it->color.y, 256, rec);
 }
 
 /* dy: of the upper of the two rows that share the colour row; -1 when only the lower is inside. */
-static void ui_box_uv(uint8_t *out, const ui_item *it, int dy)
+static UI_INLINE void ui_box_uv(uint8_t *out, const ui_item *it, int dy, struct ui_rec *rec)
 {
     const int r = it->r * UI_SCALE, end = it->x + it->w;
     const int inner0 = (it->x + r + 1) & ~1, inner1 = (end - r) & ~1;
     const int solid = 128 * ((dy >= 0) + (dy + 1 < it->h));
     for (int x = it->x & ~1; x < end; x += 2) {
         if (x == inner0 && inner1 > inner0) {
-            if (solid == 256)
-                for (; x < inner1; x += 2) out[x] = it->color.cb, out[x + 1] = it->color.cr;
-            else
-                for (; x < inner1; x += 2) {
-                    out[x] = ui_mix(out[x], it->color.cb, solid);
-                    out[x + 1] = ui_mix(out[x + 1], it->color.cr, solid);
-                }
+            for (; x < inner1; x += 2) {
+                ui_put(out, x, it->color.cb, solid, rec);
+                ui_put(out, x + 1, it->color.cr, solid, rec);
+            }
             if (x >= end) break;
         }
         const int dx = x - it->x;
         const int w = 4 * (ui_box_cover(it, dx, dy) + ui_box_cover(it, dx + 1, dy) +
                            ui_box_cover(it, dx, dy + 1) + ui_box_cover(it, dx + 1, dy + 1));
-        out[x] = ui_mix(out[x], it->color.cb, w);
-        out[x + 1] = ui_mix(out[x + 1], it->color.cr, w);
+        ui_put(out, x, it->color.cb, w, rec);
+        ui_put(out, x + 1, it->color.cr, w, rec);
     }
 }
 
@@ -295,8 +309,8 @@ static inline int ui_ink(const ui_glyph *g, const uint32_t *bits, int gx, int gy
 }
 
 /* Row gy of one glyph, its left edge at display pixel x0. */
-static void ui_glyph_row(uint8_t *out, const ui_glyph *g, const uint32_t *bits, int x0, int gy, int chroma,
-                         overlay_px color)
+static UI_INLINE void ui_glyph_row(uint8_t *out, const ui_glyph *g, const uint32_t *bits, int x0, int gy,
+                                   int chroma, overlay_px color, struct ui_rec *rec)
 {
     const int width = (int)CANVAS_W * UI_SCALE;
     if (gy + chroma < 0 || gy >= g->h) return;
@@ -305,7 +319,7 @@ static void ui_glyph_row(uint8_t *out, const ui_glyph *g, const uint32_t *bits, 
         for (int x = x0; x < x0 + g->w; x++, at++) {
             const int ink = (int)((bits[at / 8] >> (4 * (at % 8))) & 15);
             if (!ink || x < 0 || x >= width) continue;
-            out[x] = ink == 15 ? color.y : ui_mix(out[x], color.y, 17 * ink);
+            ui_put(out, x, color.y, ink == 15 ? 256 : 17 * ink, rec);
         }
         return;
     }
@@ -314,23 +328,38 @@ static void ui_glyph_row(uint8_t *out, const ui_glyph *g, const uint32_t *bits, 
         const int ink = ui_ink(g, bits, gx, gy) + ui_ink(g, bits, gx + 1, gy) + ui_ink(g, bits, gx, gy + 1) +
                         ui_ink(g, bits, gx + 1, gy + 1);
         if (!ink || x < 0 || x >= width) continue;
-        out[x] = ui_mix(out[x], color.cb, ink * 256 / 60);
-        out[x + 1] = ui_mix(out[x + 1], color.cr, ink * 256 / 60);
+        ui_put(out, x, color.cb, ink * 256 / 60, rec);
+        ui_put(out, x + 1, color.cr, ink * 256 / 60, rec);
     }
 }
 
 /* A text item (text 1) or an icon (text 2: its number in s[0], y the icon's top row). */
-static void ui_text_row(uint8_t *out, const ui_item *it, int dy, int chroma)
+static UI_INLINE void ui_text_row(uint8_t *out, const ui_item *it, int dy, int chroma, struct ui_rec *rec)
 {
     if (it->text == 2) {
         if ((uint8_t)it->s[0] < UI_ICONS)
-            ui_glyph_row(out, &ui_icon[(uint8_t)it->s[0]], ui_icon_bits, it->x, dy, chroma, it->color);
+            ui_glyph_row(out, &ui_icon[(uint8_t)it->s[0]], ui_icon_bits, it->x, dy, chroma, it->color, rec);
         return;
     }
     const char *s = it->s;
     int pen = it->x;
     for (const ui_glyph *g; (g = ui_next(&s, it->size)); pen += g->adv)
-        ui_glyph_row(out, g, ui_font_bits, pen + g->x, dy - ui_up[it->size] - g->y, chroma, it->color);
+        ui_glyph_row(out, g, ui_font_bits, pen + g->x, dy - ui_up[it->size] - g->y, chroma, it->color, rec);
+}
+
+/* What one item puts on display row y, or on the colour row of rows y and y + 1. */
+static UI_INLINE void ui_item_row(uint8_t *out, const ui_item *it, int y, int chroma, struct ui_rec *rec)
+{
+    const int dy = y - it->y;
+    if (dy + chroma < 0 || dy >= it->h) return;
+    if (it->text) ui_text_row(out, it, dy, chroma, rec);
+    else if (chroma) ui_box_uv(out, it, dy, rec);
+    else ui_box_y(out, it, dy, rec);
+}
+
+static void ui_record_row(const ui_item *it, int y, int chroma, struct ui_rec *rec)
+{
+    ui_item_row(NULL, it, y, chroma, rec);
 }
 
 /* Something is on display row y, or on the colour row of rows y and y + 1. */
@@ -348,30 +377,28 @@ static void ui_compose(uint8_t *out, int y, int chroma, const void *context)
 {
     const ui_list *l = context;
     if (!ui_on_row(l, y, chroma)) return;
-    for (const ui_item *it = l->item, *end = it + l->count; it < end; it++) {
-        const int dy = y - it->y;
-        if (dy + chroma < 0 || dy >= it->h) continue;
-        if (it->text) ui_text_row(out, it, dy, chroma);
-        else if (chroma) ui_box_uv(out, it, dy);
-        else ui_box_y(out, it, dy);
+    unsigned i = 0;
+    for (unsigned k = 0; l->cache && k < l->cache->parts; k++) {
+        if (!l->cache->on[k].ready) continue; /* drawn with the items before the next recorded part */
+        const unsigned dy = (unsigned)(y - l->cache->on[k].top);
+        for (; i < l->cache->on[k].first; i++) ui_item_row(out, &l->item[i], y, chroma, NULL);
+        if (dy < UI_PART_ROWS) ui_part_row(out, l->cache->on[k].part, dy, chroma);
+        i = l->cache->on[k].end;
     }
+    for (; i < l->count; i++) ui_item_row(out, &l->item[i], y, chroma, NULL);
 }
 
 /* ---- menu panel ---- */
 
 /* The helper line of More and its groups: what the selected tile does, for the value it has now. */
-static const char *ui_help(int tile, const char *value, int recording)
+static const char *ui_help(int tile, const char *value)
 {
     const char *v = value ? value : "";
 #define UI_IS(s) (!strcmp(v, s))
     switch (tile) {
     case TILE_PICTURE: return "Brightness, contrast and more";
     case TILE_FILTERS: return "Clean up a noisy picture";
-    case TILE_RECEIVER: return "Antenna, decoder, bandwidth";
     case TILE_BACK: return "Back to More";
-    case SET_FORMAT:
-        return recording ? "Stop recording first" : UI_IS("AVI") ? "Bigger files, simple format"
-             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it" : "MP4 of the picture alone";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
     case SET_SHARPNESS:
@@ -381,17 +408,24 @@ static const char *ui_help(int tile, const char *value, int recording)
     case SET_BW: return UI_IS("On") ? "Can be easier to see when weak" : "Full colour";
     case SET_STANDARD:
         return UI_IS("NTSC") ? "Always NTSC" : UI_IS("PAL") ? "Always PAL" : "Finds NTSC or PAL by itself";
+    case SET_SATURATION: return "Adjusts colour saturation";
+    case SET_STATUS_LINE: return "Shows signal and battery readings";
     case SET_DESPIKE: return "Removes white noise streaks";
     case SET_MONO_COMB: return "Finer detail when colour is off";
     case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
     case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
     case SET_ANTENNA:
+        if (strstr(v, "1 now")) return "At 20 MHz one antenna runs";
+        if (strstr(v, "2 now")) return "At 20 MHz antennas 2 and 3";
+        if (strstr(v, "4 now")) return "At 20 MHz all 4 antennas run";
         return UI_IS("Quad") ? "Joins all 4 antenna inputs" : UI_IS("Dual") ? "Joins antennas 2 and 3"
              : UI_IS("2") ? "Antenna 2 only" : UI_IS("3") ? "Antenna 3 only" : "Uses the best single antenna";
-    case SET_DECODER: return UI_IS("Quality") ? "The older decoder, to compare" : "The newer decoder, the normal one";
     case SET_AUTOLEVEL: return UI_IS("On") ? "Evens out dark or bright scenes" : "The picture as the camera sends it";
     case SET_VSIGN: return "Try -1 if NTSC colours look wrong";
-    case SET_RF_BW: return !strncmp(v, "20", 2) ? "Stronger colour, one antenna" : "Best on a weak signal";
+    case SET_RF_BW:
+        if (strstr(v, "failed")) return "20 MHz did not work this time";
+        if (UI_IS("10 MHz only")) return "20 MHz is not available here";
+        return !strncmp(v, "20", 2) ? "The normal setting" : "Worth a try on a weak signal";
     default: return NULL;
     }
 #undef UI_IS
@@ -423,14 +457,15 @@ static void ui_tile(ui_list *l, int x, int y, int w, int icon, const char *label
 
 static const char *const ui_tile_labels[] = {
     [SET_ASPECT] = "Shape", [SET_SATURATION] = "Colour", [SET_BW] = "Black and white",
-    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status", [SET_FORMAT] = "Recording",
-    [SET_DECODER] = "Decoder", [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
+    [SET_STANDARD] = "Video system", [SET_STATUS_LINE] = "Status",
+    [SET_AUTOLEVEL] = "Auto level", [SET_ANTENNA] = "Antenna",
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
-    [SET_WEAK_ADAPT] = "Weak-signal adapt", [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
-    [TILE_FIND] = "Find channel", [TILE_CLIPS] = "Clips", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
-    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters", [TILE_RECEIVER] = "Receiver",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt",
+    [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
+    [TILE_FIND] = "Find channel", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
+    [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",
 };
 
 /* A tile of a page by what it does. Icons on the first page only. */
@@ -438,7 +473,7 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
 {
     static const signed char icons[] = {   /* 0: none (CHANNEL, number 0, is set below) */ [SET_ASPECT] = UI_IC_SHAPE, [SET_SATURATION] = UI_IC_COLOUR,
                                          [SET_STATUS_LINE] = UI_IC_STATUS, [TILE_CHANNEL] = UI_IC_CHANNEL,
-                                         [TILE_FIND] = UI_IC_FIND, [TILE_CLIPS] = UI_IC_CLIPS,
+                                         [TILE_FIND] = UI_IC_FIND,
                                          [TILE_MORE] = UI_IC_MORE, [TILE_LEAVE] = UI_IC_LEAVE };
     const int first = v->menu->page == MP_MAIN;
     int icon = first && kind < (int)sizeof icons && icons[kind] ? icons[kind] : -1;
@@ -450,10 +485,9 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
     case TILE_RECORD:
         icon = v->rec_s >= 0 ? UI_REC_ON : UI_REC_OFF;
         if (v->rec_s >= 0) snprintf(text, sizeof text, "%d min", v->rec_s / 60);
-        value = v->rec_s >= 0 ? text : "Off";
+        value = v->rec_s >= 0 ? text : v->rec_s == -1 ? "Off" : "Starting";
         break;
     case TILE_FIND: value = "Search"; break;
-    case TILE_CLIPS: value = "Play"; break;
     case TILE_MORE: value = "More"; break;
     case TILE_LEAVE: value = "Leave"; break;
     case TILE_PICTURE: value = v->picture_adjusted ? "Adjusted" : "As it comes"; break;
@@ -461,7 +495,6 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
         snprintf(text, sizeof text, "%d of 4 on", v->filters_on);
         value = v->filters_on >= 4 ? "All on" : text;
         break;
-    case TILE_RECEIVER: value = v->value[SET_ANTENNA]; break;
     case TILE_BACK: label = v->menu->page == MP_MORE ? "Settings" : "More"; value = "Back"; break;
     default: break;
     }
@@ -483,7 +516,7 @@ static void ui_help_tile(ui_list *l, int y, const char *s)
     ui_text(l, UI_TILE_X + (UI_TILE_W - ui_text_width(UI_LABEL, fit)) / 2, y + 13, UI_LABEL, fit, UI_KEY);
 }
 
-/* The first page, More and the three groups. */
+/* The first page, More and its two groups. */
 static void ui_tile_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
@@ -498,7 +531,7 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     const int kind = menu_tile(m->page, m->row, m->col);
     ui_help_tile(l, UI_TILE_Y + rows * step,
                  m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
+                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : ""));
 }
 
 /* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */
@@ -525,27 +558,6 @@ static void ui_channel_page(ui_list *l, const ui_view *v)
             ui_text(l, x + (21 - ui_text_width(size, cell)) / 2, y + 17, size, cell, cursor ? UI_INK : UI_WHITE);
             if (v->hits >> (b * MENU_CHANNELS + ch) & 1) ui_rounded(l, x + 9, y + 20, 3, 3, 1, cursor ? UI_HIT_ON : UI_HIT);
         }
-}
-
-/* Up to three clips, newest first; or why there are none. */
-static void ui_clips_page(ui_list *l, const ui_view *v)
-{
-    const int step = UI_TILE_H + UI_TILE_GAP;
-    int n = 0;
-    while (n < 3 && v->clip_name[n]) n++;
-    ui_area(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, (n ? n : 1) * step - UI_TILE_GAP);
-    if (!n) {
-        ui_tile(l, UI_TILE_X, UI_TILE_Y, UI_TILE_W, -1, "Clips", v->clip_note ? v->clip_note : "No recordings yet", 0);
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        const int y = UI_TILE_Y + i * step, selected = i == v->clip_pick;
-        ui_rounded(l, UI_TILE_X, y, UI_TILE_W, UI_TILE_H, 4, selected ? UI_WHITE : UI_PANEL);
-        ui_icon_at(l, UI_TILE_X + 10, y + UI_TILE_H / 2, UI_IC_CLIPS, selected ? UI_INK : UI_WHITE);
-        char fit[64];
-        ui_fit(fit, sizeof fit, UI_VALUE, v->clip_name[i], UI_TILE_W - 38);
-        ui_text(l, UI_TILE_X + 30, y + 23, UI_VALUE, fit, selected ? UI_INK : UI_WHITE);
-    }
 }
 
 /* "Find your channel?" or "Leave Analog?", then Stay and the other answer. */
@@ -629,7 +641,7 @@ static void ui_shade_last(ui_list *l)
 }
 
 /* One thing on a corner line. */
-typedef enum { UB_TEXT, UB_ICON, UB_BARS, UB_BATT, UB_DOT } ui_bit_kind;
+typedef enum { UB_TEXT, UB_ICON, UB_BARS, UB_BATT, UB_DOT, UB_N3 } ui_bit_kind;
 typedef struct { ui_bit_kind kind; int icon, gap; uint32_t color; const char *s; } ui_bit;
 #define UI_LINE_BITS 4
 
@@ -641,6 +653,7 @@ static int ui_bit_w(const ui_bit *b)
     case UB_BARS: return 15;
     case UB_BATT: return ui_icon_w(UI_IC_BATTERY);
     case UB_DOT: return 6;
+    case UB_N3: return ui_icon_w(UI_IC_N3);
     }
     return 0;
 }
@@ -695,15 +708,29 @@ static int ui_line_at(ui_list *l, const ui_bit *b, int n, int x, int base, const
         case UB_DOT:
             ui_rounded(l, x, cy - 3, 6, 6, 3, b[i].color);
             break;
+        case UB_N3:
+            /* the goggles with every antenna dim, then the ones that run over it */
+            ui_icon_at(l, x, cy, UI_IC_N3, UI_WHITE);
+            ui_shade_last(l);
+            for (int k = 0; k < 4; k++) {
+                static const struct { unsigned ant; int icon; } part[4] = {
+                    { ANTS_2, UI_IC_N3_ANT2 }, { ANTS_3, UI_IC_N3_ANT3 }, { ANTS_RX0, UI_IC_N3_RX0 }, { ANTS_RX1, UI_IC_N3_RX1 } };
+                if (!(v->ants & part[k].ant)) continue;
+                ui_icon_at(l, x, cy, part[k].icon, UI_WHITE);
+                ui_shade_last(l);
+            }
+            break;
         }
         x += ui_bit_w(&b[i]);
     }
     return x;
 }
 
-/* Bottom right: signal, trend; battery; recording. Bottom left: antenna; MHz; bandwidth. */
+/* Bottom right: signal, trend; battery; recording. Bottom left: antennas; MHz; bandwidth.
+ * The antenna drawing always shows and never moves, so in 4:3 its line is the lowest. */
 static void ui_corners(ui_list *l, const ui_view *v)
 {
+    l->status = l->count;
     if (!v->status_line) return;
     const hud_view *h = v->hud;
     const int none = h->gone || h->card || h->warn == WARN_NO_SIGNAL;
@@ -731,11 +758,11 @@ static void ui_corners(ui_list *l, const ui_view *v)
         right[rl][rn[rl]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, rec };
         rl++;
     }
+    const int stack = v->tall && UI_CORNERS_STACK_43, ant = stack && v->left_shown ? 1 + !!v->mhz : 0;
+    left[ant][ln[ant]++] = (ui_bit){ UB_N3, 0, 0, 0, NULL };
     if (v->left_shown) {
-        left[ll][ln[ll]++] = (ui_bit){ UB_ICON, v->ant_waves >= 2 ? UI_IC_ANT2 : v->ant_waves ? UI_IC_ANT1 : UI_IC_ANT0,
-                                       0, UI_WHITE, NULL };
-        left[ll][ln[ll]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, v->ant_label ? v->ant_label : "" };
-        ll++;
+        left[ant][ln[ant]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, v->ant_label ? v->ant_label : "" };
+        if (!stack) ll++;
         if (v->mhz) {
             snprintf(mhz, sizeof mhz, "%u", v->mhz);
             left[ll][ln[ll]++] = (ui_bit){ UB_ICON, UI_IC_WAVE, 0, UI_WHITE, NULL };
@@ -746,8 +773,9 @@ static void ui_corners(ui_list *l, const ui_view *v)
         left[ll][ln[ll]++] = (ui_bit){ UB_TEXT, 0, 3, UI_WHITE, v->wide ? "20 MHz" : "10 MHz" };
         ll++;
     }
+    if (stack || !v->left_shown) ll++;
 
-    const int stack = v->tall && UI_CORNERS_STACK_43, lines = stack ? (rl > ll ? rl : ll) : 1;
+    const int lines = stack ? (rl > ll ? rl : ll) : 1;
     /* The tallest bar and the No-signal slash reach 12 units above their baseline. */
     const int top = UI_BASE - (lines - 1) * UI_LINE_STEP - 12, right_edge = (int)CANVAS_W - UI_EDGE;
     int lo = right_edge, hi = UI_EDGE;
@@ -764,16 +792,11 @@ static void ui_corners(ui_list *l, const ui_view *v)
             if (UI_EDGE + w > hi) hi = UI_EDGE + w;
         }
     } else {
-        int w = 0;
-        for (int i = 0; i < rl; i++) w += ui_line_w(right[i], rn[i]) + (i ? 10 : 0);
-        lo = right_edge - w;
         hi = right_edge;
-        if (ll) {
-            lo = UI_EDGE;
-            int lw = 0;
-            for (int i = 0; i < ll; i++) lw += ui_line_w(left[i], ln[i]) + (i ? 10 : 0);
-            if (UI_EDGE + lw > hi) hi = UI_EDGE + lw;
-        }
+        lo = UI_EDGE;
+        int lw = 0;
+        for (int i = 0; i < ll; i++) lw += ui_line_w(left[i], ln[i]) + (i ? 10 : 0);
+        if (UI_EDGE + lw > hi) hi = UI_EDGE + lw;
     }
     ui_area(l, lo, top, hi + 1 - lo, UI_BASE + 4 - top);
     if (stack) {
@@ -794,7 +817,7 @@ static void ui_draw(ui_list *l, const ui_view *v)
 {
     const menu_page_t page = v->menu->page;
     char line[64], note[16];
-    l->areas = l->count = 0;
+    ui_clear(l);
     switch (page) {
     case MP_CLOSED:
         if (v->searching) {
@@ -809,9 +832,8 @@ static void ui_draw(ui_list *l, const ui_view *v)
             ui_info_tile(l, title, v->mhz ? line : "Is your drone on?", NULL);
         }
         break;
-    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: case MP_RECEIVER: ui_tile_page(l, v); break;
+    case MP_MAIN: case MP_MORE: case MP_PICTURE: case MP_FILTERS: ui_tile_page(l, v); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
-    case MP_CLIPS: ui_clips_page(l, v); break;
     case MP_ASK_SCAN: case MP_ASK_LEAVE: ui_ask_page(l, v); break;
     case MP_LOADING: case MP_NOSTICK: ui_wait_page(l, v); break;
     }
@@ -834,10 +856,10 @@ static void ui_banner_at(ui_list *l, int y, const char *s, uint32_t color)
     ui_text(l, UI_PANEL_X + 12, y + 16, UI_LABEL, fit, color);
 }
 
-/* One line at the bottom left, for the start-up and test pictures and for playback. */
+/* One line at the bottom left, for the start-up and test pictures. */
 static void ui_banner(ui_list *l, const char *s)
 {
-    l->areas = l->count = 0;
+    ui_clear(l);
     ui_banner_at(l, UI_HUD_Y, s, UI_FG);
 }
 

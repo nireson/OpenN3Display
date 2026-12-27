@@ -8,13 +8,14 @@
  * tools/audit/golden/expected_disp.txt by tests/test_audit_golden.py.
  *
  *   gcc -O3 -I device/analog-sdr tools/audit/golden/golden_disp.c -o golden_disp */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "n3_scale_yuv.h"
 #include "n3_overlay_yuv.h"
-#include "n3_mp4.h"
+#include "test_clip_reader.h"  /* n3_mp4.h and mp4_locate() */
 #include "n3_lat_stats.h"
 #include "n3_disp_policy.h"
 

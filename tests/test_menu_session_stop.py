@@ -168,7 +168,23 @@ def test_a_start_waits_for_a_stop_but_not_for_another_start(tmp_path: Path) -> N
         out = _locks(d, "kill() { return 0; }\n"
                         'sleep() { T=$((T + 1)); [ "$T" != 5 ] || rm -rf start.lock; }\n'
                         "start_lock_wait start && echo GOT || echo REFUSED\necho T=$T\n")
-        assert ("GOT\nT=5" if by_stop else "REFUSED\nT=0") in out
+        assert ("GOT\nT=5" if by_stop else "REFUSED\nT=2") in out
+
+
+@pytest.mark.parametrize("body", [
+    # The stop finishes after this start failed to take the lock and before it looks for the mark.
+    'kill() { rm -rf start.lock; return 0; }\nsleep() { T=$((T + 1)); }\n',
+    # The same, but its rm -rf has removed the mark and not yet the directory.
+    'kill() { rm -f start.lock/stop; return 0; }\nsleep() { T=$((T + 1)); rm -rf start.lock; }\n',
+    # Another stop has just taken the lock and marks it a moment later.
+    'kill() { [ "$T" != 0 ] || rm -f start.lock/stop; return 0; }\n'
+    'sleep() { T=$((T + 1)); : > start.lock/stop; [ "$T" != 5 ] || rm -rf start.lock; }\n',
+], ids=["released", "half-released", "not-yet-marked"])
+def test_a_start_is_not_refused_when_a_stop_ends_while_it_looks(tmp_path: Path, body: str) -> None:
+    # Goggles, 2026-12-24: 4 starts right after a stop were refused; the lock alone, 5 of 40.
+    _held(tmp_path, by_stop=True)
+    out = _locks(tmp_path, body + "start_lock_wait start && echo GOT || echo REFUSED\n")
+    assert "GOT" in out
 
 
 def test_a_stop_waits_for_a_start_and_marks_the_lock(tmp_path: Path) -> None:
