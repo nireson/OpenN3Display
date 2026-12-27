@@ -3624,7 +3624,7 @@ L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one t
 
 ## 54. DJI's own recorder during Analog (2026-12-27, one test)
 
-**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording, playback in DJI's album. Nothing of this is built in.
+**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording. Nothing of this is built in.
 
 Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
 
@@ -3633,3 +3633,9 @@ Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz
 - **Speed:** it plays about 20 % too slowly. The recorder is set to 50 a second, and the test client cannot change that. The 152 jumps in the clip's times are not lost pictures.
 - Our own recorder lost 19 to 21 % and stored half the lines on the same goggles (§52), before its priority was raised.
 - DJI's `test_record_script.sh` formats the SD card. Never run it.
+
+### 54.1 The clip was listed in DJI's album but did not play until a restart
+
+- **What happened `[LIVE]`, DJI's log:** the album opened DJI_0062 and queued "play", but the player thread of `dji_glasses` never handled it. After a restart the same clip played. Card and clip were fine both times.
+- **Cause:** `dji_media_player`, a service of its own, had frozen at 00:18:06, eight minutes earlier, while it cleaned up after a `dji_glasses` that our stop had ended. Its last log line is `removeClient:96`; the next step is taking the service's lock. `binderDied` in `libDjiMediaPlayerServer.so` holds the same lock (+0x28) while it can drop the last reference to that client, and dropping it calls `removeClient` `[OFFLINE]`. Every `dji_glasses` started later waited for it in vain. 1 of the 15 stops of that power-on froze it.
+- **Fix `[OFFLINE]`, not run on goggles:** `media_player_refresh` in the launcher and in the menu supervisor restarts the service (`dji.media_player` 0, then 1) while the UI is down, before each UI start of ours. It leaves the service alone while the Analog picture runs. UI starts by init itself, such as after a crash, are not covered.

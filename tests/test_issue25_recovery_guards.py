@@ -50,6 +50,7 @@ sleep() {{ :; }}
 claim_once() {{ (set -C; echo "$2" > "$1") 2>/dev/null; }}
 wait_radio_reset() {{ return 0; }}
 stop_glasses_clean() {{ echo STOP_CLEAN; }}
+media_player_refresh() {{ :; }}
 note_glasses_bound() {{ echo NOTE_BOUND; }}
 fake_glasses() {{ echo "LAUNCH LD_PRELOAD=$LD_PRELOAD $*" >> ./launch; }}
 pkill() {{ echo "PKILL $*"; }}
