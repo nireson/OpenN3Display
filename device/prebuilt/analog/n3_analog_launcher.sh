@@ -246,8 +246,8 @@ restore_cpu_dvfs() {
     fi
 }
 
-# Pause the media server, which steals CPU cores while Analog is active. Bind markers
-# to boot_id so a crash+reboot never alters stock state.
+# Pause the media server, which steals CPU cores while Analog is active, unless its recorder
+# was picked (media_wanted). Bind markers to boot_id so a crash+reboot never alters stock state.
 # sys_perf_log keeps running. Starting it again restarts DJI's DDR trace, and all four
 # kernel panics on record came 0.09-0.41 s after that (docs/ANALOG_RESEARCH.md 32.2).
 # PERF_MARK is only left by older versions, which did stop it.
@@ -294,32 +294,85 @@ bg_services_restore() {
     return 0
 }
 
+media_pause() {
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    [ -n "$boot" ] && [ ! -f "$MEDIA_MARK" ] && [ "$(getprop dji.media_server)" = 1 ] || return 0
+    if echo "$boot:$$" > "$MEDIA_MARK" 2>/dev/null && setprop dji.media_server 0 2>/dev/null; then
+        tries=0
+        stopped_m=0
+        while [ "$tries" -lt 15 ]; do
+            if [ "$(getprop init.svc.dji_media_server)" = stopped ]; then
+                echo "Analog RX: paused dji_media_server"
+                stopped_m=1
+                break
+            fi
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+        if [ "$stopped_m" -eq 0 ]; then
+            setprop dji.media_server 1 2>/dev/null || true
+            rm -f "$MEDIA_MARK"
+        fi
+    else
+        rm -f "$MEDIA_MARK"
+    fi
+}
+
+# DJI's recorder is a part of dji_media_server. The service stays on only when that recorder was picked
+# (dvr_mode=3) and the renderer knows it: the /vendor copy may be older than this script. su cannot reach
+# the recorder. Of the starts only start-menu waits for its renderer, and so can watch the service.
+disp_has_djirec() { tr '\0' '\n' <"$DISP_BIN" 2>/dev/null | grep -q 'djirec\.active'; }
+media_wanted() {
+    [ "${cmd:-}" = start-menu ] || return 1
+    case "$CUR_CTX" in *start_dji_system*|*dji_services*) ;; *) return 1 ;; esac
+    [ ! -e "$RUN_DIR/no_dji_rec" ] || return 1
+    grep -q '^dvr_mode=3$' "$ANALOG_HOME/analog.conf" 2>/dev/null && disp_has_djirec
+}
+
+MEDIA_KEPT=0
+MEDIA_PID=""
 bg_services_pause() {
     [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
     [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
-    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
-    [ -n "$boot" ] || return 0
-    if [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ ! -f "$MEDIA_MARK" ] && [ "$(getprop init.svc.dji_media_server)" = running ] && [ "$(getprop dji.media_server)" = 1 ]; then
-        if echo "$boot:$$" > "$MEDIA_MARK" 2>/dev/null && setprop dji.media_server 0 2>/dev/null; then
-            tries=0
-            stopped_m=0
-            while [ "$tries" -lt 15 ]; do
-                if [ "$(getprop init.svc.dji_media_server)" = stopped ]; then
-                    echo "Analog RX: paused dji_media_server"
-                    stopped_m=1
-                    break
-                fi
-                sleep 0.1
-                tries=$((tries + 1))
-            done
-            if [ "$stopped_m" -eq 0 ]; then
-                setprop dji.media_server 1 2>/dev/null || true
-                rm -f "$MEDIA_MARK"
-            fi
-        else
-            rm -f "$MEDIA_MARK"
-        fi
+    [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ "$(getprop init.svc.dji_media_server)" = running ] || return 0
+    if media_wanted; then
+        MEDIA_KEPT=1
+        MEDIA_PID="$(pidof dji_media_server 2>/dev/null)"
+        echo "Analog RX: dji_media_server stays on for DJI's recorder (pid ${MEDIA_PID:-unknown})"
+        return 0
     fi
+    media_pause
+}
+
+# A service that starts again takes VIDEO0, which the renderer holds. So once the kept one is gone, or
+# has another pid, it stays paused like in every other session. init starts a crashed service again at
+# once, so its state alone does not show a crash.
+media_kept_alive() {
+    if [ -n "$MEDIA_PID" ]; then
+        [ -d "/proc/$MEDIA_PID" ]
+    else
+        [ "$(getprop init.svc.dji_media_server)" = running ]
+    fi
+}
+media_watch() {
+    [ "$MEDIA_KEPT" = 1 ] && ! media_kept_alive || return 0
+    # A recovery or the UI's start holds the lock: look again at the next turn.
+    flock -n 9 || return 0
+    media_pause
+    if [ -f "$MEDIA_MARK" ]; then
+        MEDIA_KEPT=0
+        echo "WARN: dji_media_server ended during Analog; it stays paused until Analog ends" >&2
+    fi
+    flock -u 9
+} 9< "$RUN_DIR"
+
+# Wait for the renderer $1 of this session.
+wait_renderer() {
+    while [ "$MEDIA_KEPT" = 1 ] && kill -0 "$1" 2>/dev/null; do
+        media_watch
+        sleep 0.2   # a service that starts again takes VIDEO0 after 0.6 s
+    done
+    wait "$1"
 }
 
 # Only sessions that actually paused the running remote agent own its
@@ -421,13 +474,47 @@ services_repause() {
     return 0
 }
 
+# djirec.active (boot id, then the clip) says that our worker started DJI's recorder. That one goes on
+# without the worker, so a mark that is still there means: stop it before the DJI UI comes back.
+djirec_stop() {
+    mb=""
+    read -r mb 2>/dev/null < "$RUN_DIR/djirec.active"
+    # A reboot or a stopped service has ended the recording.
+    if [ "$mb" != "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] ||
+       [ "$(getprop init.svc.dji_media_server)" = stopped ]; then
+        rm -f "$RUN_DIR/djirec.active"
+        return 0
+    fi
+    case "$CUR_CTX" in
+        *start_dji_system*|*dji_services*) ;;
+        *)
+            echo "WARN: DJI's recorder may still be recording, and su cannot stop it; restart the goggles" >&2
+            return 0
+            ;;
+    esac
+    # An older renderer would take the unknown option for a normal start.
+    if disp_has_djirec; then
+        # The renderer goes first: it would take the kill for a failed recorder and start its own.
+        : > "$RUN_DIR/disp_stop" 2>/dev/null || true
+        disp_kill
+        pkill -9 -x n3_avc 2>/dev/null   # had its 6 s
+        echo "Analog: stopping DJI's recorder"
+        "$DISP_BIN" --djirec-stop >>"$RUN_DIR/analog_disp.log" 2>&1   # ends itself after 12 s at most
+    fi
+    [ ! -e "$RUN_DIR/djirec.active" ] || echo "WARN: DJI's recorder could not be stopped" >&2
+    return 0
+}
+
 stop_daemons() {
     rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff"
     j=0
-    while pgrep -x n3_avc >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
+    n=30
+    [ ! -e "$RUN_DIR/djirec.active" ] || n=60   # DJI's recorder needs longer to close a clip
+    while pgrep -x n3_avc >/dev/null 2>&1 && [ "$j" -lt "$n" ]; do
         sleep 0.1
         j=$((j+1))
     done
+    [ ! -e "$RUN_DIR/djirec.active" ] || djirec_stop
     restore_cpu_dvfs
     : > "$RUN_DIR/disp_stop" 2>/dev/null || true
     disp_kill
@@ -1288,7 +1375,7 @@ case "$cmd" in
         start_lock_release
         "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >>"$RUN_DIR/analog_disp.log" 2>&1 &
         echo "$!" > "$DISP_PID"
-        wait "$!"
+        wait_renderer "$!"
         trap - INT TERM HUP
         do_recover --no-ui || exit 1
         echo "ANALOG_MENU_SESSION_ENDED"

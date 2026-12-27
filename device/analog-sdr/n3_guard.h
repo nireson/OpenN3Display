@@ -35,7 +35,7 @@ static panel_fn stock_power, stock_brightness;
 typedef void (*slot_fn)(void *, void *);
 static slot_fn stock_suspend, stock_sleep_alarm, stock_sleep, stock_saver;
 static _Atomic int active, seen_key, seen_touch;
-static _Atomic unsigned keys, touches, queries, panels;
+static _Atomic unsigned keys, touches, queries, panels, rec_stops;
 static _Atomic unsigned suspends, sleep_alarms, sleeps, savers, motions;
 typedef void (*motion_fn)(void *, int);
 static motion_fn stock_motion;
@@ -89,6 +89,40 @@ int media_recorder_get_param(void *handle, void *p) {
     }
     poll_fn next = GUARD_NEXT(stock_param, "media_recorder_get_param");
     return next ? next(handle, p) : -1;
+}
+/* DJI's UI stops the goggles' recording whenever the radio link to a drone changes: at each start of
+ * its own and at a radio reset (HdvtManager::modemStateChangeEvent, read in the library). While our
+ * worker records with DJI's recorder it keeps djirec.active locked: refuse the UI's stop then. This
+ * cannot wait for `active`, which comes later than that stop. A worker that died holds no lock, and
+ * DJI's UI may stop again. */
+#ifndef N3_GUARD_DJIREC
+#define N3_GUARD_DJIREC "/data/local/tmp/odji/djirec.active"
+#endif
+#if !defined _WIN32 || defined N3_GUARD_TEST_LOCK
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+static int djirec_live(void) {
+    int fd = open(N3_GUARD_DJIREC, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    int held = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+    close(fd);
+    return held;
+}
+#else /* host tests on Windows, which has no flock */
+static int djirec_live(void) { return 0; }
+#endif
+typedef int (*rec_stop_fn)(void *, int);
+static rec_stop_fn stock_rec_stop;
+int media_recorder_stop(void *handle, int id) {
+    if (id == 0 && djirec_live()) {
+        rec_stops++;
+        return 0;
+    }
+    rec_stop_fn next = GUARD_NEXT(stock_rec_stop, "media_recorder_stop");
+    return next ? next(handle, id) : -1;
 }
 int duss_hal_display_panel_set_power(void *h, const uint32_t *p) {
     if (active && p && p[0] == 0x1b && !p[2]) {
@@ -319,7 +353,13 @@ static void *guard_loop(void *unused) {
     (void)unused;
     char token[96], owner[96] = {0};
     unsigned tick = 0, misses = 0;
+    int stop_logged = 0;
     while (1) {
+        /* From this thread: a log write can wait for the disk, and the stop came from the UI's own. */
+        if (rec_stops && !stop_logged) {
+            stop_logged = 1;
+            mlog("Analog records with DJI's recorder: refused a stop from DJI's UI");
+        }
         int want = read_lease(token);
         pthread_mutex_lock(&ui_lock);
         int ready = seen_key && seen_touch && saved.enable && saved.order == 2 && !guard_ack_busy();
@@ -333,9 +373,9 @@ static void *guard_loop(void *unused) {
                 char msg[224];
                 snprintf(msg, sizeof msg,
                          "Analog released (lease=%d display=%d): keys=%u touch=%u clip=%u panel=%u "
-                         "idle(suspend/alarm/sleep/saver)=%u/%u/%u/%u motion=%u",
+                         "idle(suspend/alarm/sleep/saver)=%u/%u/%u/%u motion=%u recstop=%u",
                          want, display != NULL, keys, touches, queries, panels, suspends,
-                         sleep_alarms, sleeps, savers, motions);
+                         sleep_alarms, sleeps, savers, motions, rec_stops);
                 mlog(msg);
             }
         } else if (step == GUARD_ACTIVATE) {

@@ -192,6 +192,12 @@ DVR_SCENARIOS = (
     "test_silent_worker_is_stopped_after_the_first_status_wait",
     "test_capture_gap_up_to_the_limit_is_tolerated",
     "test_no_sd_card_and_avi_mode",
+    "test_dji_record_and_stop",
+    "test_dji_exit_codes",
+    "test_dji_lost_worker_is_ended_before_ours_starts",
+    "test_dji_left_over_is_ended_before_another_format",
+    "test_dji_user_stop_wins_at_every_step",
+    "test_dji_no_fallback_without_card_or_session",
     "test_replay_open_failure_and_busy_service",
     "test_guard_attach_refresh_and_loss",
     "test_guard_lost_without_ack_or_lease",
@@ -385,4 +391,4 @@ def test_dvr_start_waits_for_the_mp4_worker() -> None:
     src = (ROOT / "src/openn3display/analog.py").read_text(encoding="utf-8")
     body = src[src.index("def set_dvr("):src.index("def list_dvr_clips(")]
     wait = body[body.index("while ! grep -q '^recording=1' avc.status analog.status"):]
-    assert "-lt 50" in wait[:200] and 'if act == "start"' in wait[:400]
+    assert "-lt 114" in wait[:200] and 'if act == "start"' in wait[:400]

@@ -135,8 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     p_advr.add_argument("action", choices=["start", "stop", "toggle", "list", "pull"])
     p_advr.add_argument("--out-dir", default=None)
     p_advr.add_argument("--clip", help="Remote path reported by analog-dvr list")
-    p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd"], default="auto",
-                        help="auto records MP4, then AVI if MP4 fails. Every format needs an SD card in the goggles")
+    p_advr.add_argument("--format", choices=["auto", "avi", "mp4", "mp4-osd", "dji"], default="auto",
+                        help="auto records MP4, then AVI if MP4 fails, or with DJI's recorder if that is picked "
+                             "on the goggles. Every format needs an SD card in the goggles")
 
     args = ap.parse_args(argv)
     cfg = load_settings()

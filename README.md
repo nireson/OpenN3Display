@@ -100,7 +100,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 
 ### Recording (DVR)
 
-- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip) or *AVI*.
+- **Recording to the SD card** as 1080p MP4 at about 60 fps, with AVI as a fallback. **Settings > Recording** picks *MP4 clean*, *MP4 + HUD* (with the goggles' text in the clip), *AVI* or *DJI* (DJI's own recorder, not yet proven on goggles).
 - **The Clips tile** replays the newest clips on the goggles, and the app copies the last one to the PC.
 
 <details>
@@ -117,7 +117,7 @@ The [setup guide](docs/SETUP.md) explains every step.
 - **Renderer:** `n3_analog_disp` draws straight to `/dev/dji_display`. The default `HYBRID` mode needs 7.4–7.5 ms per frame in 16:9 and 9.2 ms in 4:3, of 16.7 ms available.
 - **Recording:** hardware H.264 at 12 Mbit/s. It needs an SD card, keeps 256 MiB free, and a clip survives a crash with at most about 3 s lost. Clips recorded on 2026-12-26 had lost about a fifth of their pictures; the repair is in, and not yet confirmed on goggles. Replay on the goggles uses their hardware decoder: a 1080p clip plays at its real speed with every picture (2,003 of 2,003 in 41 s, 2026-12-26, in a session started over USB; from the goggles' own menu not tried yet). If the decoder fails, a slower software one goes on.
 - **Menu start:** the menu shows `Loading menu` until DJI's joystick is ready, about 24 s after the start; if it is not ready after 60 s, OK only starts and stops recording and channels are changed from the PC app.
-- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards.
+- **While Analog runs**, `dji_gfsk_agent` and `dji.media_server` are paused and started again afterwards. With **Recording** set to *DJI* before the start, `dji.media_server` stays on, because DJI's recorder is a part of it. That holds only for a session started from the goggles' own menu after a power-on; in any other one our own recorder takes over.
 
 Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
 

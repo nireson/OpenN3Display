@@ -1147,7 +1147,7 @@ class AnalogController:
             return False, "Analog was started again on the goggles, so it is still running."
         state = self.dev.shell(
             "cd /data/local/tmp/odji || exit 1; "
-            "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request; "
+            "for f in analog-on analog-ack gfsk.saved media_server.saved sys_perf_log.saved avc.request djirec.active; "
             'do [ ! -e "$f" ] || exit 1; done; '
             "grep -c 0x1c00 /proc/net/unix"
         )
@@ -1223,7 +1223,7 @@ class AnalogController:
         act = action.strip().lower()
         if act not in ("start", "stop", "toggle"):
             return False, f"Invalid DVR action {action!r} (expected start, stop, or toggle)"
-        if preset not in ("auto", "avi", "mp4", "mp4-osd"):
+        if preset not in ("auto", "avi", "mp4", "mp4-osd", "dji"):
             return False, f"Invalid DVR preset {preset!r}"
         if not self._has_adb():
             return False, "ADB not connected"
@@ -1242,16 +1242,21 @@ class AnalogController:
             f"else echo 'record-{act}' >> analog.cmd || exit 1; fi; "
             "sleep 0.6; i=0; "
             + (
-                # The MP4 worker reports only once the encoder is up, about a second in.
-                "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null "
-                "&& [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
+                # The MP4 worker reports only once the encoder is up, about a second in. DJI's recorder
+                # may need 6 s to answer, and our own takes over when it does not: up to 12 s in all, but
+                # after 5 s only while a recorder still starts.
+                "while ! grep -q '^recording=1' avc.status analog.status 2>/dev/null && [ $i -lt 114 ] "
+                "&& { [ $i -lt 50 ] || [ -f avc.request ] || [ -f djirec.active ]; }; "
+                "do sleep 0.1; i=$((i+1)); done; "
                 if act == "start"
-                else "while [ ! -f avc.request ] && grep -q '^recording=1' avc.status 2>/dev/null "
-                "&& [ $i -lt 25 ]; do sleep 0.1; i=$((i+1)); done; "
+                # DJI's recorder that still starts cannot be stopped before it records.
+                else "while [ ! -f avc.request ] "
+                "&& grep -q -e '^recording=1' -e '^state=starting' avc.status 2>/dev/null "
+                "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
             +
             "if [ -f avc.status ]; then cat avc.status; else cat analog.status; fi",
-            timeout=9.0,
+            timeout=20.0 if act == "start" else 13.0,
         )
         if r.returncode:
             return False, "DVR control failed or the renderer did not acknowledge the request."
@@ -1286,8 +1291,9 @@ class AnalogController:
             f"for d in {' '.join(DVR_ROOTS)}; do "
             '[ -d "$d" ] || continue; for f in "$d"/*.[aA][vV][iI] "$d"/*.[mM][pP]4 "$d"/*.[mM][oO][vV]; do '
             '[ -f "$f" ] && [ ! -L "$f" ] && [ "$f" != "$busy" ] || continue; '
-            'case "$f" in */100MEDIA/DJI_*) '
-            '[ "$(dd if="$f" bs=1 skip=44 count=13 2>/dev/null)" = OpenN3Display ] || continue;; esac; '
+            # DJI's own clips stay out of the list: ours carry a mark, in a .MOV of DJI's recorder at 80.
+            'case "$f" in */100MEDIA/DJI_*) at=44; case "$f" in *.[mM][oO][vV]) at=80;; esac; '
+            '[ "$(dd if="$f" bs=1 skip=$at count=13 2>/dev/null)" = OpenN3Display ] || continue;; esac; '
             "stat -c '%Y %s %n' \"$f\" 2>/dev/null; done; done",
             timeout=15.0,
         )

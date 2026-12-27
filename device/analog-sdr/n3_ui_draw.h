@@ -70,7 +70,7 @@ typedef struct {
     const n3_menu *menu; const hud_view *hud;
     const char *channel; unsigned mhz; int db;            /* "A1"; mhz 0: unknown */
     unsigned searching;                                   /* MHz the receiver looks at now; 0: no search */
-    int rec_s, status_line;                               /* rec_s -1: not recording */
+    int rec_s, status_line;                               /* rec_s -1: not recording, -2: starting */
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
     const char *clip_name[3]; int clip_pick;              /* the clips page: up to 3 names, the selected one */
     const char *clip_note;                                /* no names: "Stop recording first"; NULL: none yet */
@@ -404,7 +404,8 @@ static const char *ui_help(int tile, const char *value, int recording)
     case TILE_BACK: return "Back to More";
     case SET_FORMAT:
         return recording ? "Stop recording first" : UI_IS("AVI") ? "Bigger files, simple format"
-             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it" : "MP4 of the picture alone";
+             : UI_IS("MP4 + HUD") ? "MP4 with the goggles' text on it"
+             : UI_IS("DJI") ? "Whole screen, DJI's own recorder" : "MP4 of the picture alone";
     case SET_BRIGHTNESS: return "Lifts or darkens everything";
     case SET_CONTRAST: return "Gap between dark and light";
     case SET_SHARPNESS:
@@ -491,7 +492,7 @@ static void ui_tile_of(ui_list *l, const ui_view *v, int kind, int x, int y, int
     case TILE_RECORD:
         icon = v->rec_s >= 0 ? UI_REC_ON : UI_REC_OFF;
         if (v->rec_s >= 0) snprintf(text, sizeof text, "%d min", v->rec_s / 60);
-        value = v->rec_s >= 0 ? text : "Off";
+        value = v->rec_s >= 0 ? text : v->rec_s == -1 ? "Off" : "Starting";
         break;
     case TILE_FIND: value = "Search"; break;
     case TILE_CLIPS: value = "Play"; break;
@@ -539,7 +540,7 @@ static void ui_tile_page(ui_list *l, const ui_view *v)
     const int kind = menu_tile(m->page, m->row, m->col);
     ui_help_tile(l, UI_TILE_Y + rows * step,
                  m->page == MP_MORE && kind == TILE_BACK ? "Back to the first page"
-                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s >= 0));
+                 : ui_help(kind, kind < SET_COUNT ? v->value[kind] : "", v->rec_s != -1));
 }
 
 /* The channel the cursor is on, then the 40 channels: the cursor white, the tuned one outlined. */

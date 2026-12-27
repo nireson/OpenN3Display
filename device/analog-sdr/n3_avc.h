@@ -23,6 +23,8 @@
 #define DVR_DIR "/data/local/tmp/odji/"
 #define AVC_REQUEST DVR_DIR "avc.request"
 #define AVC_STATUS DVR_DIR "avc.status"
+#define DJIREC_ACTIVE DVR_DIR "djirec.active" /* DJI's recorder may be recording for us (n3_djirec.h) */
+#define DJIREC_OFF "service off"              /* its cause when DJI's service is paused */
 #define SD_ROOT "/mnt/media_rw/sdcard0"
 #define SD_FOLDER SD_ROOT "/DCIM/100MEDIA"
 #define BENCH_FOLDER DVR_DIR "dvr"
@@ -388,14 +390,17 @@ static FILE *avc_open(int bench) {
 /* Heartbeat for the renderer's watchdog (n3_dvr.h): rewritten at least once a
  * second while the worker runs, capture gap or not. state is one of
  * recording, rollover, saved, stopped, error:<what>. */
-static void avc_status(int active, const char *state) {
+static void avc_status_put(int active, unsigned frames, const char *file, unsigned segment, const char *state) {
     int fd = open(AVC_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return;
     int ok = dprintf(fd, "recording=%d\ndvr_frames=%u\ndvr_file=%s\nsegment=%u\nstate=%s\n", active,
-                     enc.movie.count, enc.path, avc_segment, state);
+                     frames, file, segment, state);
     if (!close(fd) && ok > 0)
         rename(AVC_STATUS ".tmp", AVC_STATUS);
+}
+static void avc_status(int active, const char *state) {
+    avc_status_put(active, enc.movie.count, enc.path, avc_segment, state);
 }
 
 /* ---- Picture thread ---- */

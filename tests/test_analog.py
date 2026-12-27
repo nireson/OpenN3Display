@@ -181,6 +181,7 @@ def test_mixed_dvr_media_and_safe_pull(tmp_path):
     result.stdout = f"DISP=1\nrecording=1\ndvr_frames=522\ndvr_file={first}\nrecording=0\n"
     assert ctl.set_dvr("start", "mp4-osd")[0]
     assert "start mp4-osd" in ctl.dev.shell.call_args.args[0]
+    assert ctl.set_dvr("start", "dji")[0] and "echo 'start dji' >" in ctl.dev.shell.call_args.args[0]
     assert not ctl.set_dvr("stop")[0]
     assert not ctl.set_dvr("start", "bad;exit")[0]
     st = ctl.query_analog_status(persist_armed=False)
@@ -199,6 +200,8 @@ def test_cli_dvr_format_and_clip(monkeypatch, tmp_path):
     ctor.return_value.set_dvr.return_value = (True, "OK")
     assert cli.main(["analog-dvr", "start", "--format", "mp4-osd"]) == 0
     ctor.return_value.set_dvr.assert_called_once_with("start", "mp4-osd")
+    assert cli.main(["analog-dvr", "start", "--format", "dji"]) == 0
+    ctor.return_value.set_dvr.assert_called_with("start", "dji")
     clip = "/data/local/tmp/odji/dvr/N3_0003.MP4"
     ctor.return_value.pull_dvr_clip.return_value = (True, tmp_path, "OK")
     assert cli.main(["analog-dvr", "pull", "--clip", clip, "--out-dir", str(tmp_path)]) == 0

@@ -1224,6 +1224,12 @@ static void draw_pages(void)
     v.rec_s = 134;
     draw_checked(&v, r);
     CHECK(drew("2 min"));
+    v.rec_s = -2; /* DJI's recorder needs a second or more */
+    draw_checked(&v, r);
+    CHECK(drew("Starting") && !drew("Off") && !drew_part("..."));
+    CHECK(!strcmp(ui_help(SET_FORMAT, "DJI", 0), "Whole screen, DJI's own recorder"));
+    v.rec_s = 134;
+    draw_checked(&v, r);
     second = screen;
     menu_key(&g_m, MK_DOWN, 11 * S);
     draw_checked(&v, r);
@@ -1238,6 +1244,17 @@ static void draw_pages(void)
     CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && drew("Receiver") &&
           drew("Quad") && drew("Recording") && drew("MP4 + HUD") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
     CHECK(drew("Brightness, contrast and more"));
+    for (int i = 0; menu_tile(MP_MORE, g_m.row, g_m.col) != SET_FORMAT; i++) {
+        CHECK(i < 8);
+        g_m.row = i / 2;
+        g_m.col = i % 2;
+    }
+    draw_checked(&v, r);
+    CHECK(!drew("Stop recording first"));
+    v.rec_s = -2; /* it cannot be changed while DJI's recorder starts either */
+    draw_checked(&v, r);
+    CHECK(drew("Stop recording first"));
+    v = view(MP_MORE);
     v.picture_adjusted = 1;
     v.filters_on = 3;
     draw_checked(&v, r);
@@ -1324,7 +1341,7 @@ static void draw_help(void)
     static const char *const onoff[] = { "On", "Off", NULL };
     static const char *const values[SET_COUNT][10] = {
         [SET_ANTENNA] = { "Auto", "2", "3", "Dual", "Quad", "Dual, 1 now", "Dual, 4 now", "Quad, 1 now", "Quad, 2 now" }, [SET_SHARPNESS] = { "Off", "Low", "Medium", "High" },
-        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD" },
+        [SET_STANDARD] = { "Auto", "NTSC", "PAL" }, [SET_FORMAT] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" },
         [SET_VSIGN] = { "+1", "-1" },
         [SET_RF_BW] = { "10 MHz", "20 MHz", "10 MHz next start", "20 MHz next start", "10 MHz, 20 failed", "20 MHz failed",
                         "10 MHz only" },

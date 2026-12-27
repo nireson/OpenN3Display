@@ -173,7 +173,7 @@ static inline uint64_t now_us(void)
 }
 
 static const char k_band_names[5] = { 'R', 'F', 'E', 'B', 'A' }; /* frequencies: k_ui_mhz */
-static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD */
+static int dvr_mode; /* 0: MP4, 1: AVI, 2: MP4 + HUD, 3: DJI's recorder */
 #define SATURATION_MIN 30
 #define SATURATION_MAX 120
 #define SATURATION_STEP 10
@@ -1004,6 +1004,7 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
 }
 
 #include "n3_dvr.h"
+#include "n3_djirec.h"
 #define SCAN_FIFO (DISPLAY_FIFO_PRIO + 1)
 #include "n3_scan_out.h"
 
@@ -1569,7 +1570,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         } else if (strcmp(k, "osd") == 0) {
             ic->show_osd = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "dvr_mode") == 0) {
-            if (atoi(v) >= 0 && atoi(v) <= 2) dvr_mode = atoi(v);
+            if (atoi(v) >= 0 && atoi(v) <= 3) dvr_mode = atoi(v);
         } else if (strcmp(k, "saturation") == 0) {
             int value = atoi(v);
             if (value >= SATURATION_MIN && value <= SATURATION_MAX && value % SATURATION_STEP == 0)
@@ -1622,7 +1623,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
 /* One line in the log for each change made in the menu: the name on its tile and the new value. */
 static void log_setting(const input_ctl_t *ic, menu_setting_t set)
 {
-    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
+    static const char *const std[3] = { "Auto", "NTSC", "PAL" }, *const fmt[4] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" };
     const char *word = NULL;
     int n = 0;
     switch (set) {
@@ -1678,7 +1679,7 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         ic->show_osd = !ic->show_osd;
         break;
     case SET_FORMAT:
-        if (!worker && !avi_active) dvr_mode = (dvr_mode + 3 + delta) % 3;
+        if (!worker && !avi_active) dvr_mode = (dvr_mode + 4 + delta) % 4;
         else return; /* not while it records */
         break;
     case SET_AUTOLEVEL:
@@ -1889,7 +1890,7 @@ static int strip_visible(const uint32_t *strip)
 static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age, uint64_t now)
 {
     static const char *const std[3] = { "Auto", "NTSC", "PAL" };
-    static const char *const fmt[3] = { "MP4 clean", "AVI", "MP4 + HUD" };
+    static const char *const fmt[4] = { "MP4 clean", "AVI", "MP4 + HUD", "DJI" };
     static const char *const sharp[SHARPNESS_MAX + 1] = { "Off", "Low", "Medium", "High" };
     static hud_view hud;
     static char sat[8], trying[32], bright[8], contr[8], gam[8], ant_label[8], left_key[32];
@@ -1929,7 +1930,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
     return (ui_view){
         .menu = &ic->menu, .hud = &hud, .channel = ic->chan.name, .mhz = ic->chan.mhz, .db = shm->signal_db,
         .searching = scanning ? shm->freq_mhz : 0,
-        .rec_s = worker ? (int)((now - started) / 1000000u)
+        .rec_s = worker ? rec_seconds(now)
                : shm->hud_meta & (1u << 10) ? (int)((shm->hud_meta >> 11) & 0x1fffu) : -1,
         .status_line = ic->show_osd && !searching,
         .notice = notice, .notice_bad = notice && dvr_notice_bad,
@@ -1975,6 +1976,10 @@ int main(int argc, char **argv)
         _exit(avc_run(1, 1, 0));
     if (argc == 4 && !strcmp(argv[1], "--avc"))
         _exit(avc_run(0, atoi(argv[2]), atoi(argv[3])));
+    if (argc == 2 && !strcmp(argv[1], "--djirec"))
+        _exit(djirec_run());
+    if (argc == 2 && !strcmp(argv[1], "--djirec-stop"))
+        _exit(djirec_stop_run());
     /* The replay's hardware decoder (n3_vdec.h): its process, and the bench check of it. */
     if (argc == 3 && !strcmp(argv[1], "--vdec"))
         _exit(vdec_main(atoi(argv[2])));
@@ -2083,6 +2088,13 @@ int main(int argc, char **argv)
 
     int8_t plane = PLANE_VIDEO0;
     rc = disp_acquire(disp_inst, ACQUIRE_MODE_DISP, &plane);
+    /* dji_media_server takes VIDEO0 for a moment after each of its starts, and it may run now (dvr_mode 3) */
+    for (int i = 0; rc != 0 && i < 15 && !g_stop; ++i) {
+        usleep(200000);
+        plane = PLANE_VIDEO0;
+        rc = disp_acquire(disp_inst, ACQUIRE_MODE_DISP, &plane);
+        fprintf(stderr, "VIDEO0 acquire, try %d: ret=%d\n", i + 2, rc);
+    }
     if (rc != 0 || plane != PLANE_VIDEO0) { fprintf(stderr, "VIDEO0 acquire plane=%d ret=%d\n", plane, rc); _exit(1); }
 
     duss_disp_blend_t bl;
@@ -2642,7 +2654,8 @@ report:;
     if (atomic_load(&svc.done) == SVC_SPAWN && svc.spawn_pid > 0) worker = svc.spawn_pid;
     if (worker) {
         unlink(AVC_REQUEST);
-        for (int i=0; i<150 && waitpid(worker,NULL,WNOHANG)==0; ++i) usleep(20000);
+        /* 3 s; 6 s for DJI's recorder to close its file */
+        for (int i=0; i<300 && (i<150 || access(DJIREC_ACTIVE, F_OK)==0) && waitpid(worker,NULL,WNOHANG)==0; ++i) usleep(20000);
     }
     fprintf(stderr, "n3_analog_disp: exiting cleanly after %u frames\n", frames);
     free(work_canvas);

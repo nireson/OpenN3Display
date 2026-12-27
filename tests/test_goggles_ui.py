@@ -159,7 +159,7 @@ def test_settings_send_what_the_old_menu_sent() -> None:
         # Advanced: the two weak-signal filters (live) and the Bandwidth for the next start
         "set-chroma-smooth %d", "set-weak-adapt %d", "set-bw %d"}
     assert "k_ant_cmds[ic->ant_mode]" in setting and "save_analog_conf(ic);" in setting
-    assert re.search(r"if \(!worker && !avi_active\) dvr_mode = ", setting)
+    assert "if (!worker && !avi_active) dvr_mode = (dvr_mode + 4 + delta) % 4;" in setting
     for kind in ("SET_ASPECT", "SET_SATURATION", "SET_BW", "SET_STANDARD", "SET_STATUS_LINE", "SET_FORMAT",
                  "SET_AUTOLEVEL", "SET_ANTENNA", "SET_VSIGN", "SET_BRIGHTNESS", "SET_CONTRAST",
                  "SET_SHARPNESS", "SET_GAMMA", "SET_DESPIKE", "SET_MONO_COMB", "SET_RF_BW", "SET_CHROMA_SMOOTH",

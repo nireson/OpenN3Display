@@ -3624,7 +3624,7 @@ L1C corrects the receiver's DC offset in two ways: a slow one, and a quick one t
 
 ## 54. DJI's own recorder during Analog (2026-12-27, one test)
 
-**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording. Nothing of this is built in.
+**Not proven:** a session started from the goggles' menu or right after power-on, a weak signal, a long recording. Built in since as the choice "DJI" under Recording, tested on the PC only (AGENT_KT §7.2 item 17).
 
 Started with `N3_KEEP_MEDIA=1`, so that `dji_media_server` stays up, QUAD 20 MHz, guarded UI attached, SD card taken back from USB. 60 s were recorded with DJI's `/system/bin/test_record_client -m 1` in `dji_services` `[LIVE]`.
 
