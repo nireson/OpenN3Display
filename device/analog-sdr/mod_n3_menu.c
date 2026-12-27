@@ -180,8 +180,12 @@ static void load_choice(void)
     seen = st.st_mtim;
 }
 
+/* Before anything is read or saved here: what an earlier version saved is dropped, once. */
+static void settings_ready(void) { (void)conf_start_fresh(PATH_ANALOG_CONF, PATH_CHOICE_CONF, ANALOG_CONF_VERSION); }
+
 static void save_choice(void)
 {
+    settings_ready();
     int fd = open(PATH_CHOICE_CONF, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     const char buf[4] = { (char)('0' + g_sel_band), ' ', (char)('0' + g_sel_ch), '\n' };
@@ -335,10 +339,11 @@ static void set_ch(void *obj, int val)
 }
 
 /* analog.conf is the renderer's own settings file; it reads it when Analog starts. */
-static int get_shape(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "aspect169", 1) ? 0 : 1; }
+static int get_shape(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CONF, "aspect169", CONF_ASPECT169_DEFAULT) ? 0 : 1; }
 static void set_shape(void *obj, int val)
 {
     (void)obj;
+    settings_ready();
     if (val == 0 || val == 1) (void)conf_set_int(PATH_ANALOG_CONF, "aspect169", !val);
 }
 
@@ -346,6 +351,7 @@ static int get_status(void *obj) { (void)obj; return conf_get_int(PATH_ANALOG_CO
 static void set_status(void *obj, int val)
 {
     (void)obj;
+    settings_ready();
     (void)conf_set_int(PATH_ANALOG_CONF, "osd", val != 0);
 }
 /* The same as a list: 0 On, 1 Off */
@@ -577,6 +583,7 @@ static void mod_n3_menu_init(void)
     g_inited = 1;
     if (!check_crash_guard()) return;
     if (resolved) guard_arm();
+    settings_ready();
     load_choice();
 
     g_ew_new_obj  = (fn_ew_new_obj_t)dlsym(RTLD_DEFAULT, "EwNewObjectIndirect");

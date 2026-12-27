@@ -60,9 +60,6 @@
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
-/* 2: HYBRID default. 3: chroma_smooth is a choice (v0.6.0 saved its old default, 1, under conf_v=2). 4: so is rf_bw=4
- * (up to v0.6.3 10 MHz was the default and saved as such). */
-#define ANALOG_CONF_VERSION 4
 #define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 #define STATUS_PATH "/data/local/tmp/odji/analog.status"
 #define SCAN_RESULTS_PATH "/data/local/tmp/odji/scan-results.txt"
@@ -260,6 +257,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
 #include "n3_overlay_yuv.h"
 #include "n3_ui_draw.h"
 #include "n3_channel.h"
+#include "n3_conf.h"
 #include "n3_lat_stats.h"
 #include "n3_disp_policy.h"
 #include "n3_vsync.h"
@@ -1371,10 +1369,10 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->ch_idx = ch_idx;
     ic->std_mode = 0;     /* AUTO */
     ic->fast_bw = 0;      /* QUALITY COLOR */
-    ic->auto_level = 0;   /* OFF default */
+    ic->auto_level = MENU_AUTO_LEVEL_DEFAULT;
     ic->ant_mode = ANT_DEFAULT; /* Ignore legacy ant= entries. Manual selection lasts one session. */
     ic->vsign_pos = 1;    /* +1 (SMPTE 170M) */
-    ic->aspect_16_9 = 1;  /* 16:9 FULL */
+    ic->aspect_16_9 = CONF_ASPECT169_DEFAULT;
     ic->show_osd = show_osd;
     ic->saturation = 100; /* standard level: 60 looked dull indoors on the live picture */
     ic->brightness = ic->contrast = ic->gamma = 0;   /* picture tuning: levels neutral */
@@ -1500,9 +1498,8 @@ static void picture_adj_text(char *out, size_t n, int value)
     snprintf(out, n, value ? "%+d" : "%d", value);
 }
 
-/* At the start, only what differs from the receiver's own defaults (levels 0, the filters on): with an old
- * conf, or none, nothing more is sent than before, and a value a bench script gave the receiver is not undone.
- * A saved despike=0, mono_comb=0, chroma_smooth=0 or weak_adapt=0 is a choice and is sent. */
+/* At the start, only what differs from the receiver's own start (levels 0, Chroma smooth off, the other filters on),
+ * so a value a bench script gave the receiver is not undone. */
 static void send_picture_tuning(const input_ctl_t *ic)
 {
     char cmd[192], *p = cmd;
@@ -1515,7 +1512,7 @@ static void send_picture_tuning(const input_ctl_t *ic)
         p += snprintf(p, (size_t)(end - p), "set-despike %d\n", ic->despike);
     if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)
         p += snprintf(p, (size_t)(end - p), "set-mono-comb %d\n", ic->mono_comb);
-    if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)
+    if (ic->chroma_smooth)
         p += snprintf(p, (size_t)(end - p), "set-chroma-smooth %d\n", ic->chroma_smooth);
     if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)
         p += snprintf(p, (size_t)(end - p), "set-weak-adapt %d\n", ic->weak_adapt);
@@ -1525,9 +1522,11 @@ static void send_picture_tuning(const input_ctl_t *ic)
 static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
 {
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
-    FILE *fp = fopen(ANALOG_CONF_PATH, "r");
+    if (conf_start_fresh(ANALOG_CONF_PATH, CHOICE_CONF_PATH, ANALOG_CONF_VERSION))
+        fprintf(stderr, "n3_analog_disp: no settings of this version yet: the defaults\n");
+    /* Also when that failed (a full /data): nothing of an earlier version counts. */
+    FILE *fp = conf_get_int(ANALOG_CONF_PATH, "conf_v", 0) >= ANALOG_CONF_VERSION ? fopen(ANALOG_CONF_PATH, "r") : NULL;
     const int have_conf = fp != NULL;
-    int conf_v = 0, saved_rf_bw = 0, saved_chroma = -1;
     char line[64];
     while (fp && fgets(line, sizeof line, fp)) {
         char *eq = strchr(line, '=');
@@ -1547,12 +1546,10 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             if (x >= 0 && x <= 2) ic->std_mode = x;
         } else if (strcmp(k, "fast_bw") == 0) {
             ic->fast_bw = atoi(v) ? 1 : 0;
-        } else if (strcmp(k, "conf_v") == 0) {
-            conf_v = atoi(v);
         } else if (strcmp(k, "rf_bw") == 0) {
             /* Shown and saved only. Never sent: the receiver reads it at its next start (pick_startup_bw),
              * because a bw change on a live radio is a site=5 trigger (audit P0-5). */
-            saved_rf_bw = atoi(v);
+            ic->rf_bw = atoi(v) == 4 ? 4 : 5; /* as menu_conf_rf_bw in the receiver */
         } else if (strcmp(k, "auto_level") == 0) {
             ic->auto_level = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "vsign") == 0) {
@@ -1579,17 +1576,14 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
         } else if (strcmp(k, "mono_comb") == 0) {
             ic->mono_comb = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "chroma_smooth") == 0) {
-            saved_chroma = atoi(v) ? 1 : 0;
+            ic->chroma_smooth = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "weak_adapt") == 0) {
             ic->weak_adapt = atoi(v) ? 1 : 0;
         }
     }
     if (fp) fclose(fp);
-    /* conf_v=2 saved chroma_smooth=1 as v0.6.0's default. A saved preset= is not read: the decoder is always HYBRID. The
-     * older one (set-preset 0 in analog.cmd, until the next start) decodes at about 36 fps with lat_us near 40 ms
-     * (ANALOG_RESEARCH section 37). */
-    if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4; /* as menu_conf_rf_bw in the receiver */
-    if (saved_chroma >= 0 && conf_v >= 3) ic->chroma_smooth = saved_chroma;
+    /* A saved preset= is not read: the decoder is always HYBRID. The older one (set-preset 0 in analog.cmd, until the
+     * next start) decodes at about 36 fps with lat_us near 40 ms (ANALOG_RESEARCH section 37). */
     /* dvr_mode= and rec_mode= of earlier versions are not read: there is no choice of recorder (n3_dvr.h). */
     /* Always push the decoder preferences (defaults when there is no conf), so the
      * daemon and this renderer agree from the first frame. Never set-bw here: the
@@ -1607,7 +1601,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     send_analog_cmd(ic->cmd_path, cmd);
     send_picture_tuning(ic);
     fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d ant=%s vsign=%d)\n",
-            !have_conf ? "defaults, no" : (conf_v >= ANALOG_CONF_VERSION ? "loaded" : "migrated"), ANALOG_CONF_PATH,
+            have_conf ? "loaded" : "defaults, no", ANALOG_CONF_PATH,
             ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
 }
 
@@ -1885,7 +1879,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
         .notice = notice, .notice_bad = notice && dvr_notice_bad,
         .tall = !ic->aspect_16_9,
         .picture_adjusted = ic->brightness || ic->contrast || ic->gamma || ic->sharpness || ic->fast_bw || ic->std_mode ||
-                            ic->saturation != 100 || ic->auto_level || !ic->vsign_pos,
+                            ic->saturation != 100 || ic->auto_level != MENU_AUTO_LEVEL_DEFAULT || !ic->vsign_pos,
         .filters_on = !!ic->despike + !!ic->mono_comb + !!ic->chroma_smooth + !!ic->weak_adapt,
         .hits = scan_hit_bits(ic->read.hits, ic->read.n_hits),
         .batt_pct = ic->read.goggles_pct, .trend = trend, .left_shown = left_shown,

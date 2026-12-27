@@ -87,6 +87,18 @@ def test_an_update_lists_only_what_the_goggles_do_not_have_yet() -> None:
     assert points(__version__) == ()  # other files of the same version: nothing new to promise
 
 
+def test_the_card_says_when_the_goggles_settings_start_fresh() -> None:
+    """The first update after 0.6.3 drops what the goggles had saved (conf_start_fresh). Later updates keep it."""
+    assert flow.LAST_WITH_OLD_SETTINGS == "0.6.3"
+    with patch.object(flow, "LAST_WITH_OLD_SETTINGS", "0.3.3"):
+        for how in ("older", "damaged"):
+            for version, fresh in (("", True), ("0.2.1", True), ("0.3.3", True), ("0.3.4", False), ("0.6.2", False)):
+                offer = flow.offer(model(goggles(how, how, version=version)))
+                assert offer is not None and "recordings" in offer.note
+                assert ("start fresh" in offer.note, "Keeps your channel" in offer.note) == (fresh, not fresh), version
+    assert "kept" not in flow._done_view(model(OLD)).sub  # true after every update
+
+
 def test_same_version_offers_no_update() -> None:
     m = model(goggles())
     strip = flow.version_strip(m)

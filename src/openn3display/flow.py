@@ -37,6 +37,7 @@ WHATS_NEW: dict[str, tuple[str, ...]] = {
 }
 MAX_NEWS = 4  # lines on the card
 SUPPORTED_FIRMWARE = "01.00.0900"
+LAST_WITH_OLD_SETTINGS = "0.6.3"  # what the goggles saved up to here is dropped once (n3_conf.h, conf_start_fresh)
 KEPT = "The DJI screen stayed on. Nothing was changed on the goggles."
 UNCHANGED = "Nothing has been changed on the goggles."
 PENDING = "An earlier install or update is still unfinished on the goggles. The app sorts that out first."
@@ -418,7 +419,7 @@ def _restart_view(m: Model) -> View:
 
 
 def _done_view(m: Model) -> View:
-    title, sub = "Analog is up to date", f"Your goggles now run {__version__}. Your channel and settings were kept."
+    title, sub = "Analog is up to date", f"Your goggles now run {__version__}."
     if m.first_time:
         title, sub = "Analog is ready", f"Version {__version__} is installed and starts with your goggles."
     return View(
@@ -501,6 +502,8 @@ def offer(m: Model) -> Offer | None:
     if g is None or m.live.running:
         return None
     keeps = "Keeps your channel, picture settings and recordings"
+    if version_key(g.installed.version) <= version_key(LAST_WITH_OLD_SETTINGS):
+        keeps = "Keeps your recordings. Channel and picture settings start fresh, this one time."
     if g.action == "update":
         have = g.installed.version
         if g.installed.state == "same":

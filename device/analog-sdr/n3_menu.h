@@ -39,10 +39,11 @@ typedef struct {
  * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
 #define MENU_DESPIKE_DEFAULT 1
 #define MENU_MONO_COMB_DEFAULT 1
-/* Weak-signal adapt starts on (g_weak_adapt=1); Chroma smooth starts off (g_chroma_smooth=0) to preserve CPU
- * headroom at 60 fps and can be toggled on in Advanced. Bandwidth starts at 20 MHz (bw code 5); 10 MHz (4) is
+/* Weak-signal adapt starts on (g_weak_adapt=1). Chroma smooth and Auto level start on in the menu, not in the receiver:
+ * the renderer sends them at its start. Bandwidth starts at 20 MHz (bw code 5); 10 MHz (4) is
  * picked for the next start, never changed while streaming. */
-#define MENU_CHROMA_SMOOTH_DEFAULT 0
+#define MENU_CHROMA_SMOOTH_DEFAULT 1
+#define MENU_AUTO_LEVEL_DEFAULT 1
 #define MENU_WEAK_ADAPT_DEFAULT 1
 #define MENU_RF_BW_DEFAULT 5
 /* What a tile does: a setting (menu_setting_t), or one of these. */

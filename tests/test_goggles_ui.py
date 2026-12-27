@@ -64,6 +64,20 @@ def test_settings_rows_in_order() -> None:
     assert at == sorted(at) and "Recording" not in define
 
 
+def test_old_settings_go_before_anything_reads_them() -> None:
+    menu, disp = _source("mod_n3_menu.c"), _source("n3_analog_disp.c")
+    init = _function(menu, "mod_n3_menu_init")
+    assert init.index('"dji_glasses"') < init.index("check_crash_guard()") < init.index("settings_ready();") < init.index("load_choice();")
+    # A choice made on DJI's pages must not land in a file that the next start drops.
+    for setter, write in (("set_shape", "conf_set_int("), ("set_status", "conf_set_int("), ("save_choice", "open(")):
+        body = _function(menu, setter)
+        assert body.index("settings_ready();") < body.index(write), setter
+    load = _function(disp, "load_and_apply_analog_conf")
+    assert load.index("conf_start_fresh(ANALOG_CONF_PATH, CHOICE_CONF_PATH, ANALOG_CONF_VERSION)") < load.index("fopen(")
+    assert 'conf_get_int(PATH_ANALOG_CONF, "aspect169", CONF_ASPECT169_DEFAULT)' in menu
+    assert "ic->aspect_16_9 = CONF_ASPECT169_DEFAULT;" in _function(disp, "input_init")
+
+
 def test_settings_write_one_conf_key_each() -> None:
     src = _source("mod_n3_menu.c")
     assert sorted(re.findall(r'conf_set_int\(PATH_ANALOG_CONF, "(\w+)"', src)) == ["aspect169", "osd"]
@@ -292,10 +306,10 @@ def test_picture_tile_counts_the_video_system() -> None:
     adjusted = now[now.index(".picture_adjusted ="):]
     adjusted = adjusted[:adjusted.index(",\n")]
     # Colour, Auto level and NTSC V-sign are on that page since 2026-12-27; their defaults are not a change.
-    for part in ("ic->std_mode", "ic->saturation != 100", "ic->auto_level", "!ic->vsign_pos"):
+    for part in ("ic->std_mode", "ic->saturation != 100", "ic->auto_level != MENU_AUTO_LEVEL_DEFAULT", "!ic->vsign_pos"):
         assert part in adjusted, part
     start = _source("n3_analog_disp.c")
-    for default in ("ic->saturation = 100;", "ic->auto_level = 0;", "ic->vsign_pos = 1;"):
+    for default in ("ic->saturation = 100;", "ic->auto_level = MENU_AUTO_LEVEL_DEFAULT;", "ic->vsign_pos = 1;"):
         assert default in start, default
 
 

@@ -119,12 +119,13 @@ int main(void)
     assert out == want
 
 
-def test_menu_defaults_match_the_receiver() -> None:
-    """The menu matches the receiver defaults (weak_adapt on, chroma_smooth off), and sends them at start only when
-    the saved choice differs from the default."""
-    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 0" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
+def test_menu_defaults_reach_the_receiver() -> None:
+    """The receiver starts with weak_adapt on and chroma_smooth off. The renderer sends at its start what differs from
+    that: Chroma smooth, on by default in the menu since 2026-12-27, always unless it was turned off."""
+    assert "static int g_chroma_smooth = 0;" in DAEMON and "static int g_weak_adapt    = 1;" in DAEMON
+    assert "#define MENU_CHROMA_SMOOTH_DEFAULT 1" in MENU and "#define MENU_WEAK_ADAPT_DEFAULT 1" in MENU
     tuning = _function(DISP, "send_picture_tuning")
-    assert "if (ic->chroma_smooth != MENU_CHROMA_SMOOTH_DEFAULT)" in tuning
+    assert "if (ic->chroma_smooth)" in tuning
     assert "if (ic->weak_adapt != MENU_WEAK_ADAPT_DEFAULT)" in tuning
     setting = _function(DISP, "apply_setting")
     for kind, field, cmd in (("SET_CHROMA_SMOOTH", "chroma_smooth", "set-chroma-smooth"),

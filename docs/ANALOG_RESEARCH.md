@@ -3570,7 +3570,7 @@ It is the normal way now; `no_hw_replay` is the bench file for the software one,
 
 ### 52.3 20 MHz is the default
 
-Asked for by the owner after this test. Without a saved choice both the receiver (`menu_conf_rf_bw()`) and the menu (`MENU_RF_BW_DEFAULT`) take 20 MHz. Up to v0.6.3 every conf said `rf_bw=4`, as the default and not as a choice, so 10 MHz counts only from `conf_v=4` on; `chroma_smooth` stays a choice from 3 on. Radio hooks without 20 MHz run at 10 as before. QUAD was the default already; an antenna picked in the menu lasts for one session.
+Asked for by the owner after this test. Without a saved choice both the receiver (`menu_conf_rf_bw()`) and the menu (`MENU_RF_BW_DEFAULT`) take 20 MHz. Up to v0.6.3 every conf said `rf_bw=4`, as the default and not as a choice, so 10 MHz counts only from `conf_v=4` on. Since 2026-12-27 nothing else from before `conf_v=4` counts either (§54.7). Radio hooks without 20 MHz run at 10 as before. QUAD was the default already; an antenna picked in the menu lasts for one session.
 
 As a default 20 MHz must not cost anybody the picture. Two holes, found by review and closed `[MODEL]` (`tests/test_bw20_antennas.py`):
 
@@ -3734,3 +3734,14 @@ The live picture while recording: 59.6 shown a second, no late rows, `rtdrop=0`,
 - **The same session, after a restart of the goggles without a drone:** the LCD ran at 60 Hz, 9,553 pictures were drawn ahead of the scan, none with late rows, none overtaken by the LCD; whole pictures only at the start and in 17 reports of the menu.
 - **Limits:** in the first run a flash shorter than about a second can fall between the pictures, in the video it cannot. v0.6.3 was not tried the same way, so this does not show that the reporter's fault was there before and is gone now. One transmitter.
 - One place, one transmitter, one unit.
+
+### 54.7 New defaults, and all earlier settings dropped once (2026-12-27)
+
+Decided by the owner: the defaults of earlier versions were not good enough to carry on, so everybody starts from this version's, once, and from here on what a user saves stays.
+
+- **Defaults:** channel R5, 4:3 (was 16:9), Auto level on (was off), Chroma smooth on (was off), 20 MHz, QUAD, colour 100 %, the other three filters on, everything else neutral.
+- **The reset** (`conf_start_fresh()` in `n3_conf.h`): an `analog.conf` with `conf_v` below 4 or without one, or none at all, is replaced by a file with only `conf_v=4`, and `choice.conf` (the channel) is removed. Released versions wrote 3 or less, 4 was never in a release. It runs in DJI's menu process at its start, before a choice made there is saved, and in the renderer before it reads its settings. A file with 4 or more is never touched. If the new file can't be written, the renderer uses the defaults all the same and the next start tries again.
+- **For later versions:** changing a default no longer needs a new `conf_v`. Raising it drops everybody's settings again.
+- `[OFFLINE]` Files as v0.3.3 to v0.6.3 wrote them, no file, an empty one, one that can't be read whole, a failed write, three save and start rounds with every setting off its default, and a `conf_v=4` and a `conf_v=5` file.
+- `[LIVE]` Only the settings themselves: the owner's goggles ran 4:3, Auto level, Chroma smooth, QUAD and 20 MHz together in FINAL2 (§54.4) at 60 pictures a second with none late. **The reset itself was not on goggles yet.** One N3, one NTSC camera.
+- **Known limits:** an update that fails after DJI's menu has started with the new library is rolled back, but the old settings are gone by then. Going back to v0.6.3 and saving there writes `conf_v=3` again, so the next update resets again.

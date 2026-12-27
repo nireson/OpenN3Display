@@ -89,8 +89,8 @@ The [setup guide](docs/SETUP.md) explains every step.
 ### Picture
 
 - **Motion-adaptive deinterlacing** by default, so there is no stale field on motion.
-- **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. The four filters are under **Settings > Filters**: **Streak filter**, **Mono comb** and **Weak-signal adapt** are on by default, **Chroma smooth** can be turned on.
-- **Picture controls** under **Settings > Picture**: brightness, contrast, sharpness, gamma, color, auto level, black and white, video system, and NTSC V-sign. **Shape** switches between 16:9 and 4:3.
+- **Richer color and cleaner lines:** full saturation by default, plus filters that remove bright streaks and single-line color flashes. The four filters are under **Settings > Filters**: **Streak filter**, **Mono comb**, **Chroma smooth** and **Weak-signal adapt**, all on by default.
+- **Picture controls** under **Settings > Picture**: brightness, contrast, sharpness, gamma, color, auto level, black and white, video system, and NTSC V-sign. Auto level is on by default. **Shape** switches between 4:3 (default) and 16:9.
 
 ### Goggles menu and HUD
 
@@ -181,7 +181,7 @@ The radio path is Analog, the PC path is streaming. Only one of them runs at a t
 
 ## Install, update and recovery
 
-- **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
+- **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings. One exception: the first update from version 0.6.3 or older starts the channel and the Analog settings on the goggles from the new defaults, once.
 - **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
 - **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. When a new version is out, a bar under the header says so each time you open the app. **Update app** downloads it, checks its signature, and restarts the app.
 - **Support report** as a ZIP from the **Logs** page, without your Windows user name.

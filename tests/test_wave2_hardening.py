@@ -84,7 +84,8 @@ def test_bw5_bench_flag_stays_unguarded_and_the_menu_choice_is_for_the_next_star
     assert '#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"' in disp
     # Both take 10 MHz from the same version on, and 20 MHz from every other conf (tests: BW_PICK and test_phase1b_wiring).
     assert re.search(r"^#define MENU_CONF_VERSION     (\d+)", daemon, re.M)[1] == "4"
-    assert "if (saved_rf_bw == 4 && conf_v >= 4) ic->rf_bw = 4;" in _c_func(disp, "static void load_and_apply_analog_conf(")
+    assert "#define ANALOG_CONF_VERSION 4" in _read("n3_conf.h")
+    assert "ic->rf_bw = atoi(v) == 4 ? 4 : 5;" in _c_func(disp, "static void load_and_apply_analog_conf(")
     # The renderer saves the choice and sends set-bw only from the menu row, never at its start.
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     assert "rf_bw=%d" in _c_func(disp, "static void save_analog_conf(")
@@ -693,7 +694,7 @@ def test_guard_resolves_lazily_and_uses_renderer_lock() -> None:
 
 def test_hybrid_default_with_one_time_migration_and_full_height_quality_mp4() -> None:
     disp = _read("n3_analog_disp.c")
-    assert "#define ANALOG_CONF_VERSION 4" in disp
+    assert "#define ANALOG_CONF_VERSION 4" in _read("n3_conf.h")
     load = _c_func(disp, "static void load_and_apply_analog_conf(")
     # a saved QUALITY (36 fps, lat_us ~40 ms) is never restored at start: no session inherits it by accident
     assert "set-preset 1\\n" in load and "set-preset %d" not in disp and '"preset"' not in load

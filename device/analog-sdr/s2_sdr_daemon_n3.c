@@ -1388,8 +1388,8 @@ static int g_brightness = 0;          /* analog.cmd set-brightness -20..20 (vide
 static int g_gamma      = 0;          /* analog.cmd set-gamma -20..20 (HYBRID native rows) */
 static int g_sharpness  = 0;          /* analog.cmd set-sharpness 0..3: 0 = [1 4 1] / 6 soften, 1..3 = peaking */
 /* Weak-signal filters (overnight Goal 4; ANALOG_RESEARCH.md section 37.4): weak_adapt is on by default (opt-out
- * via no_weak_adapt or set-weak-adapt 0); chroma_smooth is off by default to preserve A55 decode headroom at
- * 60 fps (opt-in via exp_chroma_smooth, set-chroma-smooth 1, or the goggles menu's Advanced row).
+ * via no_weak_adapt or set-weak-adapt 0); chroma_smooth starts off here (opt-in via exp_chroma_smooth), and the
+ * renderer sends set-chroma-smooth 1 at its start: on by default in the goggles menu since 2026-12-27.
  * weak_adapt: ADAPTIVE motion test, grain filter and comb match follow the measured picture noise.
  * chroma_smooth: vertical chroma average and noise-power coring on weak colour (HYBRID).
  * The decoder library's own default stays off (cvbs_cfg_t), and with both off its output is byte-identical

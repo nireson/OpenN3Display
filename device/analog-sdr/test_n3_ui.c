@@ -42,8 +42,38 @@ static const char *conf_text(void)
     buf[n] = 0;
     return buf;
 }
+/* The settings of every earlier version go once, with the channel; from this version on nothing goes. */
+static void suite_fresh(void)
+{
+    static const char choice[] = "ui_choice.conf";
+    static const struct { const char *conf; int resets; } cases[] = {
+        { NULL, 1 }, { "", 1 }, { "aspect169=1\nosd=0\n", 1 }, { "conf_v=1\nosd=0\n", 1 }, { "conf_v=2\nosd=0\n", 1 },
+        { "conf_v=3\nband=F\nch=4\nosd=0\nrf_bw=4\n", 1 }, { "conf_v=x\nosd=0\n", 1 },
+        { "conf_v=4\n", 0 }, { "conf_v=4\nosd=0\nrf_bw=4\n", 0 }, { "conf_v=5\nosd=0\nnew=1\n", 0 } };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        conf_put(cases[i].conf);
+        FILE *f = fopen(choice, "wb");
+        fputs("1 3\n", f);
+        fclose(f);
+        CHECK(conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) == cases[i].resets);
+        CHECK(!strcmp(conf_text(), cases[i].resets ? "conf_v=4\n" : cases[i].conf));
+        CHECK((access(choice, F_OK) != 0) == cases[i].resets);
+        CHECK(!conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION)); /* once */
+        CHECK(conf_set_int(CONF, "osd", 0) && !conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !conf_get_int(CONF, "osd", 1));
+    }
+    remove(choice);
+    /* No saved channel, and a file that can't be read whole: that one stays. */
+    conf_put("conf_v=3\n");
+    CHECK(conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !strcmp(conf_text(), "conf_v=4\n"));
+    static char big[6000];
+    memset(big, 'a', sizeof big - 1);
+    conf_put(big);
+    CHECK(!conf_start_fresh(CONF, choice, ANALOG_CONF_VERSION) && !strcmp(conf_text(), big));
+    conf_put(NULL);
+}
 static void suite_conf(void)
 {
+    suite_fresh();
     conf_put("conf_v=2\nosd=1\nfuture=9\n");
     CHECK(conf_set_int(CONF, "osd", 0));
     CHECK(!strcmp(conf_text(), "conf_v=2\nosd=0\nfuture=9\n"));
@@ -226,9 +256,9 @@ static void menu_tiles(void)
     CHECK(menu_rows(MP_ASK_SCAN) == 1 && menu_tile(MP_ASK_SCAN, 0, 0) == TILE_STAY && menu_tile(MP_ASK_SCAN, 0, 1) == TILE_YES);
     CHECK(menu_rows(MP_CHANNEL) == 0 && menu_rows(MP_LOADING) == 0);
 
-    /* Defaults the menu shows are the receiver's (n3_menu.h, read when built) */
+    /* The menu's defaults (n3_menu.h, read when built); Chroma smooth and Auto level on, 4:3: the owner, 2026-12-27 */
     CHECK(MENU_DESPIKE_DEFAULT == 1 && MENU_MONO_COMB_DEFAULT == 1);
-    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 5);
+    CHECK(MENU_CHROMA_SMOOTH_DEFAULT == 1 && MENU_AUTO_LEVEL_DEFAULT == 1 && CONF_ASPECT169_DEFAULT == 0 && MENU_WEAK_ADAPT_DEFAULT == 1 && MENU_RF_BW_DEFAULT == 5);
     CHECK(ANT_DEFAULT == ANT_QUAD);
 
     n3_menu m = at_page(MP_MAIN);
