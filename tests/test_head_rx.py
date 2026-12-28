@@ -436,6 +436,28 @@ def test_an_unanswered_stop_is_repeated_and_leaves_the_marker(rx: Reader) -> Non
     assert not rx.on.exists()
 
 
+def test_head_stop_ends_the_pause_between_two_stops(rx: Reader) -> None:
+    parent = _reader_that_cannot_stop(rx)
+    rx.answer(0)
+    rx.stop_file.touch()
+    wait_for(lambda: not rx.on.exists(), 2, "head_on gone, long before the 10 s are over")
+    assert parent.wait(2) == 0
+    assert rx.sent() == [START] + [STOP] * 4
+    assert not rx.stop_file.exists()
+
+
+def test_one_head_stop_file_causes_one_early_stop(rx: Reader) -> None:
+    _reader_that_cannot_stop(rx)
+    rx.stop_file.touch()
+    rx.wait_sent([START] + [STOP] * 4, 2)
+    time.sleep(2)
+    assert rx.sent() == [START] + [STOP] * 4  # then the pause again, although the file is still there
+    assert rx.on.exists() and rx.stop_file.exists()
+    rx.stop_file.unlink()
+    rx.stop_file.touch()  # somebody else asks, sooner than the reader looks
+    rx.wait_sent([START] + [STOP] * 5, 2)
+
+
 def test_a_new_reader_takes_over_from_one_that_still_waits_for_its_stop(rx: Reader) -> None:
     old = _reader_that_cannot_stop(rx)
     rx.answer(0)
@@ -481,6 +503,32 @@ def test_stop_mode_repeats_and_shows_that_it_is_there(rx: Reader) -> None:
     assert rx.on.read_text() == f"{rx.boot} {p.pid}\n"
     rx.answer(0)
     assert p.wait(4) == 0
+    assert rx.sent()[-1] == STOP and not rx.on.exists()
+
+
+def test_head_stop_ends_the_pause_of_stop_mode_too(rx: Reader) -> None:
+    rx.on.write_text(f"{rx.boot} 1\n")
+    rx.answer(1)
+    p = rx.run("--stop")
+    wait_for(lambda: rx.log().count("stop: exit 1") == 3, 5, "three stops, the next one is 10 s away")
+    rx.answer(0)
+    rx.stop_file.touch()
+    assert p.wait(2) == 0
+    assert rx.sent() == [STOP] * 4 and not rx.on.exists() and not rx.stop_file.exists()
+
+
+def test_stop_mode_goes_on_when_head_on_cannot_be_written(rx: Reader) -> None:
+    """As with a full /data. The marker still names the reader that is gone, so the lock keeps others out."""
+    marker = f"{rx.boot} 1\n"
+    rx.on.write_text(marker)
+    (rx.dir / "head_on.new").mkdir()
+    rx.answer(1)
+    p = rx.run("--stop")
+    rx.wait_sent([STOP] * 2, 4)
+    assert rx.run("--stop").wait(2) == 3
+    assert p.poll() is None and rx.on.read_text() == marker
+    rx.answer(0)
+    assert p.wait(12) == 0
     assert rx.sent()[-1] == STOP and not rx.on.exists()
 
 

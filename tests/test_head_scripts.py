@@ -125,6 +125,21 @@ def test_a_stop_that_changes_nothing_is_tried_again_but_not_in_every_pass(goggle
     assert 2 <= len(_calls(goggles)) <= 4
 
 
+def test_a_forgotten_stream_is_logged_once(goggles: Path) -> None:
+    _marker(goggles)
+    log = _supervisor(goggles, "helper", ctx=SERVICES, passes=60)
+    assert len(_calls(goggles)) >= 2  # it goes on trying
+    assert log.count("left on without a reader") == 1
+
+
+def test_the_next_forgotten_stream_is_logged_again(goggles: Path) -> None:
+    _marker(goggles)
+    other = f'sleep() {{ NAPS=$((NAPS + 1)); [ "$NAPS" != 30 ] || echo "{BOOT} {GONE + 1}" > run/head_on; ' \
+            '[ "$NAPS" -lt 60 ] || { wait; exit 0; }; }'
+    log = _supervisor(goggles, "helper", ctx=SERVICES, before=other)
+    assert log.count("left on without a reader") == 2
+
+
 def test_a_request_is_not_held_up_by_a_stop(goggles: Path) -> None:
     _marker(goggles)
     asks = 'sleep() { NAPS=$((NAPS + 1)); [ "$NAPS" != 3 ] || : > run/head_start; ' \
@@ -204,7 +219,7 @@ mark_is_ours() {{ return 1; }}
 check_vendor_stamp() {{ :; }}
 NAPS=0
 sleep() {{ echo "$1" >> naps.log; NAPS=$((NAPS + 1)); [ -e run/head_stop ] || echo NOT_ASKED; {on_nap or ':'}; }}
-{_func(src, "end_head_reader")}{gate}echo STARTS
+{_func(src, "end_head_reader").replace("/proc/", "./proc/")}{gate}echo STARTS
 """, goggles)
     return res.returncode, res.stdout.decode()
 
@@ -231,6 +246,36 @@ def test_analog_starts_anyway_after_5_s(goggles: Path) -> None:
 def test_analog_without_a_marker_loses_no_time(goggles: Path) -> None:
     assert _analog(goggles) == (0, "STARTS\n")
     assert _naps(goggles) == []
+
+
+def test_analog_does_not_wait_for_a_marker_of_an_earlier_boot(goggles: Path) -> None:
+    # A restart ends the stream. The supervisor clears the file.
+    _marker(goggles, boot="boot-0")
+    (goggles / "run/head_stop").write_bytes(b"untouched")
+    assert _analog(goggles) == (0, "STARTS\n")
+    assert _naps(goggles) == []
+    assert (goggles / "run/head_stop").read_bytes() == b"untouched"
+    assert (goggles / "run/head_on").exists()
+
+
+@pytest.mark.parametrize("marker", [b"", b"\n", b"boot-", b"boot-0", b"boot-0 ", None])
+def test_a_marker_that_cannot_be_read_counts_as_this_boots(goggles: Path, marker: bytes | None) -> None:
+    path = goggles / "run/head_on"
+    if marker is None:
+        path.mkdir()
+    else:
+        path.write_bytes(marker)
+    rc, out = _analog(goggles, on_nap='[ "$NAPS" != 2 ] || rm -rf run/head_on')
+    assert (rc, out) == (0, "STARTS\n")
+    assert len(_naps(goggles)) == 2
+
+
+def test_without_its_own_boot_id_analog_waits_for_any_marker(goggles: Path) -> None:
+    _marker(goggles)
+    (goggles / "proc/sys/kernel/random/boot_id").unlink()
+    rc, out = _analog(goggles, on_nap='[ "$NAPS" != 2 ] || rm -f run/head_on')
+    assert (rc, out) == (0, "STARTS\n")
+    assert len(_naps(goggles)) == 2
 
 
 def test_an_analog_start_that_is_refused_leaves_the_reader_alone(goggles: Path) -> None:

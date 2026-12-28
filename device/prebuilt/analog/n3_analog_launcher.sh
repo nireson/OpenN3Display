@@ -1240,6 +1240,12 @@ end_menu_session() {
 # answer. Analog never fails for it: the reader and n3_menu_supervisor.sh go on trying.
 end_head_reader() {
     [ -e "$RUN_DIR/head_on" ] || return 0
+    # A restart ends the stream, so a marker of an earlier boot is only a file; the supervisor clears it. The number
+    # comes last: without it the marker is not whole and may be of this boot.
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    rb=""; rp=""
+    read rb rp 2>/dev/null < "$RUN_DIR/head_on"
+    [ -z "$boot" ] || [ -z "$rp" ] || [ "$rb" = "$boot" ] || return 0
     echo 1 2>/dev/null > "$RUN_DIR/head_stop"
     i=0
     while [ -e "$RUN_DIR/head_on" ] && [ "$i" -lt 25 ]; do

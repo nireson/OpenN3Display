@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import shutil
 
@@ -193,15 +194,29 @@ def test_older_menu_asks_for_an_update(ctl: AnalogController, goggles: FakeGoggl
 def test_a_menu_from_before_the_head_tracking_reader_is_older_not_damaged(
     ctl: AnalogController, goggles: FakeGoggles
 ) -> None:
-    """As v0.7.0 left it: every file but the reader, and a stamp that doesn't name it."""
+    """As v0.7.0 left it: every file but the reader, in both places, and lists that don't name it."""
     assert ctl.install_bundle()[0]
     put_current_menu(goggles)
-    reader = MENU_FILES["n3_head_rx"]
-    goggles.path(f"/vendor/{reader}").unlink()
-    stamp = goggles.path(f"/vendor/{VENDOR_STAMP_NAME}")
-    stamp.write_bytes(b"".join(ln for ln in stamp.read_bytes().splitlines(True) if not ln.startswith(b"n3_head_rx=")))
+    home, stamp_name = goggles.path(HOME), "analog.stamp"
+    (home / "n3_head_rx").unlink()
+    goggles.path(f"/vendor/{MENU_FILES['n3_head_rx']}").unlink()
+    stamp = b"".join(
+        ln for ln in (home / stamp_name).read_bytes().splitlines(True) if not ln.startswith(b"n3_head_rx=")
+    )
+    (home / stamp_name).write_bytes(stamp)
+    goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_bytes(stamp)
+    installed = bundle.sums((home / bundle.SUMS_NAME).read_text())
+    del installed["n3_head_rx"]
+    installed[stamp_name] = hashlib.sha256(stamp).hexdigest()
+    (home / bundle.SUMS_NAME).write_bytes("".join(f"{h}  {n}\n" for n, h in installed.items()).encode())
     found = ctl.inspect()
-    assert (found.data, found.menu, found.state) == ("same", "older", "older")
+    assert (found.data, found.menu, found.state) == ("older", "older", "older")
+    assert found.detail == ()
+
+    assert ctl.install_bundle()[0]
+    put_current_menu(goggles)
+    found = ctl.inspect()
+    assert (found.data, found.menu, found.state) == ("same", "same", "same")
 
 
 def test_menu_without_the_analog_files_is_damaged(ctl: AnalogController, goggles: FakeGoggles) -> None:

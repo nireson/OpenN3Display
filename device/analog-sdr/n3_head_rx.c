@@ -11,7 +11,8 @@
  * Whoever holds the lock on head_rx.lock owns head_on: only then may it be written or removed. A parent that repeats
  * a stop gives the lock up, so that a new reader can start; that one then takes over head_on and the stop with it.
  *
- * A file head_stop ends the program. When to start, stop and exit: n3_head.h. Our own code, no DJI library. */
+ * A file head_stop ends the program; while a stop is being repeated, it brings the next try forward. When to start,
+ * stop and exit: n3_head.h. Our own code, no DJI library. */
 #define _GNU_SOURCE
 #include "n3_head.h"
 
@@ -471,17 +472,40 @@ static int take_lock(int fd)
     }
 }
 
-/* Without the lock. Ends when a stop was answered or head_on is no longer ours. */
-static void stop_until_answered(int lock, int fails)
+/* 1 once for each head_stop file: one that stays there must not cut every pause short. */
+static int asked_to_stop(struct stat *seen)
 {
+    struct stat st;
+    if (stat(FILE_STOP, &st) < 0) return 0;
+    if (st.st_ino == seen->st_ino && st.st_mtim.tv_sec == seen->st_mtim.tv_sec &&
+        st.st_mtim.tv_nsec == seen->st_mtim.tv_nsec) return 0;
+    *seen = st;
+    return 1;
+}
+
+static int still_ours(int held)
+{
+    return held ? access(FILE_ON, F_OK) == 0 || errno != ENOENT : marker_is_mine();
+}
+
+/* Without the lock, or with it (held) when head_on could not be written and names somebody else. Ends when a stop
+ * was answered or head_on is no longer ours. */
+static void stop_until_answered(int lock, int fails, int held)
+{
+    struct stat seen;
+    memset(&seen, 0, sizeof seen);
     for (;; fails++) {
         if (fails)
-            for (int64_t until = now_ms() + head_stop_wait(fails); now_ms() < until && marker_is_mine();) usleep(200000);
-        if (!marker_is_mine()) return;
+            for (int64_t until = now_ms() + head_stop_wait(fails);
+                 now_ms() < until && still_ours(held) && !asked_to_stop(&seen);) usleep(200000);
+        if (!still_ours(held)) return;
         if (send_stop() == 0) break;
     }
     /* No lock: a new reader is there and takes head_on over. */
-    if (flock(lock, LOCK_EX | LOCK_NB) == 0 && marker_is_mine()) marker_remove();
+    if (flock(lock, LOCK_EX | LOCK_NB) == 0 && still_ours(held)) {
+        unlink(FILE_STOP); /* before head_on: left behind, it would end the next reader */
+        marker_remove();
+    }
 }
 
 static void on_signal(int sig)
@@ -538,20 +562,16 @@ static int run_reader(int lock)
     /* Its last command dies with it. Wait for that, so that no start lands after the stop. */
     for (int64_t until = now_ms() + CMD_MS + 1000; waitpid(-1, NULL, WNOHANG) >= 0 && now_ms() < until;) usleep(10000);
     flock(lock, LOCK_UN);
-    stop_until_answered(lock, code == EXIT_GAVE_UP ? HEAD_TRIES : 0);
+    stop_until_answered(lock, code == EXIT_GAVE_UP ? HEAD_TRIES : 0, 0);
     return 0;
 }
 
 static int run_stop(int lock)
 {
     if (access(FILE_ON, F_OK) != 0) return 0;
-    if (marker_write() < 0) { /* disk full: try once, the supervisor's loop comes back */
-        if (send_stop() != 0) return 1;
-        marker_remove();
-        return 0;
-    }
-    flock(lock, LOCK_UN);
-    stop_until_answered(lock, 0);
+    const int held = marker_write() < 0; /* disk full: only the lock can show that somebody is at it */
+    if (!held) flock(lock, LOCK_UN);
+    stop_until_answered(lock, 0, held);
     return 0;
 }
 

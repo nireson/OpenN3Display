@@ -54,7 +54,7 @@ grep ' /vendor ' /proc/mounts
    ```
 2. **Push tethered bundle files to `/data/dji/analog/`** (never push CRLF `.sh` files — always push from `device/prebuilt/analog/`). The radio hooks and the daemon belong together, and the loader checks the hooks against `SHA256SUMS.txt`:
    ```powershell
-   @("s2_sdr_daemon","n3_analog_disp","n3_lk_load","mod_n3_menu.so","s2_ap_hook.bin","s2_cp_hook_n3.bin","analog.stamp","s2_rf_switch.sh","n3_analog_launcher.sh","n3_menu_supervisor.sh","SHA256SUMS.txt") | ForEach-Object {
+   @("s2_sdr_daemon","n3_analog_disp","n3_lk_load","n3_head_rx","mod_n3_menu.so","s2_ap_hook.bin","s2_cp_hook_n3.bin","analog.stamp","s2_rf_switch.sh","n3_analog_launcher.sh","n3_menu_supervisor.sh","SHA256SUMS.txt") | ForEach-Object {
        & $adb push "device\prebuilt\analog\$_" "/data/dji/analog/$_"
    }
    @'

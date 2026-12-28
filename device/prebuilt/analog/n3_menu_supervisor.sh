@@ -306,6 +306,7 @@ pid_is_menu_sup() {
 HEAD_RX=/vendor/odji_n3_head_rx
 HEAD_BOOT="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 HEAD_PAUSE=0
+HEAD_TOLD=""
 # Is the reader that wrote head_on ("<boot id> <pid>") still there? /proc hides other users' processes: then the
 # number alone has to do.
 head_alive() {
@@ -339,7 +340,9 @@ head_tick() {
     elif [ "$HEAD_PAUSE" -gt 0 ]; then
         HEAD_PAUSE=$((HEAD_PAUSE - 1))
     elif [ -x "$HEAD_RX" ]; then
-        log "Head tracking was left on without a reader; stopping it"
+        # Once for each marker, not for each try.
+        [ "$HEAD_TOLD" = "$rb $rp" ] || log "Head tracking was left on without a reader; stopping it"
+        HEAD_TOLD="$rb $rp"
         head_run --stop
     fi
 }
