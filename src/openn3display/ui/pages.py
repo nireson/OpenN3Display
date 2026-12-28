@@ -426,9 +426,9 @@ class StreamPage(Page):
         self.head_state.pack(side="right")
         self.head_live = frame(v)
         line = self._line(self.head_live, "Turn around:", 92)
+        self.live_flips = Toggles(line, theme, FLIPS, flip)  # made first: the Tab key goes by this order
         self.center = small_button(line, theme, "Center", lambda: act("center_head"))
         self.center.pack(side="right", padx=(px(10), 0))
-        self.live_flips = Toggles(line, theme, FLIPS, flip)
         self.live_flips.pack(side="left", fill="x", expand=True)
         self.live_settings = Text(v, "Settings", theme.bold)
         self.live_settings.pack(anchor="w", pady=(px(18), px(6)))
@@ -445,6 +445,9 @@ class StreamPage(Page):
         for key, text in (("fps", f"{stats.fps:.0f}"), ("mbps", f"{stats.bitrate_mbps:.1f}"),
                           ("send", f"{stats.last_send_ms:.2f}"), ("frames", f"{stats.frames:,}")):
             self.stats[key].configure(text=text)
+
+    def show_head_state(self, m: Model) -> None:
+        self.head_state.configure(text=flow.head_text(m))
 
     def clear_stats(self) -> None:
         for label in self.stats.values():
@@ -497,8 +500,8 @@ class StreamPage(Page):
             self.head_more.pack(fill="x", pady=(0, self.theme.px(8)))
         else:
             self.head_more.pack_forget()
-        self.head_state.configure(text=flow.head_text(m))
-        if m.head in ("", "no_reader"):  # nothing runs that could be centered
+        self.show_head_state(m)
+        if m.head in ("", "no_reader", "no_address"):  # nothing runs that could be centered
             self.head_live.pack_forget()
         else:
             self.head_live.pack(fill="x", before=self.live_settings)

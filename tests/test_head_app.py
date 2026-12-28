@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
+import subprocess
+import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest.mock import MagicMock, patch
@@ -15,11 +19,13 @@ from fake_app import headless_app
 from openn3display import app as app_mod, cli, head_tracker
 from openn3display.config import StreamConfig
 from openn3display.device import HEAD_PORT, DeviceController
+from openn3display.flow import Live
 from openn3display.head_tracker import prepare_reader
 from openn3display.hotkey import VK_HOME
 from openn3display.state import AppState
 from openn3display.streamer import StreamStats
-from test_window import stand_ins, wait, window  # noqa: F401  (window is a fixture)
+from openn3display.ui.theme import BLUE, SOFT
+from test_window import _settle, stand_ins, wait, window  # noqa: F401  (window is a fixture)
 
 
 class Stream:
@@ -182,6 +188,54 @@ def test_a_stop_while_the_port_is_forwarded_takes_it_back() -> None:
     dev.remove_usb_forward.assert_called_once_with(HEAD_PORT)
 
 
+def test_a_stop_while_forwarding_takes_too_long_takes_it_back() -> None:
+    """adb gives no answer in time, but its server may still have made the forward."""
+    dev = MagicMock(cfg=StreamConfig(transport_mode="usb-adb"))
+    stopped = []
+
+    def hangs(*_p: int) -> None:
+        stopped.append(1)
+        raise subprocess.TimeoutExpired("adb", 10)
+
+    dev.start_head_reader.return_value = "ok"
+    dev.setup_usb_forward.side_effect = hangs
+    with pytest.raises(subprocess.TimeoutExpired):
+        prepare_reader(dev, lambda: bool(stopped))
+    dev.remove_usb_forward.assert_called_once_with(HEAD_PORT)
+
+
+@pytest.mark.parametrize("cut", ["tracker", "request", "forward"])
+def test_a_second_ctrl_c_leaves_neither_request_nor_forward(cut: str) -> None:
+    calls: list[str] = []
+
+    def step(name: str) -> Any:
+        def run(*_a: object) -> None:
+            calls.append(name)
+            if name == cut and calls.count(name) == 1:
+                raise KeyboardInterrupt
+        return run
+
+    dev, tracker = MagicMock(cfg=StreamConfig(transport_mode="usb-adb")), MagicMock()
+    tracker.stop.side_effect = step("tracker")
+    dev.cancel_head_start.side_effect = step("request")
+    dev.remove_usb_forward.side_effect = step("forward")
+    head_tracker.end_tracking(tracker, dev, print)
+    want = ["tracker", "request", "forward"]
+    want.insert(want.index(cut), cut)  # the step that was cut off runs again
+    assert calls == want
+
+
+def test_the_video_port_is_left_to_the_video() -> None:
+    with stream(port=HEAD_PORT, transport_mode="usb-adb") as s:
+        s.tracker_cls.side_effect = head_tracker.HeadTracker  # type: ignore[attr-defined]
+        s.begin()
+        assert s.app._fsm.state == AppState.STREAMING
+        assert any("ead tracking" in line and str(HEAD_PORT) in line for line in s.app.logged)
+        s.end()
+        s.dev.start_head_reader.assert_not_called()
+        s.dev.remove_usb_forward.assert_not_called()  # it would be the video's
+
+
 def test_a_forward_that_fails_is_a_problem_the_tracker_reports() -> None:
     dev = MagicMock(cfg=StreamConfig(transport_mode="usb-adb"))
     dev.start_head_reader.return_value = "ok"
@@ -244,9 +298,21 @@ def test_other_settings_stay_locked_during_a_stream() -> None:
     with patch.object(app_mod, "save_settings") as save:
         app._change_settings(head_tracking=True)
         app._change_settings(bitrate="20M")
-        app._change_opentrack("192.168.1.5:5000")
     assert app.cfg == StreamConfig()
     save.assert_not_called()
+
+
+@pytest.mark.parametrize("state", [AppState.IDLE, AppState.DEVICE_OP, AppState.STREAMING])
+def test_the_address_is_saved_in_every_state(state: AppState) -> None:
+    """What runs has its own copy of the settings, and the address is only read when a stream starts."""
+    app = headless_app(state)
+    with patch.object(app_mod, "save_settings") as save:
+        app._change_opentrack("192.168.1.5:5000")
+    assert (app.cfg.head_host, app.cfg.head_port) == ("192.168.1.5", 5000)
+    save.assert_called_once_with(app.cfg)
+    with patch.object(app_mod, "save_settings", side_effect=OSError("disk full")):
+        app._change_opentrack("192.168.1.6:5000")
+    assert "disk full" in app.m.notices["Stream"].text
 
 
 @pytest.mark.parametrize("wrong", ["localhost:99999", "localhost:0", "localhost", "", "a b:4242", ":4242", "::1:4242",
@@ -323,6 +389,33 @@ def test_the_goggles_are_not_asked_while_they_are_busy() -> None:
         wait(lambda: "Stream" in s.app.m.notices)
 
 
+def test_no_answer_is_asked_again_when_the_goggles_answer() -> None:
+    with stream() as s:
+        [(_ms, check)] = _after_a_stream(s)
+        s.dev.head_stream_on.return_value = None
+        check()
+        wait(lambda: s.dev.head_stream_on.called and not s.app._tasks._bg_running)
+        assert not s.app.m.notices
+        s.dev.head_stream_on.return_value = True
+        s.app._show_live(Live(), True)  # every reading of the goggles ends up here
+        wait(lambda: "Stream" in s.app.m.notices)
+        wait(lambda: not s.app._tasks._bg_running)
+        s.app._show_live(Live(), True)
+        assert s.dev.head_stream_on.call_count == 2
+
+
+def test_a_new_stream_gets_its_full_minute_after_no_answer() -> None:
+    with stream() as s:
+        later = _after_a_stream(s)
+        s.dev.head_stream_on.return_value = None
+        later.pop()[1]()
+        wait(lambda: s.dev.head_stream_on.called and not s.app._tasks._bg_running)
+        s.app._on_stream_finished("")
+        s.app._show_live(Live(), True)  # right after the stream, its stop may still be under way
+        assert [ms for ms, _fn in later] == [60_000]
+        assert s.dev.head_stream_on.call_count == 1
+
+
 # ------------------------------------------------------------------ command line
 
 @contextmanager
@@ -391,6 +484,23 @@ def test_cli_without_a_stream_to_the_goggles_tracks_nothing() -> None:
         c.tracker.assert_not_called()
 
 
+def test_cli_leaves_the_video_port_to_the_video(capsys: pytest.CaptureFixture[str]) -> None:
+    with command_line(StreamConfig(head_tracking=True, port=HEAD_PORT)) as c:
+        c.tracker.side_effect = head_tracker.HeadTracker
+        assert cli.main(["stream"]) == 0
+        assert c.calls == ["picture", "dji screen"]
+    assert f"Head tracking didn't start: port {HEAD_PORT}" in capsys.readouterr().out
+
+
+def test_cli_help_says_what_the_flips_do(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    with pytest.raises(SystemExit):
+        cli.main(["stream", "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    for words in ("left/right", "up/down", "tilt"):
+        assert f"Reverse {words} for head tracking (default: saved setting)" in shown
+
+
 def test_cli_refuses_a_wrong_address(capsys: pytest.CaptureFixture[str]) -> None:
     with command_line(StreamConfig()) as c:
         with pytest.raises(SystemExit) as stop:
@@ -449,7 +559,7 @@ def test_the_address_is_saved_on_enter_and_when_the_field_is_left(window: Any) -
     window.update()
     assert (window.cfg.head_host, window.cfg.head_port) == ("192.168.1.5", 5000)
     type_in("localhost:99999")
-    entry.event_generate("<FocusOut>")
+    page.head.focus_set()
     window.update()
     assert "Stream" in window.m.notices and window.cfg.head_port == 5000
     assert entry.get() == "192.168.1.5:5000"
@@ -458,6 +568,78 @@ def test_the_address_is_saved_on_enter_and_when_the_field_is_left(window: Any) -
     page.title.event_generate("<ButtonRelease-1>")  # Tk moves the focus only when told to
     window.update()
     assert (window.cfg.head_host, window.cfg.head_port) == ("localhost", 5001)
+
+
+def _type_address(window: Any, page: Any, text: str) -> Any:  # noqa: F811
+    """Switch head tracking on and type into the address field, without leaving it."""
+    page.head._command(True)
+    end = time.monotonic() + 0.5
+    while time.monotonic() < end:  # until the page has its final size
+        window.update()
+        time.sleep(0.01)
+    entry = page.opentrack.entry
+    assert _visible(entry)
+    entry.focus_force()
+    window.update()
+    entry.delete(0, "end")
+    entry.insert(0, text)
+    return entry
+
+
+@pytest.mark.parametrize("button", ["Stop Analog", "Set up"])
+def test_an_address_still_being_typed_outlives_work_on_the_goggles(window: Any, button: str) -> None:  # noqa: F811
+    go_on = threading.Event()
+    page = _stream_page(window, **({"live": Live(True, "R5", 5806)} if button == "Stop Analog" else {"fast_ready": False}))
+    entry = _type_address(window, page, "192.168.1.5:5000")
+    works = lambda: (go_on.wait(5), "ok")  # noqa: E731
+    with patch.object(app_mod, "AnalogController") as analog, patch.object(app_mod, "DeviceController") as dev:
+        analog.return_value.stop_analog.side_effect = dev.return_value.assign_windows_rndis_ip.side_effect = works
+        analog.return_value.read_live.return_value = None
+        target = page.start if button == "Stop Analog" else page.setup_buttons[0]
+        assert target.text == button and _visible(target)
+        target.event_generate("<Button-1>", x=20, y=20)
+        target.event_generate("<ButtonRelease-1>", x=20, y=20)
+        window.update()
+        assert window._fsm.state == AppState.DEVICE_OP
+        assert (window.cfg.head_host, window.cfg.head_port) == ("192.168.1.5", 5000)
+        assert entry.get() == "192.168.1.5:5000"
+        go_on.set()
+        _settle(window, lambda: window._fsm.is_idle)
+    assert window.cfg.head_host == "192.168.1.5"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="takes the focus away with a Windows call")
+def test_looking_something_up_in_another_window_keeps_what_was_typed(window: Any) -> None:  # noqa: F811
+    entry = _type_address(window, _stream_page(window), "192.168.1.")
+    ctypes.windll.user32.SetFocus(None)  # as Alt+Tab: this app has no focus at all now
+    window.update()
+    assert str(window.tk.call("focus")) == ""
+    assert entry.get() == "192.168.1." and "Stream" not in window.m.notices
+    entry.focus_force()
+    window.update()
+    entry.insert("end", "5:5000")
+    entry.event_generate("<Return>")
+    window.update()
+    assert (window.cfg.head_host, window.cfg.head_port) == ("192.168.1.5", 5000)
+
+
+def test_an_address_still_being_typed_counts_when_the_window_closes(window: Any) -> None:  # noqa: F811
+    _type_address(window, _stream_page(window), "192.168.1.5:5000")
+    app_mod.save_settings.reset_mock()  # type: ignore[attr-defined]
+    with patch.object(window, "destroy"):
+        window._on_close()
+    [saved] = [call.args[0] for call in app_mod.save_settings.call_args_list]  # type: ignore[attr-defined]
+    assert (saved.head_host, saved.head_port) == ("192.168.1.5", 5000)
+
+
+def test_the_address_field_shows_that_it_has_the_focus(window: Any) -> None:  # noqa: F811
+    page = _stream_page(window)
+    _type_address(window, page, "127.0.0.1:4242")
+    assert page.opentrack["bg"] == BLUE  # the frame; the text's own ground stays dark
+    assert page.opentrack.entry["bg"] == page.opentrack.entry.master["bg"] == SOFT
+    page.head.focus_set()
+    window.update()
+    assert page.opentrack["bg"] == SOFT
 
 
 @pytest.mark.parametrize("way", ["shortcut", "click"])
@@ -507,7 +689,35 @@ def test_the_live_panel_shows_head_tracking(window: Any) -> None:  # noqa: F811
     window._head_news = ("no_reader", 0)  # the tracker has given up
     window._show_news()
     window.update()
-    assert page.head_state["text"] == "Needs the goggles menu" and not _visible(page.center)
+    assert page.head_state["text"] == "Install or update the goggles menu" and not _visible(page.center)
+    window._head_news = ("no_address", 0)
+    window._show_news()
+    window.update()
+    assert page.head_state["text"] == "Can't find OpenTrack's address" and not _visible(page.center)
+
+
+def test_the_tab_key_goes_from_the_flips_to_center(window: Any) -> None:  # noqa: F811
+    window._head_news = ("on", 100)
+    page = _stream_page(window, stream="live", head="on", head_rate=100)
+    reached = [page.live_flips.chips["yaw"]]
+    while len(reached) < 4:
+        reached.append(reached[-1].tk_focusNext())
+    assert reached == [*page.live_flips.chips.values(), page.center]  # as they stand on the page
+
+
+def test_a_new_rate_changes_its_text_and_nothing_else(window: Any) -> None:  # noqa: F811
+    window._head_news = ("on", 100)
+    page = _stream_page(window, stream="live", head="on", head_rate=100)
+    with patch.object(window, "_render_now") as drawn:
+        window._head_news = ("on", 98)
+        window._show_news()
+        window.update()
+        assert page.head_state["text"] == "On, 98 a second" and window.m.head_rate == 98
+        drawn.assert_not_called()
+        window._head_news = ("lost", 0)
+        window._show_news()
+        window.update()
+        drawn.assert_called_once_with()
 
 
 def test_the_page_says_when_the_goggles_have_no_menu(window: Any) -> None:  # noqa: F811

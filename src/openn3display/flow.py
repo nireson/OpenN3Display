@@ -692,7 +692,8 @@ _HEAD_TEXTS: dict[HeadState, str] = {
     "lost": "No data, trying again",
     "busy": "Used by DJI's player",
     "restart": "Restart the goggles",
-    "no_reader": "Needs the goggles menu",
+    "no_reader": "Install or update the goggles menu",
+    "no_address": "Can't find OpenTrack's address",
 }
 
 

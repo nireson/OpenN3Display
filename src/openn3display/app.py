@@ -111,6 +111,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._head_news: tuple[HeadState, int] = ("", 0)  # the tracker's thread writes it, the Tk thread shows it
         self._head_ran = False  # since the last look whether its stream is off
         self._head_check = 0  # the newest planned look; older ones do nothing
+        self._head_unsure = False  # the last look got no answer
 
         self.m = Model()
         self._page = "Analog"
@@ -321,8 +322,11 @@ class OpenN3DisplayApp(tk.Tk):
         if latest is not None:
             self._stream.show_stats(latest)
         head, rate = self._head_news
-        if (head, rate) != (self.m.head, self.m.head_rate):
+        if head != self.m.head:
             self._set(head=head, head_rate=rate)
+        elif rate != self.m.head_rate:  # every second: only the number changes
+            self.m.head_rate = rate
+            self._stream.show_head_state(self.m)
 
     def _register_global_hotkey(self) -> None:
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
@@ -423,15 +427,20 @@ class OpenN3DisplayApp(tk.Tk):
         self._render()
 
     def _change_opentrack(self, address: str) -> None:
+        """Also while the app works on the goggles: the click that began the work is what ends the typing. What runs
+        has its own copy of the settings, and the address is only read when a stream starts."""
         try:
             host, port = opentrack_address(address)
-        except ValueError as exc:
+            cfg = replace(self.cfg, head_host=host, head_port=port)
+            cfg.validate()
+            self.cfg = cfg
+            save_settings(cfg)
+        except (OSError, ValueError) as exc:
             self._notify("Couldn't save this setting", str(exc), page="Stream")
-            return
-        self._change_settings(head_host=host, head_port=port)
+        self._render()
 
     def _flip_head(self, axis: str, on: bool) -> None:
-        """The only setting that also changes during a stream: a wrong direction shows in the running game."""
+        """The only setting that also works during a stream: a wrong direction shows in the running game."""
         self.cfg = replace(self.cfg, **{f"head_invert_{axis}": on})  # type: ignore[arg-type]
         tracker = self._head_tracker  # one look: the stream's thread clears it
         if tracker is not None:
@@ -517,6 +526,8 @@ class OpenN3DisplayApp(tk.Tk):
         if live.running and live.channel and live.channel != m.live.channel:
             self._analog.choose(live.channel[0], int(live.channel[1:]))
         m.live, m.dji_screen = live, dji_screen
+        if self._head_unsure:  # the goggles answer again
+            self._plan_head_check(0)
 
     def _forget_goggles(self) -> None:
         m = self.m
@@ -1047,6 +1058,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _plan_head_check(self, ms: int) -> None:
         self._head_check += 1
+        self._head_unsure = False
         number = self._head_check
         self._safe_after(ms, lambda: number == self._head_check and self._check_head_stream())
 
@@ -1063,9 +1075,12 @@ class OpenN3DisplayApp(tk.Tk):
             on = DeviceController(cfg).head_stream_on()
             self._safe_after(0, lambda: seen(on))
 
-        def seen(on: bool) -> None:
+        def seen(on: bool | None) -> None:
             if self._streaming:
                 return  # it may be the new stream's
+            if on is None:  # the cable is out, for example: _show_live asks again
+                self._head_unsure = True
+                return
             self._head_ran = False
             if on:
                 self._notify("Restart the goggles", "The head tracking stream on the goggles didn't switch off. "
@@ -1437,6 +1452,7 @@ class OpenN3DisplayApp(tk.Tk):
             return
         if self._closing:
             return
+        self._stream.opentrack.commit()  # an address that is still being typed counts
         self._hotkey.stop()
         self._stop_worker()
         if self._tasks.has_active_exclusive:

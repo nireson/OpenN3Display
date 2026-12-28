@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                           help="Where OpenTrack listens, e.g. 127.0.0.1:4242 (default: saved setting)")
     for axis, words in (("yaw", "left/right"), ("pitch", "up/down"), ("roll", "tilt")):
         p_stream.add_argument(f"--invert-{axis}", action=argparse.BooleanOptionalAction, default=None,
-                              help=f"Turn {words} of the head tracking around (default: saved setting)")
+                              help=f"Reverse {words} for head tracking (default: saved setting)")
     p_stream.add_argument("--no-device-launch", action="store_true", help="Connect to already-listening port 5572")
     p_stream.add_argument("--no-auto-adb", action="store_true", help="Do not auto-trigger boot-adb.sh if ADB is absent")
     p_stream.add_argument("--dry-run-enc", action="store_true", help="Encode locally without opening TCP socket")

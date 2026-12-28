@@ -18,11 +18,16 @@ class Box(tk.Frame):
     def __init__(self, parent: tk.Misc, theme: Theme, *, bg: str = CARD, outside: str = BG, radius: int = 20) -> None:
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
         self.theme = theme
-        r = theme.px(radius)
-        for where, relx, rely in (("nw", 0, 0), ("ne", 1, 0), ("sw", 0, 1), ("se", 1, 1)):
-            tk.Label(self, image=theme.corner(r, bg, outside, where), bd=0, bg=bg, highlightthickness=0).place(
-                relx=relx, rely=rely, anchor=where  # type: ignore[arg-type]
-            )
+        self._radius = theme.px(radius)
+        self._corners = {where: tk.Label(self, bd=0, highlightthickness=0) for where in ("nw", "ne", "sw", "se")}
+        for where, label in self._corners.items():
+            label.place(relx=int(where[1] == "e"), rely=int(where[0] == "s"), anchor=where)  # type: ignore[arg-type]
+        self.paint(bg, outside)
+
+    def paint(self, bg: str, outside: str) -> None:
+        self.configure(bg=bg)
+        for where, label in self._corners.items():
+            label.configure(image=self.theme.corner(self._radius, bg, outside, where), bg=bg)
 
 
 def frame(parent: tk.Misc) -> tk.Frame:
@@ -195,7 +200,10 @@ class Toggles(Choice):
 
 
 class Field(Box):
-    """One line of text that looks like a chip. ``command`` gets it on Enter and when the field is left."""
+    """One line of text that looks like a chip. ``command`` gets it on Enter and when the field is left.
+
+    Another program in front doesn't count as leaving it: people look the address up there.
+    """
 
     def __init__(self, parent: tk.Misc, theme: Theme, command: Callable[[str], None]) -> None:
         super().__init__(parent, theme, bg=SOFT, outside=parent["bg"], radius=12)
@@ -203,14 +211,28 @@ class Field(Box):
         self._saved = ""
         self.configure(height=theme.px(44))
         self.pack_propagate(False)
-        self.entry = tk.Entry(self, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
+        ring = theme.px(2)
+        self._ground = Box(self, theme, bg=SOFT, outside=SOFT, radius=10)  # what is left around it is the focus frame
+        self._ground.pack(fill="both", expand=True, padx=ring, pady=ring)
+        self.entry = tk.Entry(self._ground, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
                               selectforeground=INK_BLUE, bd=0, relief="flat", highlightthickness=0)
-        self.entry.pack(fill="both", expand=True, padx=theme.px(14), pady=theme.px(8))
-        for event in ("<Return>", "<KP_Enter>", "<FocusOut>"):
+        self.entry.pack(fill="both", expand=True, padx=theme.px(14) - ring, pady=theme.px(8) - ring)
+        for event in ("<Return>", "<KP_Enter>"):
             self.entry.bind(event, lambda _e: self.commit())
+        self.entry.bind("<FocusIn>", lambda _e: self._frame(BLUE))
+        self.entry.bind("<FocusOut>", self._left)
         # A click on one of our own buttons doesn't move the focus, so the field would never be left. On release, after
         # the button has acted: a message about a wrong address moves the page, and the button away from the mouse.
         self.winfo_toplevel().bind("<ButtonRelease-1>", self._clicked, add="+")
+
+    def _frame(self, colour: str) -> None:
+        self.paint(colour, self.master["bg"])
+        self._ground.paint(SOFT, colour)
+
+    def _left(self, _event: tk.Event) -> None:
+        self._frame(SOFT)
+        if str(self.tk.call("focus")) not in ("", str(self.entry)):  # "": the whole app lost the focus
+            self.commit()
 
     def _clicked(self, event: tk.Event) -> None:
         if event.widget is not self.entry and str(self.tk.call("focus")) == str(self.entry):

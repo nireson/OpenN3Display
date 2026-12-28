@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 from pathlib import Path
+import re
 import socket
 import struct
 import threading
@@ -83,22 +84,6 @@ def test_center_levels_all_three_angles() -> None:
     assert view.update(*turned(35, 15, 12)) == pytest.approx((5, -5, 2), abs=0.001)
 
 
-def test_above_80_degrees_yaw_and_roll_hold() -> None:
-    view = HeadView(NO_FLIPS)
-    first = angles(*MOVE[0])
-    shown = [view.update(*q) for q in MOVE[:741]]
-    assert angles(*MOVE[740])[1] == pytest.approx(-82.14, abs=0.01)
-    before = max(i for i in range(740) if abs(angles(*MOVE[i])[1]) <= 80)
-    assert shown[740][0::2] == shown[before][0::2]
-    assert shown[740][1] == pytest.approx(-82.14 - first[1], abs=0.02)  # up/down goes on
-    # The limit is about the goggles' own angle, not the centered one, and holds for looking up as well.
-    view.recenter()
-    view.update(*turned(10, 60, 5))
-    held = view.update(*turned(20, 79, 5))
-    assert held == pytest.approx((10, 19, 0), abs=0.001)
-    assert view.update(*turned(90, 85, 60)) == pytest.approx((held[0], 25, held[2]), abs=0.001)
-
-
 def test_flips_work_while_running() -> None:
     view = HeadView((False, True, False))
     view.update(*turned())
@@ -109,21 +94,16 @@ def test_flips_work_while_running() -> None:
     assert view.update(*turned(30, 20, 10)) == pytest.approx((-30, 20, -10), abs=0.001)
 
 
-def test_smooth_run_through_the_recording() -> None:
-    """Only the way back from above 80 degrees jumps: yaw and roll then catch up with what they missed, in one pose.
-
-    The sizes of these jumps are pinned, so that nobody makes them bigger or takes the rule out without noticing.
-    """
+def test_every_pose_of_the_recording_is_shown_as_it_is() -> None:
+    """Also near straight up and down. A rule that held yaw and roll there made jumps of its own when it let go."""
     view = HeadView(NO_FLIPS)
+    raw = [angles(*q) for q in MOVE]
     shown = [view.update(*q) for q in MOVE]
-    steep = [abs(angles(*q)[1]) > 80 for q in MOVE]
-    step = [max(abs(wrapped(b[axis] - a[axis])) for axis in (0, 2)) for a, b in zip(shown, shown[1:])]
-    level = [s for s, was, now in zip(step, steep, steep[1:]) if not was and not now]
-    held = [s for s, now in zip(step, steep[1:]) if now]
-    assert max(level) < 60
-    assert held and max(held) == 0
-    back = [s for s, was, now in zip(step, steep, steep[1:]) if was and not now]
-    assert back == pytest.approx([16.0, 115.9, 140.7], abs=0.1)
+    assert sum(abs(pitch) > 80 for _, pitch, _ in raw) == 98
+    for now, was in zip(shown, raw):
+        assert now == tuple(wrapped(a - center) for a, center in zip(was, raw[0]))
+    steps = [abs(wrapped(b[axis] - a[axis])) for a, b in zip(shown, shown[1:]) for axis in (0, 2)]
+    assert max(steps) == pytest.approx(65.8, abs=0.1)  # only every 5th message is here; 15.1 in the whole recording
 
 
 # ------------------------------------------------- Goggles to OpenTrack --
@@ -451,8 +431,29 @@ def test_an_unknown_opentrack_address_asks_nothing_of_the_goggles(rig: Rig, monk
     rig.start()
     time.sleep(0.3)
     assert rig.asked == 0
-    assert rig.names() == ["waiting"]
+    assert rig.names() == ["waiting", "no_address"]
     assert len(rig.log) == 1 and "game-pc" in rig.log[0]
+
+
+def test_an_address_found_later_is_no_problem_any_more(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    lookup, tries = socket.getaddrinfo, []
+
+    def second_time(host: str, *args: int) -> object:
+        tries.append(host)
+        if len(tries) == 1:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        return lookup("127.0.0.1", *args)
+
+    def prepare() -> str:  # takes up to 5 s on the goggles, and the address is no longer the problem
+        assert rig.names() == ["waiting", "no_address", "waiting"]
+        return "ok"
+
+    monkeypatch.setattr(socket, "getaddrinfo", second_time)
+    rig.cfg.head_host, rig.prepare = "game-pc", prepare
+    rig.start()
+    rig.accept().sendall(pose(MOVE[0]))
+    until(lambda: rig.names() == ["waiting", "no_address", "waiting", "on"])
+    assert len(rig.log) == 1
 
 
 def test_nobody_at_the_opentrack_port_is_no_problem(rig: Rig) -> None:
@@ -584,3 +585,122 @@ def test_stop_is_quick_while_connecting(rig: Rig, monkeypatch: pytest.MonkeyPatc
 
 def test_stop_before_start_does_nothing(rig: Rig) -> None:
     HeadTracker(rig.cfg, lambda: "ok", rig.log.append, lambda *_: None).stop()
+
+
+@pytest.mark.parametrize("before", ["start", "stop"])
+def test_a_tracker_runs_only_once(rig: Rig, before: str) -> None:
+    tracker = rig.start()
+    if before == "stop":
+        tracker.stop()
+    with pytest.raises(RuntimeError):
+        tracker.start()
+
+
+# ------------------------------------------------- Things that should not happen --
+
+
+@pytest.mark.parametrize("bad", [
+    (float("nan"), 0.0, 0.0, 0.0), (1.0, 0.0, float("inf"), 0.0), (0.0, 0.0, 0.0, 0.0), (0.9, 0.0, 0.0, 0.0),
+    (1.1, 0.0, 0.0, 0.0),
+], ids=["nan", "inf", "zero", "short", "long"])
+def test_a_broken_pose_is_left_out(rig: Rig, bad: Quaternion) -> None:
+    rig.start()
+    pc = rig.accept()
+    pc.sendall(pose(bad))
+    assert rig.nothing_sent(0.2)
+    assert rig.names() == ["waiting"]
+    pc.sendall(pose(turned(yaw=10)))
+    assert rig.packet()[3] == 0  # the first good one is the center
+    pc.sendall(pose(turned(yaw=15)) + pose(bad))
+    assert rig.packet()[3] == pytest.approx(5, abs=0.001)
+    assert (rig.asked, rig.log) == (1, [])
+
+
+def test_an_unexpected_error_is_logged_and_tracking_goes_on(rig: Rig) -> None:
+    tracker = rig.start()
+    works, calls = tracker.view.update, []
+
+    def fails_once(*q: float) -> tuple[float, float, float]:
+        calls.append(q)
+        if len(calls) == 1:
+            raise ZeroDivisionError("nobody thought of this")
+        return works(*q)
+
+    tracker.view.update = fails_once  # type: ignore[method-assign]
+    rig.accept().sendall(pose(MOVE[0]))
+    pc = rig.accept()
+    assert len(rig.log) == 1 and "nobody thought of this" in rig.log[0]
+    pc.sendall(pose(MOVE[0]))
+    rig.packet()
+    until(lambda: rig.names() == ["waiting", "on"])
+
+
+@pytest.mark.parametrize("broken", ["state", "state and log"])
+def test_a_broken_callback_does_not_stop_the_poses(rig: Rig, broken: str) -> None:
+    log: list[str] = []
+
+    def on_state(*_a: object) -> None:
+        raise OSError("nowhere to print")
+
+    def on_log(text: str) -> None:
+        log.append(text)
+        if broken == "state and log":
+            raise OSError("nowhere to print")
+
+    rig.tracker = HeadTracker(rig.cfg, lambda: "ok", on_log, on_state)
+    rig.tracker.start()
+    pc = rig.accept()
+    for yaw in (0, 5, 9):
+        pc.sendall(pose(turned(yaw=yaw)))
+        assert rig.packet()[3] == pytest.approx(yaw, abs=0.001)
+    assert len(log) == 1 and "nowhere to print" in log[0]  # once, not with every state
+
+
+def test_a_connection_that_went_quiet_is_replaced_once(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(head_tracker, "QUIET_SEC", 0.5)
+    rig.start()
+    pc = rig.accept()
+    pc.sendall(status(READY) + pose(turned(yaw=100)))
+    rig.packet()
+    pc = rig.accept()
+    assert len(rig.log) == 1
+    pc.sendall(status(READY))
+    rig.reader.settimeout(1.2)
+    with pytest.raises(TimeoutError):  # no pose came here, so the goggles' own restarts are left alone
+        rig.reader.accept()
+    pc.sendall(pose(turned(yaw=130)))
+    assert rig.packet()[3] == pytest.approx(30, abs=0.001)
+    assert rig.asked == 2
+
+
+@pytest.mark.parametrize("code", [BUSY, NO_DATA, REFUSED])
+def test_a_reader_that_said_why_keeps_its_connection(rig: Rig, monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    """The goggles restart their stream themselves and say each of these only once. A new connection would begin their
+    count again."""
+    monkeypatch.setattr(head_tracker, "QUIET_SEC", 0.6)
+    rig.start()
+    pc = rig.accept()
+    pc.sendall(pose(turned()))
+    rig.packet()
+    time.sleep(0.3)
+    pc.sendall(status(code))
+    rig.reader.settimeout(1.5)
+    with pytest.raises(TimeoutError):
+        rig.reader.accept()
+    pc.sendall(pose(turned(yaw=7)))
+    assert rig.packet()[3] == pytest.approx(7, abs=0.001)
+
+
+def test_the_goggles_have_time_to_say_why() -> None:
+    """The longest way to "no data": two starts fail, three bring nothing, and each takes as long as it may."""
+    source = "".join((Path(__file__).parents[1] / "device" / "analog-sdr" / name).read_text(encoding="utf-8")
+                     for name in ("n3_head.h", "n3_head_rx.c"))
+    tries, retry, cmd = (int(re.search(rf"#define {name} (\d+)", source)[1])  # type: ignore[index]
+                         for name in ("HEAD_TRIES", "HEAD_RETRY_MS", "CMD_MS"))
+    assert head_tracker.QUIET_SEC * 1000 > (2 * tries - 1) * (retry + cmd) + retry
+
+
+def test_the_video_port_is_never_taken_for_the_reader() -> None:
+    """The receiver takes the newest connection, so the tracker would push the picture out."""
+    with pytest.raises(ValueError, match=str(head_tracker.HEAD_PORT)):
+        HeadTracker(StreamConfig(port=head_tracker.HEAD_PORT), lambda: "ok", print, lambda *_: None)

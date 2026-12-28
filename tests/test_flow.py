@@ -315,7 +315,8 @@ def test_the_restart_after_an_update_says_why_it_matters() -> None:
 
 @pytest.mark.parametrize(("state", "text"), [
     ("", "Off"), ("waiting", "Waiting for the goggles"), ("on", "On, 100 a second"), ("lost", "No data, trying again"),
-    ("busy", "Used by DJI's player"), ("restart", "Restart the goggles"), ("no_reader", "Needs the goggles menu"),
+    ("busy", "Used by DJI's player"), ("restart", "Restart the goggles"), ("no_reader", "Install or update the goggles menu"),
+    ("no_address", "Can't find OpenTrack's address"),
 ])
 def test_every_state_has_its_text(state: Any, text: str) -> None:
     assert flow.head_text(model(head=state, head_rate=100)) == text

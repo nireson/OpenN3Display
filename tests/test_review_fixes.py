@@ -75,6 +75,18 @@ def test_a_taken_shortcut_is_reported_and_freed_again() -> None:
 
 
 @windows_only
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_shortcut_that_fails_holds_nobody_up() -> None:
+    """The stream's own thread asks for Ctrl+Alt+Home and waits up to 2 s for the answer."""
+    from openn3display import hotkey
+
+    with patch.object(hotkey, "_user32", side_effect=OSError("no user32")):
+        began = time.monotonic()
+        assert hotkey.GlobalHotkey(key=0x84, modifiers=0x4007).start() is False
+        assert time.monotonic() - began < 1
+
+
+@windows_only
 def test_only_our_own_shortcut_counts_and_user32_stays_untouched() -> None:
     from openn3display.hotkey import GlobalHotkey
 

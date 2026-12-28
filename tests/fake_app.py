@@ -25,6 +25,7 @@ def headless_app(state: AppState = AppState.IDLE):
     fake._restart_boot_id, fake._restart_since = "", 0.0
     fake._stream_worker, fake._started_device = None, False
     fake._head_tracker, fake._head_news, fake._head_ran, fake._head_check = None, ("", 0), False, 0
+    fake._head_unsure = False
     fake._center_key, fake._stream = MagicMock(), MagicMock()
     fake._recent_log = []
     fake._log = fake.logged.append

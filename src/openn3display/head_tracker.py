@@ -20,7 +20,7 @@ from typing import Any, Callable, Literal
 from .config import StreamConfig
 from .device import HEAD_PORT, DeviceController
 
-HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader"]
+HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader", "no_address"]
 
 # One record from the goggles, as in n3_head.h: magic, version, kind, counter, microseconds, w, x, y, z.
 _RECORD = struct.Struct("<4sHHII4f")
@@ -35,7 +35,10 @@ PING_SEC = 1.0  # the goggles count the PC as gone after 3 s of silence
 STALE_SEC = 1.0
 TICK_SEC = 0.1  # how long a wait for data may delay everything else
 STOP_SEC = 1.0
-STEEP_DEG = 80.0
+# An open connection on which poses came and then nothing at all: dead, connect again. The goggles restart their stream
+# by themselves and report a failure after up to 5 starts of HEAD_RETRY_MS + CMD_MS each and one more HEAD_RETRY_MS, so
+# 32 s (HEAD_TRIES is 3; n3_head.h, n3_head_rx.c). A new connection begins that count again, so it must come later.
+QUIET_SEC = 40.0
 
 NEEDS_MENU = "Needs the goggles menu. Install or update it on the Analog page."
 _NO_READER = f"Head tracking: {NEEDS_MENU}"
@@ -64,16 +67,11 @@ class HeadView:
     def __init__(self, flips: tuple[bool, bool, bool]) -> None:
         self._lock = threading.Lock()
         self._flips = list(flips)
-        self._raw: tuple[float, float, float] | None = None
         self._center: tuple[float, float, float] | None = None
 
     def update(self, w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
-        yaw, pitch, roll = angles(w, x, y, z)
+        raw = angles(w, x, y, z)
         with self._lock:
-            # Near straight up or down these two jump. The price: on the way back they catch up in one step.
-            if self._raw is not None and abs(pitch) > STEEP_DEG:
-                yaw, _, roll = self._raw
-            self._raw = raw = (yaw, pitch, roll)
             if self._center is None:
                 self._center = raw
             yaw, pitch, roll = (
@@ -101,11 +99,13 @@ class HeadTracker:
 
     ``prepare`` runs before each connection attempt and gets the reader on the goggles going. ``on_state`` gets the
     state and the poses of the last second, once a second while it is "on"; 0 when it has just begun. All three
-    callbacks run on the tracker's thread, and none of them starts after stop() has returned.
+    callbacks run on the tracker's thread, and none of them starts after stop() has returned. A tracker runs once.
     """
 
     def __init__(self, cfg: StreamConfig, prepare: Callable[[], str],
                  on_log: Callable[[str], None], on_state: Callable[[HeadState, int], None]) -> None:
+        if cfg.port == HEAD_PORT:  # its receiver would take us for a new PC and drop the picture
+            raise ValueError(f"port {HEAD_PORT} belongs to head tracking, but the settings use it for the picture")
         self.view = HeadView((cfg.head_invert_yaw, cfg.head_invert_pitch, cfg.head_invert_roll))
         self._goggles = (cfg.effective_host(), HEAD_PORT)
         self._opentrack = (cfg.head_host, cfg.head_port)
@@ -119,7 +119,8 @@ class HeadTracker:
         self._conn: socket.socket | None = None
         self._state: HeadState = ""
         self._told: set[str] = set()  # problems logged since the last pose
-        self._send_failed = False
+        self._send_failed = self._show_failed = False
+        self._flowing = False  # poses came on this connection, and no reason why they stopped
         self._last_pose = 0.0
         self._count, self._count_from = 0, 0.0  # poses since then
 
@@ -128,6 +129,8 @@ class HeadTracker:
         return self._stop.is_set()
 
     def start(self) -> None:
+        if self._thread is not None or self.stopped:
+            raise RuntimeError("this head tracker has already run")
         self._thread = threading.Thread(target=self._run, name="head-tracker", daemon=True)
         self._thread.start()
 
@@ -146,7 +149,13 @@ class HeadTracker:
         if self._stop.is_set() or (state == self._state and state != "on"):
             return
         self._state = state
-        self._on_state(state, rate)
+        try:
+            self._on_state(state, rate)
+            self._show_failed = False
+        except Exception as exc:  # the poses matter more than the display
+            if not self._show_failed:
+                self._log(f"Head tracking: couldn't show its state ({exc}).")
+            self._show_failed = True
 
     def _trying(self) -> None:
         """No connection now: what "on", "busy" or "restart" said is over."""
@@ -155,14 +164,27 @@ class HeadTracker:
     def _problem(self, text: str) -> None:
         if text not in self._told and not self._stop.is_set():
             self._told.add(text)
+            self._log(text)
+
+    def _log(self, text: str) -> None:
+        try:
             self._on_log(text)
+        except Exception:
+            pass  # there is nobody left to tell
 
     # ----------------------------------------------------------- Thread --
 
     def _run(self) -> None:
         self._set("waiting")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
-            while not self._stop.is_set() and self._attempt(out):
+        again = True
+        while again and not self._stop.is_set():
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+                    again = self._attempt(out)
+            except Exception as exc:  # nobody thought of this one, but it must not end the thread without a word
+                self._trying()
+                self._problem(f"Head tracking: {type(exc).__name__}: {exc}. Trying again.")
+            if again:
                 self._stop.wait(RETRY_SEC)
 
     def _attempt(self, out: socket.socket) -> bool:
@@ -171,8 +193,10 @@ class HeadTracker:
             try:
                 self._target = socket.getaddrinfo(*self._opentrack, socket.AF_INET, socket.SOCK_DGRAM)[0][4]
             except (OSError, UnicodeError) as exc:  # UnicodeError: a name such as "a..b"
+                self._set("no_address")
                 self._problem(f"Head tracking: can't find OpenTrack's address {self._opentrack[0]} ({exc}). Trying again.")
                 return True
+            self._trying()  # the goggles may take seconds to answer, and the address is fine now
         if self._stop.is_set():  # the lookup can take longer than stop() waits
             return False
         try:
@@ -213,10 +237,13 @@ class HeadTracker:
             conn.settimeout(CONNECT_SEC)
             conn.connect(self._goggles)
             conn.settimeout(TICK_SEC)
-            rest, ping_at = b"", 0.0
+            rest, ping_at, heard = b"", 0.0, time.monotonic()
+            self._flowing = False
             while not self._stop.is_set():
                 now = time.monotonic()
                 self._check_rate(now)
+                if self._flowing and now - heard >= QUIET_SEC:
+                    raise TimeoutError(f"nothing came for {QUIET_SEC:.0f} s")
                 try:
                     if now >= ping_at:
                         conn.sendall(b"\0")
@@ -230,6 +257,7 @@ class HeadTracker:
                     return
                 if not data:
                     return
+                heard = now
                 rest = self._take(out, rest + data)
 
     def _take(self, out: socket.socket, data: bytes) -> bytes:
@@ -244,7 +272,9 @@ class HeadTracker:
             _, _, kind, counter, _, *quaternion = _RECORD.unpack_from(data)
             data = data[_RECORD.size:]
             if kind == _POSE:
-                poses.append(quaternion)
+                if 0.98 <= sum(v * v for v in quaternion) <= 1.02:  # as head_parse in n3_head.h; NaN fails as well
+                    poses.append(quaternion)
+                    self._flowing = True
             elif kind == _STATUS:
                 self._status(counter)
         if poses:
@@ -252,6 +282,8 @@ class HeadTracker:
         return data
 
     def _status(self, code: int) -> None:
+        if code in (_BUSY, _NO_DATA, _REFUSED):
+            self._flowing = False  # each is said once, and then silence is normal
         if code == _BUSY:
             self._set("busy")
         elif code in (_NO_DATA, _REFUSED):
@@ -269,7 +301,7 @@ class HeadTracker:
             self._send_failed = False
         except OSError as exc:
             if not self._send_failed:
-                self._on_log(f"Head tracking: couldn't send to OpenTrack at {self._opentrack[0]}:{self._opentrack[1]} ({exc}).")
+                self._log(f"Head tracking: couldn't send to OpenTrack at {self._opentrack[0]}:{self._opentrack[1]} ({exc}).")
             self._send_failed = True
         self._told.clear()
         self._last_pose = now = time.monotonic()
@@ -294,10 +326,12 @@ def prepare_reader(dev: DeviceController, stopped: Callable[[], bool]) -> str:
     answer = dev.start_head_reader()
     # The goggles take up to 5 s for their answer, and stop() doesn't wait for that long.
     if answer == "ok" and dev.cfg.transport_mode == "usb-adb" and not stopped():
-        ok, msg = dev.setup_usb_forward(HEAD_PORT, HEAD_PORT)
-        if stopped():
-            dev.remove_usb_forward(HEAD_PORT)  # end_tracking may have looked before it was there
-        elif not ok:
+        try:
+            ok, msg = dev.setup_usb_forward(HEAD_PORT, HEAD_PORT)
+        finally:  # also when adb took too long: it may have done it all the same
+            if stopped():
+                dev.remove_usb_forward(HEAD_PORT)  # end_tracking may have looked before it was there
+        if not ok and not stopped():
             raise RuntimeError(msg)
     return answer
 
@@ -308,7 +342,11 @@ def end_tracking(tracker: HeadTracker, dev: DeviceController, on_log: Callable[[
     if dev.cfg.transport_mode == "usb-adb":
         steps.append(lambda: dev.remove_usb_forward(HEAD_PORT))
     for step in steps:
-        try:
-            step()
-        except Exception as exc:
-            on_log(f"Head tracking didn't stop cleanly: {exc}")
+        for _ in range(2):
+            try:
+                step()
+            except KeyboardInterrupt:  # a second Ctrl+C on the command line cut this step off, so do it once more
+                continue
+            except Exception as exc:
+                on_log(f"Head tracking didn't stop cleanly: {exc}")
+            break
