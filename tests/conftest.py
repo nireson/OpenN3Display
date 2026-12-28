@@ -14,6 +14,8 @@ import os
 from pathlib import PureWindowsPath
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 
 import pytest
@@ -105,12 +107,12 @@ def no_real_settings(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.T
     monkeypatch.setattr(diagnostics, "app_data_dir", lambda: folder)
 
 
-_WINDOW = {"closed": False}
+_WINDOW = {"closed": False, "wait": 0.0}
 
 
 def pytest_fixture_post_finalizer(fixturedef: pytest.FixtureDef) -> None:
     if fixturedef.argname == "window":
-        _WINDOW["closed"] = True
+        _WINDOW.update(closed=True, wait=6.0)
 
 
 def pytest_runtest_logfinish() -> None:
@@ -120,7 +122,13 @@ def pytest_runtest_logfinish() -> None:
     test run (Windows fatal exception 0x80000003 with Python 3.11; newer ones only warn, see gh-83274).
     """
     if _WINDOW["closed"]:
-        _WINDOW["closed"] = False
+        end = time.monotonic() + _WINDOW["wait"]
+        workers = [t for t in threading.enumerate() if t.name.startswith("odji-")]  # the app's own threads hold it too
+        for t in workers:
+            t.join(max(0.0, end - time.monotonic()))
+        _WINDOW.update(closed=any(t.is_alive() for t in workers), wait=0.0)  # then after each test, without waiting
+        for name in ("last_type", "last_value", "last_traceback", "last_exc"):  # a failed test's error holds its window
+            vars(sys).pop(name, None)
         gc.collect()
 
 
