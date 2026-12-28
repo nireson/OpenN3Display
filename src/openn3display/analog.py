@@ -62,6 +62,7 @@ MENU_BINARIES = {
     "s2_sdr_daemon": "odji_s2_sdr_daemon",
     "n3_analog_disp": "odji_n3_analog_disp",
     "n3_lk_load": "odji_n3_lk_load",
+    "n3_head_rx": "odji_n3_head_rx",
     "mod_n3_menu.so": "mod_n3_menu.so",
 }
 # Everything the /vendor transaction stages, verifies, renames and removes.

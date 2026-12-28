@@ -28,6 +28,7 @@ GOGGLES_LOG_FILES: tuple[tuple[str, str], ...] = (
     ("/data/local/tmp/odji/n3_menu.log", "goggles/n3_menu.log"),
     ("/data/local/tmp/odji/vendor_txn.log", "goggles/vendor_txn.log"),
     ("/data/local/tmp/odji/persist.log", "goggles/persist.log"),
+    ("/data/local/tmp/odji/head_rx.log", "goggles/head_rx.log"),
     ("/data/local/tmp/odji/v0.log", "goggles/v0.log"),
     ("/data/local/tmp/odji/pc-display.log", "goggles/pc-display.log"),
     ("/data/dji/glasses_menu.log", "goggles/glasses_menu.log"),

@@ -133,7 +133,7 @@ keep_old_logs() {
 # because the PC treats an ERROR: line in the start log as a failed start.
 DATA_STAMP="$ANALOG_HOME/analog.stamp"
 VENDOR_STAMP="/vendor/odji_analog.stamp"
-STAMPED_BINS="die_probe mod_n3_menu.so n3_analog_disp n3_lk_load s2_sdr_daemon s2_usb3_ctl"
+STAMPED_BINS="die_probe mod_n3_menu.so n3_analog_disp n3_head_rx n3_lk_load s2_sdr_daemon s2_usb3_ctl"
 stamp_field() {
     sed -n "s/^$2=\([0-9a-f]\{64\}\)\$/\1/p" "$1" 2>/dev/null | head -n 1
 }

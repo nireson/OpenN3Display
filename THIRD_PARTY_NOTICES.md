@@ -32,7 +32,7 @@ corresponding source or a written offer for it (section 5).
   `n3_overlay_yuv.h`, `n3_scale_yuv.h` (section 3.2), `n3_guard.h`, `n3_avc.h`,
   `n3_avc_queue.h`, `n3_mp4.h`, `n3_dvr.h`, `n3_djirec.h`, `n3_mov_fix.h`, `make_ui_font.ps1`,
   `build_userspace.ps1`, `build_hooks.ps1`, `*.sh`, `n3_lk_load.c`,
-  `n3_lk_load.h`, `n3_lk_probe.py`, and the tests `test_n3_*.c` and `test_clip_reader.h`
+  `n3_lk_load.h`, `n3_head_rx.c`, `n3_head.h`, `n3_lk_probe.py`, and the tests `test_n3_*.c` and `test_clip_reader.h`
 - `tests/`, `tools/`, `build_exe.ps1`
 - the documentation and pictures of this project
 
@@ -110,6 +110,7 @@ earlier package count only when they belong to the same version of the program).
 | `device/prebuilt/analog/n3_analog_disp` | **GPL-3.0-or-later** with the linking permission of section 1.1, with the OFL-1.1 font of section 1 | `n3_analog_disp.c` and the headers it includes (section 1: our own code, and the font `n3_ui_font.h`); `build_userspace.ps1` |
 | `device/prebuilt/analog/mod_n3_menu.so` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |
 | `device/prebuilt/analog/n3_lk_load` | **GPL-3.0-or-later** | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
+| `device/prebuilt/analog/n3_head_rx` | **GPL-3.0-or-later** | `n3_head_rx.c`, `n3_head.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
 | `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later** | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |
 | `device/prebuilt/analog/s2_ap_hook.bin`, `s2_cp_hook_n3.bin` | **GPL-3.0-or-later** | `s2_ap_hook.c`/`.ld`, `s2_cp_hook_n3.c`/`.ld` + `sdr/` headers; `build_hooks.ps1` |

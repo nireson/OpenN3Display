@@ -33,6 +33,7 @@ ANALOG_FILES = (
     "n3_menu_supervisor.sh",
     "mod_n3_menu.so",
     "n3_lk_load",
+    "n3_head_rx",
     "analog.stamp",
 )
 # Every bundle since v0.3.4 has these. An install without one of them is damaged;

@@ -190,6 +190,20 @@ def test_older_menu_asks_for_an_update(ctl: AnalogController, goggles: FakeGoggl
     assert (found.data, found.menu, found.state) == ("same", "older", "older")
 
 
+def test_a_menu_from_before_the_head_tracking_reader_is_older_not_damaged(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    """As v0.7.0 left it: every file but the reader, and a stamp that doesn't name it."""
+    assert ctl.install_bundle()[0]
+    put_current_menu(goggles)
+    reader = MENU_FILES["n3_head_rx"]
+    goggles.path(f"/vendor/{reader}").unlink()
+    stamp = goggles.path(f"/vendor/{VENDOR_STAMP_NAME}")
+    stamp.write_bytes(b"".join(ln for ln in stamp.read_bytes().splitlines(True) if not ln.startswith(b"n3_head_rx=")))
+    found = ctl.inspect()
+    assert (found.data, found.menu, found.state) == ("same", "older", "older")
+
+
 def test_menu_without_the_analog_files_is_damaged(ctl: AnalogController, goggles: FakeGoggles) -> None:
     put_current_menu(goggles)
     assert ctl.inspect().state == "damaged"
