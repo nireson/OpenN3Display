@@ -7,6 +7,7 @@ left and right, looks up and down, and tilts. 50 bytes each, as in device/analog
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 import socket
 import struct
@@ -109,7 +110,10 @@ def test_flips_work_while_running() -> None:
 
 
 def test_smooth_run_through_the_recording() -> None:
-    """Only the way back from above 80 degrees may jump: yaw and roll then catch up with what they missed."""
+    """Only the way back from above 80 degrees jumps: yaw and roll then catch up with what they missed, in one pose.
+
+    The sizes of these jumps are pinned, so that nobody makes them bigger or takes the rule out without noticing.
+    """
     view = HeadView(NO_FLIPS)
     shown = [view.update(*q) for q in MOVE]
     steep = [abs(angles(*q)[1]) > 80 for q in MOVE]
@@ -118,6 +122,8 @@ def test_smooth_run_through_the_recording() -> None:
     held = [s for s, now in zip(step, steep[1:]) if now]
     assert max(level) < 60
     assert held and max(held) == 0
+    back = [s for s, was, now in zip(step, steep, steep[1:]) if was and not now]
+    assert back == pytest.approx([16.0, 115.9, 140.7], abs=0.1)
 
 
 # ------------------------------------------------- Goggles to OpenTrack --
@@ -316,6 +322,26 @@ def test_a_reconnect_keeps_the_center(rig: Rig) -> None:
     until(lambda: rig.names() == ["waiting", "on", "lost", "on"])
 
 
+@pytest.mark.parametrize("call", ["recv", "sendall"])
+def test_a_connection_that_timed_out_is_replaced(rig: Rig, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
+    """The cable is out: the system gives the connection up with a TimeoutError, the same type as a wait without data."""
+    tracker = rig.start()
+    rig.accept().sendall(pose(turned(yaw=100)))
+    rig.packet()
+    dead, works = tracker._conn, getattr(socket.socket, call)
+
+    def broken(self: socket.socket, *args: object) -> object:
+        if self is dead:
+            raise TimeoutError(errno.ETIMEDOUT, "the other side didn't answer")
+        return works(self, *args)
+
+    monkeypatch.setattr(socket.socket, call, broken)
+    rig.accept().sendall(pose(turned(yaw=130)))
+    assert rig.packet()[3] == pytest.approx(30, abs=0.001)
+    until(lambda: rig.names() == ["waiting", "on", "lost", "on"])
+    assert len(rig.log) == 1
+
+
 def test_no_pose_for_a_second_is_lost_and_sends_nothing(rig: Rig) -> None:
     rig.start()
     pc = rig.accept()
@@ -481,6 +507,32 @@ def test_stop_is_quick_while_prepare_hangs(rig: Rig) -> None:
         rig.reader.accept()
     assert rig.states == states
     assert rig.log == []
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_a_late_lookup_asks_nothing_of_the_goggles(rig: Rig, monkeypatch: pytest.MonkeyPatch, found: bool) -> None:
+    """prepare would start a reader and put the ADB forward back after the stream has cleaned both up."""
+    looking, go_on, lookup = threading.Event(), threading.Event(), socket.getaddrinfo
+
+    def slow(host: str, *args: int) -> object:
+        looking.set()
+        go_on.wait(10)
+        if not found:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        return lookup("127.0.0.1", *args)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    rig.cfg.head_host = "game-pc"
+    tracker = rig.start()
+    assert looking.wait(5)
+    began = time.monotonic()
+    tracker.stop()
+    assert time.monotonic() - began < 2
+    assert rig.thread().is_alive()
+    go_on.set()
+    rig.thread().join(2)
+    assert not rig.thread().is_alive()
+    assert (rig.asked, rig.names(), rig.log) == (0, ["waiting"], [])
 
 
 @pytest.mark.parametrize("answer", ["restart", "no_reader", "error"])

@@ -69,7 +69,8 @@ class HeadView:
     def update(self, w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
         yaw, pitch, roll = angles(w, x, y, z)
         with self._lock:
-            if self._raw is not None and abs(pitch) > STEEP_DEG:  # near straight up or down these two jump
+            # Near straight up or down these two jump. The price: on the way back they catch up in one step.
+            if self._raw is not None and abs(pitch) > STEEP_DEG:
                 yaw, _, roll = self._raw
             self._raw = raw = (yaw, pitch, roll)
             if self._center is None:
@@ -167,6 +168,8 @@ class HeadTracker:
             except (OSError, UnicodeError) as exc:  # UnicodeError: a name such as "a..b"
                 self._problem(f"Head tracking: can't find OpenTrack's address {self._opentrack[0]} ({exc}). Trying again.")
                 return True
+        if self._stop.is_set():  # the lookup can take longer than stop() waits
+            return False
         try:
             answer = self._prepare()
         except Exception as exc:  # whatever adb runs into, the next attempt may work
@@ -214,8 +217,10 @@ class HeadTracker:
                         conn.sendall(b"\0")
                         ping_at = now + PING_SEC
                     data = conn.recv(65536)
-                except TimeoutError:
-                    continue
+                except TimeoutError as exc:
+                    if exc.errno is None:  # only our own tick
+                        continue
+                    raise  # the system gave the connection up, and every further call would fail at once
                 except ConnectionError:  # Windows reports the same end in several ways, and it is one problem
                     return
                 if not data:
