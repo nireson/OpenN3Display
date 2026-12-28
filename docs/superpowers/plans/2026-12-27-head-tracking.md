@@ -37,7 +37,7 @@
 1. "Plug and play": `adb forward` accepts a connection even when nothing listens on the goggles. The app must stay at "Waiting for the goggles", never "On". Test in Task 6.
 2. Streams longer than 71 minutes: the goggles' microsecond counter starts again at 0. Poses must keep flowing. Test in Task 6.
 3. The PC sleeps or the cable is out for a while: the goggles switch the stream off after 3 s; when the PC is back, tracking goes on with the same center. Tests in Tasks 2 and 6.
-4. Goggles with a reader that speaks another record version: `Needs the goggles menu`, no wrong angles. Test in Task 6.
+4. Goggles with a reader that speaks another record version: `Install or update the goggles menu`, no wrong angles. Test in Task 6.
 5. A wrong OpenTrack address typed in (`localhost:99999`): refused with a message, the old one stays, other settings are kept. Test in Task 7.
 
 ---
@@ -241,7 +241,7 @@ Carried over by hand from `Fotograf38/OpenN3Display` commit `c9acc0edc6011c17097
 **Interfaces, produces:**
 
 ```python
-HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader"]
+HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader", "no_address"]
 
 def angles(w: float, x: float, y: float, z: float) -> tuple[float, float, float]
     # yaw   = atan2(2(wz + xy), 1 - 2(yy + zz)), right is positive
@@ -268,7 +268,10 @@ class HeadTracker:
 - The state becomes `on` only with a pose, never with a connection. No pose for 1 s: `lost`, nothing is sent. Status 1 → `busy`, 2 and 3 → `lost`, 3 also one log line. Wrong magic or version → `no_reader`.
 - `on_state` gets the state and the poses of the last second; while `on` it is called once a second.
 - The view lives as long as the tracker, so a reconnect keeps the center.
-- Above 80 degrees of raw pitch, up or down, yaw and roll keep their last raw value.
+- Every angle is shown as it is. The rule that held yaw and roll above 80 degrees of pitch is out: measured on the whole recording, the rule itself made jumps of up to 138 degrees, without it the largest step between two poses is 15.1.
+- OpenTrack's address can't be found: `no_address`, the goggles are not asked, and the lookup is tried again every second.
+- A pose came on this connection, no status 1, 2 or 3 since, and then nothing at all for 40 s: connect again. The reader itself needs up to 32 s before it reports missing data, and a new connection starts its count again.
+- A pose that is not finite or not of unit length is left out. `cfg.port` 5573 is refused: it would be the video receiver.
 - Each problem is logged once until it works again.
 
 - [ ] **Step 1: Make the test data.** `head_move.bin`: every 5th 50-byte message of `move.bin` from the research folder, without the time stamps (1,240 messages, 62,000 bytes). Head movements only, nothing personal in it.
@@ -282,10 +285,9 @@ def test_turning_right_and_looking_up_are_positive(): ...       # 290 → 430: y
 def test_first_pose_is_straight_ahead(): ...
 def test_center_across_180_degrees(): ...                       # center 170, then -170 → +20
 def test_center_levels_all_three_angles(): ...
-def test_above_80_degrees_yaw_and_roll_hold(): ...              # message 740: pitch -82.14, yaw and roll as before
 def test_flips_work_while_running(): ...
 def test_packet_is_what_opentrack_reads(): ...                  # <6d>: 0, 0, 0, yaw, pitch, -roll
-def test_smooth_run_through_the_recording(): ...                # no yaw or roll step over 60 degrees between messages
+def test_every_pose_of_the_recording_is_shown_as_it_is(): ...  # angles(q) minus the center, wrapped, for every pose
 # with a small fake reader on a real local socket:
 def test_a_connection_without_data_is_not_on(): ...             # accepts, then closes, as adb forward does
 def test_only_the_newest_pose_of_a_burst_is_sent(): ...
@@ -321,16 +323,17 @@ Texts of `head_text`, exact:
 | `lost` | `No data, trying again` |
 | `busy` | `Used by DJI's player` |
 | `restart` | `Restart the goggles` |
-| `no_reader` | `Needs the goggles menu` |
+| `no_reader` | `Install or update the goggles menu` |
+| `no_address` | `Can't find OpenTrack's address` |
 
 Behaviour:
 - Settings card, under the battery switch: `Head tracking`, `Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view.` With the switch on, below it: `Turn around:` with `left/right`, `up/down`, `tilt`, and `OpenTrack at` with the address. When the goggles were read and have no reader file, the second line is `Needs the goggles menu. Install or update it on the Analog page.`
 - Live panel: a line `Head tracking` with the text above; the **Center** button and the three flips are shown while head tracking runs.
 - `_start_head_tracking` runs on the stream's thread after the worker is live and only creates the tracker. Its `prepare` calls `start_head_reader()` and, for "Plug and play", `setup_usb_forward(5573, 5573)`. Any exception is logged and the stream goes on.
 - `_stop_head_tracking` runs before `restore_stock_ui`: shortcut back, `tracker.stop()`, `cancel_head_start()`, forward removed.
-- 60 s after the stream, only if head tracking ran and no new stream runs: `head_stream_on()` on a worker thread. True → notice on the Stream page: `Restart the goggles`, `The head tracking stream on the goggles didn't switch off. A restart ends it.`
-- `_flip_head` saves the setting and works in every state; all other settings stay locked while streaming.
-- The app has no text field yet: use a `tk.Entry` in the theme's colours. The address is saved on Enter or when the field loses focus. A wrong one: the existing notice `Couldn't save this setting`, and the field shows the saved one again.
+- 60 s after the stream, only if head tracking ran and no new stream runs: `head_stream_on()` on a worker thread. True → notice on the Stream page: `Restart the goggles`, `The head tracking stream on the goggles didn't switch off. A restart ends it.` No answer is not "off": the app asks again as soon as the goggles answer.
+- `_flip_head` saves the setting and works in every state; all other settings stay locked while streaming. The address is saved in every state too, but it is only read when a stream starts.
+- The app has no text field yet: use a `tk.Entry` in the theme's colours. The address is saved on Enter, when the user goes to something else in the window, at a stream start and on closing. Another program in front changes nothing. A wrong one: the existing notice `Couldn't save this setting`, and the field shows the saved one again.
 - Shortcut taken: log line `Ctrl+Alt+Home doesn't work now: another program uses it. The Center button still works.`
 - `stream` gets `--headtrack/--no-headtrack`, `--opentrack HOST:PORT`, `--invert-yaw`, `--invert-pitch`, `--invert-roll` (each also with `--no-`). They count for this run and are not saved. State changes are printed.
 
@@ -367,8 +370,54 @@ def test_cli_options_reach_the_tracker_and_are_not_saved(): ...
 
 - [ ] **Step 1:** Full suite, then ask the owner for the menu update on the goggles. It uses the app's normal **Update**: fresh compatibility check, verified backup, battery at least 40 %.
 - [ ] **Step 2: Right after the install, without a restart** (helper, `dji_services`): stream with head tracking, 1 minute. Expected: `On, 100 a second`, `ctx` in the log is `dji_services`.
-- [ ] **Step 3: After a goggles restart** (`start_dji_system`): 5 minutes, "Fast" connection, then 1 minute "Plug and play". Expected: 100 a second, 0 missing counters, dropped video frames no higher than in a 5 minute run with head tracking off, stream start not slower by more than 0.5 s.
-- [ ] **Step 4: Stop guarantee.** After each: `head_on` gone, and no new `0x00150032` line in `system.log` over 30 s. Stop button; app killed in Task Manager; cable pulled; worker killed; parent killed; both killed; Analog started right after a stream; menu update right after a stream.
+- [ ] **Step 3: After a goggles restart** (`start_dji_system`): 5 minutes, "Fast" connection, then 1 minute "Plug and play". Expected: 100 a second, 0 missing poses, dropped video frames no higher than in a 5 minute run with head tracking off, stream start not slower by more than 0.5 s.
+
+  The panel shows only a rounded rate, and a second client would take the app's place. So missing poses are counted with this script, `missing.py` in the research folder, outside the product. It runs the normal `stream` command and counts jumps of DJI's counter in what `HeadTracker._take` gets, so it finds losses on DJI's side and at the reader's socket together. The count starts again with each connection. `not passed on` in the last line of `head_rx.log` tells the two apart.
+
+```python
+import sys
+
+sys.path.insert(0, r"C:\Development\OpenN3Display-head\src")
+from openn3display import cli, head_tracker
+
+tracker = head_tracker.HeadTracker
+follow, take = tracker._follow, tracker._take
+last, got, missing = None, 0, 0
+
+
+def new_connection(self, out):
+    global last
+    last = None
+    return follow(self, out)
+
+
+def count(self, out, data):
+    global last, got, missing
+    whole = len(data) // 32 * 32
+    for _, _, kind, counter, *_ in head_tracker._RECORD.iter_unpack(data[:whole]):
+        if kind == head_tracker._POSE:
+            if last is not None and counter > last:  # smaller: DJI's stream was started again
+                missing += counter - last - 1
+            last, got = counter, got + 1
+    return take(self, out, data)
+
+
+tracker._follow, tracker._take = new_connection, count
+try:
+    code = cli.main(["stream", "--headtrack", "--duration", "300", *sys.argv[1:]])
+finally:
+    print(f"{got} poses, {missing} missing")
+sys.exit(code)
+```
+
+- [ ] **Step 4: Stop guarantee.**
+  - **First, without a stream: what does `dji_mb_ctrl` return when DJI refuses a command?** The whole guarantee takes exit code 0 as "answered". In `dji_services` (`run_in_dji_services`): `/system/bin/dji_mb_ctrl -S test -R diag -g 28 -t 6 -s 0x15 -c 0x51 010b`, which was answered with `03` (refused) without a drone, with its output and `rc=$?` written to a file in `/data/local/tmp/odji/`. Not 0: good. 0: a refused stop would look like an answered one, so the reader must look at the answer too; then Step 7.
+  - **The normal cases:** Stop button; app killed in Task Manager; cable pulled; Analog started right after a stream; menu update right after a stream. After each: `head_on` gone and still gone after 30 s, and no new `0x00150032` line in `system.log`. Start counting these lines 1 s after `head_on` has gone: a message still on its way when the reader closes its address may leave a few, and they say nothing about the stop.
+  - **The three kills:** worker, parent, both. `adb shell` (`su`) may signal the reader in neither context, so they are sent from `dji_services` with `run_in_dji_services`. That call restarts the ADB server, so stream over "Fast". Read both numbers first: the parent's is the second word of `head_on`, the worker's is the `[pid]` of the last `PC connected` line in `head_rx.log`.
+    - Right after an install (the state of Step 2, so before the restart of Step 3) the reader runs in `dji_services`: `kill -9`.
+    - After a power-on it runs in `start_dji_system`, where the policy allows `dji_services` plain signals but no `SIGKILL`: `kill -USR1`. The program doesn't handle it, so it ends at once. Not `-SEGV`: that would start a crash dump first.
+    - Expected for worker or parent while the app streams: a line `stop: exit 0` in `head_rx.log`, then `head_on` with a **new** number, because the app asks for a reader again about 1 s later, and the panel goes back to `On`. A `head_on` that is there again is no failure here.
+    - Both killed: the app must not come back, or its new request hides what is tested. Kill the app in the same moment, or use a small client that doesn't reconnect. Only then does the DJI-side loop (the helper right after an install, the supervisor after a power-on) find `head_on` without a reader and run `--stop`. Expected: `Head tracking was left on without a reader; stopping it` in the menu's log, `stop: exit 0`, and `head_on` goes and stays away.
 - [ ] **Step 5: Drift and axes.** One minute lying still: degrees a minute for yaw, pitch and roll. Then, with OpenTrack's own view on screen: right, up, right ear down. Wrong direction → fix the sign in `angles` or the packet, not with a flip setting.
 - [ ] **Step 6: A real game.** The owner picks one that OpenTrack supports. Check Center from inside the game, a flip while it runs, and film a head turn beside the picture for the delay.
 - [ ] **Step 7:** Anything changed in `n3_head_rx.c` or a script during this task: rebuild, install, and repeat Steps 2 and 4.

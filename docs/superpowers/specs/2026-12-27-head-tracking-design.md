@@ -143,13 +143,14 @@ It starts from 2026-12-22, so the parts are carried over by hand, with the autho
 
 - **Source:** a TCP client for port 5573 replaces the flight-log reader. "Plug and play" uses `adb forward`, as for 5572.
 - **No smoothing.** Each pose goes to OpenTrack as it arrives. The replay code and its setting are left out.
-- **Quaternion to angles** on the PC. Above 80 degrees up or down, yaw and roll keep their last value, because they jump there.
+- **Quaternion to angles** on the PC. Every angle is shown as it is, also near straight up and down. The planned rule that held yaw and roll
+  above 80 degrees is out: measured on the whole recording, the rule itself made jumps of up to 138 degrees, and without it the
+  largest step between two poses is 15.1.
 - **No separate `headtrack` command.** `stream` gets `--headtrack` / `--no-headtrack`, `--opentrack HOST:PORT` and
   `--invert-yaw`, `--invert-pitch`, `--invert-roll`.
 
 **Center** subtracts the current left/right, up/down and tilt angles, each on its own, so the way you hold your head at that moment is
-straight ahead and level. The first pose of a stream does it once by itself. A reconnect or a reader restart keeps the center. The
-80 degree rule looks at the angle from the goggles, before centering.
+straight ahead and level. The first pose of a stream does it once by itself. A reconnect or a reader restart keeps the center.
 
 Rules kept from the fork: after 1 s without a pose nothing more is sent and
 the state is "lost"; the packet is six doubles, `0 0 0 yaw pitch -roll`.
@@ -167,7 +168,7 @@ Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view.
 ```
 
 Live panel, one line: `Off`, `Waiting for the goggles`, `On, 100 a second`, `No data, trying again`,
-`Used by DJI's player`, `Restart the goggles` or `Needs the goggles menu`, with a **Center** button and the three flips beside it while it is on.
+`Used by DJI's player`, `Restart the goggles`, `Install or update the goggles menu` or `Can't find OpenTrack's address`, with a **Center** button and the three flips beside it while it is on.
 
 The app can't tell whether OpenTrack is listening, so it never claims that it is.
 
@@ -182,6 +183,7 @@ They are removed; the research notes stay, with NatasFX's credit.
 |---|---|
 | Reader missing, doesn't start or is refused | Stream runs; the live line says why; one log entry |
 | Connection lost | App tries again every second while the stream runs |
+| Connection open, but nothing at all for 40 s after a pose | App connects again. The reader needs up to 32 s to report missing data by itself |
 | No poses | Reader restarts the stream, then reports it; the game view stays where it was |
 | Shortcut taken by another program | Said in the log; the **Center** button still works |
 
@@ -190,7 +192,7 @@ They are removed; the research notes stay, with NatasFX's credit.
 **Offline**
 - C tests of the real parser with bytes from the recordings: good, short, wrong id, not a unit quaternion.
 - C tests of the stop guarantee with a stand-in for `dji_mb_ctrl`: PC gone, silence, reader killed, stop refused twice.
-- Python tests with a recorded pose file: angles, signs, the 80 degree rule, recentre across 180 degrees, reconnect, settings, page states.
+- Python tests with a recorded pose file: angles, signs, every pose shown as it is, recentre across 180 degrees, reconnect, settings, page states.
 - Install, rollback and uninstall tests with the new file, also over an older menu.
 - Full test suite.
 
