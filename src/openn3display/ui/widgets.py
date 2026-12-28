@@ -22,12 +22,7 @@ class Box(tk.Frame):
         self._corners = {where: tk.Label(self, bd=0, highlightthickness=0) for where in ("nw", "ne", "sw", "se")}
         for where, label in self._corners.items():
             label.place(relx=int(where[1] == "e"), rely=int(where[0] == "s"), anchor=where)  # type: ignore[arg-type]
-        self.paint(bg, outside)
-
-    def paint(self, bg: str, outside: str) -> None:
-        self.configure(bg=bg)
-        for where, label in self._corners.items():
-            label.configure(image=self.theme.corner(self._radius, bg, outside, where), bg=bg)
+            label.configure(image=theme.corner(self._radius, bg, outside, where), bg=bg)
 
 
 def frame(parent: tk.Misc) -> tk.Frame:
@@ -211,10 +206,12 @@ class Field(Box):
         self._saved = ""
         self.configure(height=theme.px(44))
         self.pack_propagate(False)
-        ring = theme.px(2)
-        self._ground = Box(self, theme, bg=SOFT, outside=SOFT, radius=10)  # what is left around it is the focus frame
-        self._ground.pack(fill="both", expand=True, padx=ring, pady=ring)
-        self.entry = tk.Entry(self._ground, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
+        self._ring = ring = theme.px(2)
+        ground = tk.Frame(self, bg=SOFT, bd=0, highlightthickness=0)  # what is left around it is the focus frame
+        ground.pack(fill="both", expand=True, padx=ring, pady=ring)
+        for label in self._corners.values():
+            label.lift()  # above the ground, which has square corners
+        self.entry = tk.Entry(ground, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
                               selectforeground=INK_BLUE, bd=0, relief="flat", highlightthickness=0)
         self.entry.pack(fill="both", expand=True, padx=theme.px(14) - ring, pady=theme.px(8) - ring)
         for event in ("<Return>", "<KP_Enter>"):
@@ -226,8 +223,9 @@ class Field(Box):
         self.winfo_toplevel().bind("<ButtonRelease-1>", self._clicked, add="+")
 
     def _frame(self, colour: str) -> None:
-        self.paint(colour, self.master["bg"])
-        self._ground.paint(SOFT, colour)
+        self.configure(bg=colour)
+        for where, label in self._corners.items():
+            label.configure(image=self.theme.corner(self._radius, SOFT, self.master["bg"], where, colour, self._ring))
 
     def _left(self, _event: tk.Event) -> None:
         self._frame(SOFT)

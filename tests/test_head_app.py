@@ -642,6 +642,36 @@ def test_the_address_field_shows_that_it_has_the_focus(window: Any) -> None:  # 
     assert page.opentrack["bg"] == SOFT
 
 
+def _seen(widget: Any, x: int, y: int) -> str:
+    """The colour at this place of a widget, from what lies on top. Needs no screen: another window may be in front."""
+    for child in reversed(widget.winfo_children()):  # the lowest comes first
+        cx, cy = x - child.winfo_x(), y - child.winfo_y()
+        if 0 <= cx < child.winfo_width() and 0 <= cy < child.winfo_height():
+            return _seen(child, cx, cy)
+    if widget.winfo_class() == "Label":
+        return "#%02x%02x%02x" % tuple(int(v) for v in widget.tk.splitlist(widget.tk.call(widget["image"], "get", x, y))[:3])
+    return str(widget["bg"])
+
+
+@pytest.mark.parametrize("window", [100, 150, 200], indirect=True)
+def test_the_address_field_stays_round_with_and_without_the_focus(window: Any) -> None:  # noqa: F811
+    page = _stream_page(window)
+    _type_address(window, page, "127.0.0.1:4242")
+    field, r, ring = page.opentrack, window.theme.px(12), window.theme.px(2)
+    behind, w, h = field.master["bg"], field.winfo_width(), field.winfo_height()
+    # Straight into the corner: the round edge crosses this line at 0.3 r.
+    line = [_seen(field, i, i) for i in range(r)]
+    assert line[:int(0.3 * r) - 1] == [behind] * (int(0.3 * r) - 1)
+    assert BLUE in line and line[-1] == SOFT
+    assert [_seen(field, w // 2, y) for y in (0, ring - 1, ring, h - ring - 1, h - ring)] == [BLUE, BLUE, SOFT, SOFT, BLUE]
+    page.head.focus_set()
+    window.update()
+    for where, x0, y0 in (("nw", 0, 0), ("ne", w - r, 0), ("sw", 0, h - r), ("se", w - r, h - r)):
+        round_one = window.theme.corner(r, SOFT, behind, where)
+        assert all(_seen(field, x0 + x, y0 + y) == "#%02x%02x%02x" % round_one.get(x, y)
+                   for x in range(r) for y in range(r)), where
+
+
 @pytest.mark.parametrize("way", ["shortcut", "click"])
 def test_an_address_still_being_typed_counts_when_the_stream_starts(window: Any, way: str) -> None:  # noqa: F811
     page = _stream_page(window)
