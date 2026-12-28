@@ -61,6 +61,7 @@ grep ' /vendor ' /proc/mounts
    chmod 755 /data/dji/analog/*
    '@ -replace "`r`n", "`n" | & $adb shell sh
    ```
+   `n3_head_rx` is the exception: here it only completes the bundle. Head tracking always runs `/vendor/odji_n3_head_rx`, so a changed reader is tested only after a menu update (`openn3display analog-update`).
 3. **Verify checksums on device match `device/prebuilt/analog/SHA256SUMS.txt`.**
 4. **Start & monitor a bounded live run** (example: `A1 5865 MHz`):
    - Trigger start cleanly (the first field arrives ~11.9 s after the trigger and the guarded UI attaches at ~24 s; ~21.6 s and ~34 s on the shell path, which is used for cold-boot menu starts when `/vendor/odji_n3_lk_load` is missing, with `no_native_loader` set, or after a loader failure since power-on; `docs/ANALOG_RESEARCH.md` §22.4):
@@ -87,12 +88,15 @@ rm -f /data/local/tmp/odji/dvr/*.mp4
 grep ' /vendor ' /proc/mounts
 echo "glasses=$(getprop init.svc.dji_glasses) prop=$(getprop dji.glasses_service) sock=$(grep -c 0x1c00 /proc/net/unix)"
 echo "gfsk=$(getprop init.svc.dji_gfsk_agent) perf=$(getprop init.svc.sys_perf_log) media=$(getprop init.svc.dji_media_server)"
+[ -e /data/local/tmp/odji/head_on ] && echo "head_on=THERE: $(cat /data/local/tmp/odji/head_on)" || echo "head_on=gone"
 '@ -replace "`r`n", "`n" | & $adb shell sh
 ```
 
 Confirm before finishing:
 - `/vendor` is `ro`
-- `glasses=running`, `prop=1`, `sock=1`
+- `sock=1` always, and one of these two:
+  - without the **Settings > Analog** menu: `glasses=running`, `prop=1`
+  - with the menu: `glasses=stopped`, `prop=0`. The menu's supervisor runs the DJI screen, not `init`. This is normal: do **not** run `setprop dji.glasses_service 1`, it would start a second `dji_glasses`
 - `gfsk=running`, `perf=running`, `media=running`
-- `/data/local/tmp/odji/head_on` is gone (DJI's orientation stream is off)
+- `/data/local/tmp/odji/head_on` is gone (DJI's orientation stream is off). If it is still there a minute after the stream, don't delete it: the app and the menu know only from this file that the stream may still be on. Restart the goggles with the power button (they refuse `adb reboot`); that ends the stream
 - No leftover `.saved` pause markers in `/data/local/tmp/odji/` unless intentional.

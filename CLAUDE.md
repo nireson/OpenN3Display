@@ -42,7 +42,7 @@
 8. **Protect `/data` (`~488 MiB`):** Never `cp` ~100 MB `/blackbox/flight*/sdrs/S2Whole-*.log` files into `/data`; stream logs directly over `adb exec-out cat`. Clean temporary test clips under `/data/local/tmp/odji/dvr/` when finished.
 9. **Always return the goggles to clean `STOCK_DIGITAL` state before ending any hardware session:**
    - `/vendor` mounted `ro`
-   - `init.svc.dji_glasses=running`, `dji.glasses_service=1`, `@/duss/mb/0x1c00` count `= 1`
+   - `@/duss/mb/0x1c00` count `= 1`; without the Analog menu also `init.svc.dji_glasses=running`, `dji.glasses_service=1`. With the menu installed `stopped` and `0` are normal (its supervisor runs the DJI screen): don't set the property to 1, that would start a second `dji_glasses`
    - `dji_gfsk_agent=running/1`, `sys_perf_log=running`, `dji_media_server=running/1`
    - `/data/local/tmp/odji/head_on` is gone (DJI's orientation stream is off, [docs/SAFETY.md](docs/SAFETY.md#head-tracking))
 

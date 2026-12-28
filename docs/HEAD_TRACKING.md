@@ -88,7 +88,7 @@ You find this next to **Head tracking** on the **Stream** page while you stream.
 | `On, 100 a second` | Head movement arrives, about 100 times a second, and the app sends it to OpenTrack. | Nothing. The app can't see whether OpenTrack is listening. |
 | `No data, trying again` | Head movement stopped arriving. The view in the game stays where it was. | Wait a moment, the app tries again by itself. If it stays, stop and start the stream. |
 | `Used by DJI's player` | A DJI program on the goggles is using the same data. | Wait, it starts by itself when the data is free. If it stays, restart the goggles. |
-| `Restart the goggles` | The goggles didn't start their part of head tracking. | Stop streaming, restart the goggles, start again. |
+| `Restart the goggles` | The goggles didn't start their part of head tracking. | Stop streaming, restart the goggles, start again. If it comes back after the restart, open the **Analog** page and click **Repair now** if it is there: with Persistent Root off, the goggles can't start head tracking after a restart. |
 | `Install or update the goggles menu` | The goggles don't have the file for head tracking, or it doesn't fit this app. | Stop streaming, then [install or update the menu](#1-install-or-update-the-menu-on-the-goggles). |
 | `Can't find OpenTrack's address` | The address in **OpenTrack at** can't be found. | Stop streaming and type `127.0.0.1:4242`. |
 
@@ -103,7 +103,7 @@ After a stream the app may also show the message **Restart the goggles**, with t
 1. Did you click **Start** in OpenTrack? If not, look straight ahead, press Center, then click it.
 2. Turn your head and look at the numbers under **Raw tracker data** in OpenTrack.
    - They don't change: check that the input is **UDP over network**, and that the port is the same in OpenTrack and in **OpenTrack at**.
-   - They change: the app and OpenTrack work. Check the **Output** in OpenTrack, and that head tracking is switched on in the game.
+   - They change: the app and OpenTrack work. Check the **Output** in OpenTrack, and that head tracking is switched on in the game. In our test with Euro Truck Simulator 2, the game's `config.cfg` had the line `uset g_trackir "1"`.
 
 **The view is shifted or tilted.** Put the goggles on, look straight ahead and press Center. Still shifted? OpenTrack may have kept a center of its own. Keep looking straight ahead, press Center, then click **Stop** and **Start** in OpenTrack.
 
@@ -125,6 +125,8 @@ After a stream the app may also show the message **Restart the goggles**, with t
 
 There is no Center on the command line. The first head position is the center, so put the goggles on before you start, or use the app.
 
+The command line doesn't tell you if the goggles didn't switch their part off after a stream. Only the app's window looks for that. How to look yourself: [Safety & Recovery](SAFETY.md#head-tracking).
+
 ## Remove it
 
 **Uninstall** on the **Device** page removes the file for head tracking together with the menu. Use the version of the app that installed it, or a newer one. Version 0.7.0 doesn't know this file and leaves it on the goggles.
@@ -133,7 +135,7 @@ There is no Center on the command line. The first head position is the center, s
 
 On one pair of Goggles N3 with firmware `01.00.0900`, on 2026-12-28:
 
-- **Fast**, 5 minutes: 100 head positions a second, none missing. The video ran as well as without head tracking.
+- **Fast**, 5 minutes: 100 head positions a second, none missing. The video ran as well as without head tracking. The PC showed a mostly quiet picture then, not a game.
 - **Plug and play**, 1 minute: none missing.
 - OpenTrack 2026.1.0 with the demo of Euro Truck Simulator 2, over **Fast**: the view in the truck followed the head, Center worked from inside the game, and **left/right** could be turned around while the game was running.
 - Left/right, up/down and tilt went the correct way round in OpenTrack.
@@ -144,5 +146,8 @@ On one pair of Goggles N3 with firmware `01.00.0900`, on 2026-12-28:
 - Other games, and tilt inside a game. Some games ignore tilt.
 - The buttons **up/down** and **tilt** with real goggles. Only **left/right** was tried in a game.
 - How long the picture takes to follow your head. We have not measured it.
+- Long sessions. The longest counted run with the app was 5 minutes.
+- Whether the video drops pictures while a game runs. We did not count them there.
+- The cable pulled and put back within 10 seconds.
 - A linked drone, or streaming straight after an O4 flight.
 - Other firmware, and a second pair of Goggles N3.

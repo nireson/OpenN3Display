@@ -50,8 +50,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File host/dxgi-nvenc-sender/build
 This compiles statically with `x86_64-w64-mingw32-clang++.exe`, updates `host/dxgi-nvenc-sender/SHA256SUMS.txt` (`build_exe.ps1` verifies this SHA-256 strictly and aborts on mismatch), and runs `--version` and `--self-test`.
 
 Note CI parity in `.github/workflows/ci.yml`:
-- `c-unit-tests` runs `device/pc-display/test_host.sh` and `test_pc_omx.sh` under ASan + UBSan (`ubuntu-latest`).
-- `python-matrix-tests` tests Python `3.10`, `3.11`, `3.12`.
+- `c-unit-tests` runs `device/pc-display/test_host.sh` and `test_pc_omx.sh` under ASan + UBSan (`ubuntu-latest`). It also runs `tests/test_head_rx.py`: the head tracking reader as a real program, with the tests that DJI's orientation stream always gets its stop. Windows skips that file and tests only the rules (`test_n3_head.c`), so after a change in `n3_head_rx.c` wait for this job before you call it tested.
+- `python-matrix-tests` tests Python `3.10`, `3.11`, `3.12` and `3.14`.
 - `build-native-sender` compiles `n3_dxgi_nvenc.cpp` and smoke-tests `--version`, invalid bounds (`exit 2`), and `--probe` (`exit 0 or 3` on headless VM).
 
 ## 5. Full Test & Packaging Gates
@@ -60,7 +60,7 @@ Note CI parity in `.github/workflows/ci.yml`:
    ```powershell
    .\.venv\Scripts\python.exe -m pytest -v tests
    ```
-   Verify zero failures and zero unintended skips.
+   Verify zero failures and zero unintended skips. Two tests can fail for reasons outside the code: `docs/AGENT_KT.md` §5.
 2. **Verify bundle integrity before committing:**
    Confirm `openn3display.analog.verify_analog_bundle()` passes and `git status` shows no stray `.log`, `.avi`, or temporary build artifacts tracked accidentally.
 3. **Build Windows executable / portable folder (only when requested or cutting a release):**
@@ -68,3 +68,9 @@ Note CI parity in `.github/workflows/ci.yml`:
    .\build_exe.ps1 -Portable
    ```
    Verify `dist\OpenN3Display\OpenN3Display.exe --help` exits `0` cleanly.
+   In a fresh clone or a git worktree, prepare three things first:
+   - Copy `zadig-2.9.exe` to `host\tools\`. Git ignores that folder, and without `-StrictRelease` the package is built without Zadig and without a warning.
+   - Have the OpenDJI repository next to this folder as `OpenDJI`, or set `OPENDJI_ROOT`, or pass `-OpenDjiRoot`. Without it the script prints only a note and leaves its `/vendor` helper out of the package.
+   - Put the Python that has PyInstaller and the requirements first on `PATH`. The script calls plain `python`.
+
+   Then check that the ZIP holds `bin/zadig-2.9.exe` and `opendji/tools/root/vendor_push.py`.

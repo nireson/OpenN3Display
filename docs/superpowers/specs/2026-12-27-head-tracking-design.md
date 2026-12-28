@@ -77,7 +77,9 @@ A small C program, our own code, no DJI library. Installed as `/vendor/odji_n3_h
   start. If the address is taken, it says "busy" to the PC and doesn't start.
 - **Checks every message:** length 50, id `0x15/0x32`, finite numbers, unit quaternion. Others are counted and dropped.
 - **Sends the newest pose at once.** If the connection is slow it drops old poses and never queues them.
-- **Restarts** the orientation stream after 2 s without a message, at most 3 times in a row, then reports "no data".
+- **Restarts** the orientation stream after 2 s without a message. After 3 restarts in a row without data it reports "no data" and then
+  tries once every 10 s. A refused start follows the same rhythm: 3 tries, then "start refused", then every 10 s. One rule for both,
+  because the app says `No data, trying again` in both cases and that must stay true.
 - **Runs at normal priority.** It writes no log line per message.
 
 Records to the PC are 32 bytes, little-endian: magic `N3HT`, u16 version (1), u16 kind (1 pose, 2 status),
@@ -114,10 +116,12 @@ one in both situations, and the rule is the same as for `glasses_start`:
 - after a power-on: the **supervisor** (`start_dji_system`), when there is no `menu_helper.pid`.
 
 This is "the DJI-side loop" in this document. The `su` supervisor never touches the reader. So head tracking works right
-after an install and after every power-on.
+after an install, and after every power-on if Persistent Root is on: that is what starts the supervisor. Without it the app says
+`Restart the goggles`, and **Repair now** on the Analog page puts it right.
 
 The app writes `/data/local/tmp/odji/head_start` after the receiver is up. The DJI-side loop removes it and starts
-`/vendor/odji_n3_head_rx`, one instance only, with the single-claim lock the menu uses. If the file is still there after 5 s, nothing
+`/vendor/odji_n3_head_rx`, one instance only: the reader itself holds a `flock` on `head_rx.lock`, which the kernel frees even
+after a crash. If `head_start` is still there after 5 s, nothing
 is running that could start it: the app removes it and says `Restart the goggles`. It doesn't use the USB helper for this.
 
 **Ending it from outside:** a file `head_stop` in the same folder. The reader looks for it every 0.5 s, sends the stop, removes
@@ -129,11 +133,17 @@ is running that could start it: the app removes it and says `Restart the goggles
 | A menu install, update or removal | It doesn't begin, and says so |
 | Uninstall everything | It asks for a goggles restart first, and keeps the folder with the marker |
 
+A menu change or an uninstall also waits until the reader program has ended (`head_rx.lock` is free), and a menu change asks again right
+before `/vendor` is opened, also for a rollback: an idle reader runs on from `/vendor` for up to 10 s, and deleting a running file can keep
+`/vendor` from going back to read-only (not tried on goggles). A marker of an earlier boot holds nothing up, because a restart ends the stream.
+
 ### 4. Install
 
 - The file joins `MENU_FILES`, so the existing transaction, checksums, rollback, Repair and Uninstall cover it. No new install button.
-- The app looks for the reader file, not for the menu's version: an older menu that has a reader is good enough. The version field
-  in the records decides whether app and reader understand each other.
+- The app doesn't look at the menu's version: an older menu that has a reader is good enough. The file alone is not enough, because the app
+  of v0.7.0 leaves it behind and its menu never looks at `head_start`. So the menu's stamp (`/vendor/odji_analog.stamp`) must name
+  `n3_head_rx` too, and before a start `n3_menu_supervisor.sh` on the goggles must know `head_start`. The version field in the records
+  decides whether app and reader understand each other.
 - No reader on the goggles: the switch says `Needs the goggles menu. Install or update it on the Analog page.` Streaming works as before.
 - The build script, `device/prebuilt/analog/SHA256SUMS.txt`, `analog.stamp`, the packaging list and the ELF check get the new file.
 
@@ -205,6 +215,7 @@ They are removed; the research notes stay, with NatasFX's credit.
    The other case, the helper in `dji_services`, had the same rights in the test of 2026-12-27; it is run once more with the real reader.
    In the same session: stop and start with the goggles lying still. If the angles jump, a reader restart must keep the game's view by
    re-centering on the last sent angles.
+   Result 2026-12-28: no jump (0.04 degrees over a 3 s pause), so this correction was not built.
 2. Five minutes with the PC picture: 100 a second, no missing poses, dropped frames no higher than without head tracking.
 3. Stop guarantee: app closed, app killed, cable pulled, reader killed, Analog started, menu updated. Each time no `0x00150032` error lines in the log afterwards.
 4. One minute lying still: drift in degrees a minute. Then the three axes in OpenTrack, tilt above all.

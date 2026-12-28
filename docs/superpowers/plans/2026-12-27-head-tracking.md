@@ -1,5 +1,7 @@
 # Head Tracking for PC Games Implementation Plan
 
+**Status:** carried out by 2026-12-28. Task 6 Step 6 was not needed: the angles don't jump when the stream starts again. Not reached: the film for the delay, and proof that the stream starts no more than 0.5 s later (Task 9). The boxes were not ticked, so don't run it again. Results and open tests: `docs/AGENT_KT.md` §7.2, item 19. Where this plan and the code differ, the code counts.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** While the goggles show the PC picture, head movement reaches OpenTrack 100 times a second, and the goggles' orientation stream is always switched off again.

@@ -153,7 +153,7 @@ Turn your head, and the view in your PC game turns with it. The app sends your h
 3. On the **Stream** page, switch on **Head tracking** and click **Start streaming**.
 4. **Put the goggles on, look straight ahead and press Center**, or `Ctrl+Alt+Home`. Without this the view is shifted.
 
-It works with *Fast* and *Plug and play*. On one Goggles N3, 100 head positions a second arrived with none missing, for 5 minutes over *Fast* and 1 minute over *Plug and play*, and the video ran as well as without head tracking. It was tried with OpenTrack and one game over *Fast*, the demo of Euro Truck Simulator 2. Not measured yet: how long the picture takes to follow your head. Not tested yet: other games, tilt inside a game, a linked drone, straight after an O4 flight, other firmware, and a second N3.
+It works with *Fast* and *Plug and play*. On one Goggles N3, 100 head positions a second arrived with none missing, for 5 minutes over *Fast* and 1 minute over *Plug and play*, and the video ran as well as without head tracking (with a mostly quiet PC picture, not a game). It was tried with OpenTrack and one game over *Fast*, the demo of Euro Truck Simulator 2. Not measured yet: how long the picture takes to follow your head. Not tested yet: sessions longer than 5 minutes, dropped video pictures while a game runs, other games, tilt inside a game, a linked drone, straight after an O4 flight, other firmware, and a second N3.
 
 The [head tracking guide](docs/HEAD_TRACKING.md) explains every step, and what to do when it doesn't work.
 
