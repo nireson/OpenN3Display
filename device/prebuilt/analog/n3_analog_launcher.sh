@@ -1236,6 +1236,21 @@ end_menu_session() {
     return 1
 }
 
+# The head tracking reader switches DJI's orientation stream off when it sees head_stop, and head_on goes with the
+# answer. Analog never fails for it: the reader and n3_menu_supervisor.sh go on trying.
+end_head_reader() {
+    [ -e "$RUN_DIR/head_on" ] || return 0
+    echo 1 2>/dev/null > "$RUN_DIR/head_stop"
+    i=0
+    while [ -e "$RUN_DIR/head_on" ] && [ "$i" -lt 25 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    rm -f "$RUN_DIR/head_stop"
+    [ ! -e "$RUN_DIR/head_on" ] || echo "WARN: head tracking did not stop within 5 s; Analog starts anyway" >&2
+    return 0
+}
+
 do_stop() {
     do_recover "$@" || { echo "ERROR: Analog recovery incomplete"; return 1; }
     echo "ANALOG_STOPPED"
@@ -1267,6 +1282,7 @@ case "$cmd" in
                 fi
                 ;;
         esac
+        end_head_reader
         if [ -e "$GFSK_MARK" ] || [ -e "$PERF_MARK" ] || [ -e "$MEDIA_MARK" ] || [ -e "$LEASE" ] || [ -e "$ACK" ]; then
             do_recover || exit 1
         fi
