@@ -37,6 +37,7 @@ OpenTrack. `Ctrl+Alt+Home` makes the current direction straight ahead.
 | Fact | Label |
 |---|---|
 | `dji_mb_ctrl -S test -R diag -g 25 -t 2 -s 0x15 -c 0x31` with `0100000000` starts the stream and `0000000000` stops it; the answer is `00` | [LIVE] owner's N3, 01.00.0900, 2026-12-27 |
+| `dji_mb_ctrl` gives exit code 0 for a refused command too. Only the answer it prints tells: `Resp message, len = 1, data:`, then `00` for done or `03` for refused | [LIVE] same, 2026-12-28 |
 | It works during our PC stream with `dji_glasses` stopped and no drone | [LIVE] same |
 | `dji_media_server` passes the messages to `@/duss/mb/0x1e03`, a plain local datagram address that nobody uses in PC mode | [LIVE] same |
 | 38,032 messages in 380 s: 100.0 a second, 0 missing, longest gap 34 ms once, 0 video frames dropped | [LIVE] same |
@@ -87,6 +88,7 @@ The PC sends one byte every second. After 3 s without one, the PC counts as gone
 
 ### 2. The stop guarantee
 
+A command counts as answered only with exit code 0 **and** `00` as the first byte of the answer.
 The stop is sent, up to 3 times until it is answered, in each of these cases:
 
 | Case | Who sends the stop |

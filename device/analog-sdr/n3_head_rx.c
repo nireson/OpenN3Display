@@ -140,16 +140,58 @@ static void marker_remove(void)
 
 /* ---- dji_mb_ctrl ---- */
 
-struct cmd { pid_t pid; int64_t until; }; /* pid 0: none under way */
+struct cmd {
+    pid_t pid;                 /* 0: none under way */
+    int64_t until;
+    int out;                   /* what it prints, -1: closed */
+    int rc;                    /* its exit code, 128 + signal when it was killed, -1: none */
+    struct head_answer answer;
+};
+
+static void cmd_init(struct cmd *c)
+{
+    memset(c, 0, sizeof *c);
+    c->out = c->rc = -1;
+    head_answer_init(&c->answer);
+}
+
+static void cmd_close(struct cmd *c)
+{
+    if (c->out >= 0) close(c->out);
+    c->out = -1;
+}
+
+/* Takes what is there and never waits. Bounded, for a command that prints without end; but always more than fits into
+ * the pipe (64 KB), so that after its end nothing it wrote is missed. */
+static void cmd_read(struct cmd *c)
+{
+    char b[4096];
+    for (int i = 0; c->out >= 0 && i < 32; i++) {
+        ssize_t n = read(c->out, b, sizeof b);
+        if (n > 0) head_answer_add(&c->answer, b, (size_t)n);
+        else if (n < 0 && errno == EAGAIN) return;
+        else if (n == 0 || errno != EINTR) cmd_close(c);
+    }
+}
 
 static int cmd_begin(struct cmd *c, const char *payload)
 {
     char *const argv[] = {"dji_mb_ctrl", "-S", "test", "-R", "diag", "-g", "25", "-t", "2",
                           "-s", "0x15", "-c", "0x31", (char *)payload, NULL};
     const pid_t me = getpid();
+    int p[2] = {-1, -1};
+    cmd_init(c);
+    if (pipe2(p, O_CLOEXEC) < 0 || fcntl(p[0], F_SETFL, O_NONBLOCK) < 0) { /* only our end: the command may wait */
+        say("ERROR: pipe: %s", strerror(errno));
+        if (p[0] >= 0) close(p[0]);
+        if (p[1] >= 0) close(p[1]);
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         say("ERROR: fork: %s", strerror(errno));
+        close(p[0]);
+        close(p[1]);
         return -1;
     }
     if (pid == 0) {
@@ -160,41 +202,54 @@ static int cmd_begin(struct cmd *c, const char *payload)
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
-        int fd = open("/dev/null", O_RDWR); /* it prints about 35 lines each time */
-        if (fd >= 0) {
-            dup2(fd, 0);
-            dup2(fd, 1);
-            dup2(fd, 2);
-            if (fd > 2) close(fd);
-        }
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) dup2(fd, 0);
+        dup2(p[1], 1);
+        dup2(p[1], 2);
         execv(HEAD_CTRL, argv);
         _exit(127);
     }
+    close(p[1]);
     c->pid = pid;
+    c->out = p[0];
     c->until = now_ms() + CMD_MS;
     return 0;
 }
 
-/* 1 when it has finished, *rc = its exit code (128 + signal when it was killed). */
-static int cmd_finished(struct cmd *c, int64_t now, int *rc)
+/* 1 when it has finished. Must be called again and again: a command that finds the pipe full waits. */
+static int cmd_finished(struct cmd *c, int64_t now)
 {
     int st;
     pid_t r = waitpid(c->pid, &st, WNOHANG);
-    if (r == 0 && now >= c->until) kill(c->pid, SIGKILL);
-    if (r == 0 || (r < 0 && errno == EINTR)) return 0;
-    *rc = r < 0 ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    if (r < 0 && errno == EINTR) r = 0;
+    cmd_read(c); /* after waitpid: a finished command prints nothing more */
+    if (r == 0) {
+        if (now >= c->until) kill(c->pid, SIGKILL);
+        return 0;
+    }
+    c->rc = r < 0 ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     c->pid = 0;
+    cmd_close(c); /* not only at its end: a child of the command may still hold the other side */
     return 1;
 }
 
+/* For the log. */
+static const char *cmd_result(const struct cmd *c)
+{
+    static char b[40];
+    if (c->answer.byte < 0) snprintf(b, sizeof b, "exit %d, answer none", c->rc);
+    else snprintf(b, sizeof b, "exit %d, answer %02x", c->rc, (unsigned)c->answer.byte);
+    return b;
+}
+
+/* 1 when it was answered. */
 static int send_stop(void)
 {
-    struct cmd c = {0, 0};
-    int rc = -1;
+    struct cmd c;
     if (cmd_begin(&c, CMD_STOP) == 0)
-        while (!cmd_finished(&c, now_ms(), &rc)) usleep(20000);
-    say("stop: exit %d", rc);
-    return rc;
+        while (!cmd_finished(&c, now_ms())) usleep(20000);
+    say("stop: %s", cmd_result(&c));
+    return head_answered(c.rc, &c.answer);
 }
 
 /* ---- worker ---- */
@@ -383,19 +438,20 @@ static void stop_stream(struct rx *r, int64_t now)
     }
 }
 
-static void command_finished(struct rx *r, int64_t now, int rc)
+static void command_finished(struct rx *r, int64_t now)
 {
+    const int ok = head_answered(r->cmd.rc, &r->cmd.answer);
     if (r->act == HEAD_START) {
-        say("start: exit %d", rc);
+        say("start: %s", cmd_result(&r->cmd));
     } else {
-        say("stop: exit %d, %lu messages, %lu ignored, %lu not passed on", rc, r->good, r->bad, r->unsent);
-        if (rc == 0) {
+        say("stop: %s, %lu messages, %lu ignored, %lu not passed on", cmd_result(&r->cmd), r->good, r->bad, r->unsent);
+        if (ok) {
             r->owed = 0;
             marker_remove();
             bus_close(r); /* only now: without a listener every message writes error lines */
         }
     }
-    head_ctl_done(&r->ctl, now, r->act, rc == 0);
+    head_ctl_done(&r->ctl, now, r->act, ok);
 }
 
 static void leave(struct rx *r, int64_t now, const char *why)
@@ -415,6 +471,7 @@ static int serve(void)
     int asked = 0;
     memset(&r, 0, sizeof r);
     r.pc = r.bus = r.status = -1;
+    cmd_init(&r.cmd);
     head_ctl_init(&r.ctl, now);
     if (access(FILE_ON, F_OK) == 0) { /* a reader before this one could not stop its stream */
         say("taking over a stream that was left on");
@@ -425,19 +482,20 @@ static int serve(void)
     if (r.listener < 0) leave(&r, now, "no port");
 
     for (;;) {
-        struct pollfd p[3] = { /* poll skips the closed ones, they are -1 */
+        struct pollfd p[4] = { /* poll skips the closed ones, they are -1 */
             {.fd = r.listener, .events = POLLIN},
             {.fd = r.pc, .events = (short)(POLLIN | (r.out_left ? POLLOUT : 0))},
             {.fd = r.bus, .events = POLLIN},
+            {.fd = r.cmd.out, .events = POLLIN}, /* read in cmd_finished */
         };
-        int rc, status;
-        poll(p, 3, POLL_MS);
+        int status;
+        poll(p, 4, POLL_MS);
         now = now_ms();
         if (p[2].revents) bus_read(&r, now);
         if (p[1].revents & POLLOUT) pc_flush(&r);
         if (p[1].revents & ~POLLOUT) pc_read(&r, now);
         if (p[0].revents) pc_accept(&r, now);
-        if (r.cmd.pid && cmd_finished(&r.cmd, now, &rc)) command_finished(&r, now, rc);
+        if (r.cmd.pid && cmd_finished(&r.cmd, now)) command_finished(&r, now);
         if (now >= look_at) {
             look_at = now + LOOK_MS;
             if (!asked && access(FILE_STOP, F_OK) == 0) {
@@ -508,7 +566,7 @@ static void stop_until_answered(int lock, int fails, int held)
             held = 0;
             flock(lock, LOCK_UN);
         }
-        if (send_stop() == 0) break;
+        if (send_stop()) break;
     }
     /* No lock: a new reader is there and takes head_on over. */
     if (flock(lock, LOCK_EX | LOCK_NB) == 0 && still_ours(held)) {

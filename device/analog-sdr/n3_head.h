@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* n3_head.h - the rules of the head tracking reader (n3_head_rx): which of DJI's orientation messages count, what the
- * PC gets, and when the orientation stream is started and stopped.
+ * PC gets, when the orientation stream is started and stopped, and what counts as DJI's answer to that.
  *
  * The stream must never be left on: without a listener it writes about 300 error lines a second to /blackbox. So it runs
  * only while a PC is connected, and once a start was sent, a stop is owed until one is answered.
@@ -176,6 +176,71 @@ static inline enum head_act head_ctl_tick(struct head_ctl *c, int64_t now, int *
         return c->cmd = HEAD_STOP;
     }
     return now - c->gone_at >= HEAD_EXIT_MS ? HEAD_EXIT : HEAD_NONE;
+}
+
+/* DJI's answer in what dji_mb_ctrl prints. Its exit code is 0 for a refused command too (measured on goggles,
+ * 2026-12-28). Only these two lines, after about 35 others, tell: 00 is done, anything else is refused.
+ *   Resp message, len = 1, data:
+ *     00
+ * The output comes in pieces of any size, and there may be far more of it than today. */
+struct head_answer {
+    char line[48]; /* the line so far, of a longer one only the beginning */
+    size_t len;
+    int data_next; /* the next line holds the answer's data */
+    int byte;      /* the first byte of the data, -1: no answer */
+};
+
+static inline void head_answer_init(struct head_answer *a)
+{
+    memset(a, 0, sizeof *a);
+    a->byte = -1;
+}
+
+static inline int head_hex(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* A whole line. Only text of exactly this form is an answer: a stop wrongly taken for answered leaves the stream on. */
+static inline void head_answer_line(struct head_answer *a)
+{
+    static const char begin[] = "Resp message, len = ", end[] = ", data:";
+    const char *p = a->line;
+    a->line[a->len] = 0;
+    if (a->data_next) {
+        p += strspn(p, " ");
+        const int hi = head_hex(p[0]), lo = hi < 0 ? -1 : head_hex(p[1]);
+        /* Should there be several answers, one that isn't 00 stays. */
+        if (lo >= 0 && (p[2] == 0 || p[2] == ' ' || p[2] == '\r') && a->byte <= 0) a->byte = hi * 16 + lo;
+        p = a->line;
+    }
+    a->data_next = 0;
+    if (strncmp(p, begin, sizeof begin - 1) != 0) return;
+    p += sizeof begin - 1;
+    if (p[0] < '1' || p[0] > '9') return; /* no data */
+    p += strspn(p, "0123456789");
+    if (strncmp(p, end, sizeof end - 1) != 0) return;
+    p += sizeof end - 1;
+    a->data_next = p[strspn(p, " \r")] == 0;
+}
+
+/* The next piece of the output. */
+static inline void head_answer_add(struct head_answer *a, const char *text, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (text[i] == '\n') {
+            head_answer_line(a);
+            a->len = 0;
+        } else if (a->len < sizeof a->line - 1) {
+            a->line[a->len++] = text[i] ? text[i] : '?';
+        }
+    }
+}
+
+/* 1 when DJI did what the finished command asked for. */
+static inline int head_answered(int exit_code, const struct head_answer *a)
+{
+    return exit_code == 0 && a->byte == 0;
 }
 
 #endif /* N3_HEAD_H */

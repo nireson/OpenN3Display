@@ -399,6 +399,141 @@ static void test_failed_stop(void)
     CHECK(head_stop_wait(9) == 60000 && head_stop_wait(1000) == 60000);
 }
 
+/* ---- the answer in dji_mb_ctrl's output ---- */
+
+/* Recorded on goggles, 2026-12-28 (both commands gave exit code 0). Only the times of repeated lines are not the real ones. */
+#define DUSS "2026-12-28 11:27:40.826  9088  9088 DUSS44 :"
+#define NO_VENC DUSS "dlsym duss_hal_attach_dji_venc error: undefined symbol: duss_hal_attach_dji_venc\n" \
+                DUSS "dlsym duss_hal_detach_dji_venc error: undefined symbol: duss_hal_detach_dji_venc\n"
+#define NO_VDEC DUSS "dlsym duss_hal_attach_vdec error: undefined symbol: duss_hal_attach_vdec\n" \
+                DUSS "dlsym duss_hal_detach_vdec error: undefined symbol: duss_hal_detach_vdec\n"
+#define BEFORE "2026-12-28 11:27:40.808  9088  9088 DUSS70 :load file: /system/etc/dji.json...\n" \
+               DUSS "Updated default_level 2\n" DUSS "Updated default_channel 2\n" DUSS "Updated default_format 0x100\n" \
+               DUSS "Can't get default_module, so enable all to default_level\n" DUSS "Can't find self_lib domain!\n" \
+               DUSS "Use local lib: libduml_hal.so\n" NO_VENC NO_VENC NO_VENC NO_VENC NO_VDEC NO_VDEC NO_VDEC NO_VDEC
+#define SENT_REFUSED BEFORE "Send message, from machine 0x900 host 1e07, to machine 0 host 1c06, msg_id: 00150051, " \
+                            "attrib: 00001040, len: 2, seq_id: 0, data:\n  01 0b \n"
+#define SENT_STOP BEFORE "[dji_mb_ctrl] read global seq: 1\n" \
+                         "Send message, from machine 0x900 host 1e07, to machine 0 host 1902, msg_id: 00150031, " \
+                         "attrib: 00001040, len: 5, seq_id: 1, data:\n  00 00 00 00 00 \n"
+#define RESP "Resp message, len = 1, data:\n"
+
+/* The answer when the text comes in two reads, cut at `cut`, or in reads of `piece` bytes. */
+static int cut_at(const char *text, size_t n, size_t cut)
+{
+    struct head_answer a;
+    head_answer_init(&a);
+    head_answer_add(&a, text, cut);
+    head_answer_add(&a, text + cut, n - cut);
+    return a.byte;
+}
+static int in_pieces(const char *text, size_t n, size_t piece)
+{
+    struct head_answer a;
+    head_answer_init(&a);
+    for (size_t at = 0; at < n; at += piece) head_answer_add(&a, text + at, n - at < piece ? n - at : piece);
+    return a.byte;
+}
+static int answer(const char *text) { return in_pieces(text, strlen(text), 4096); }
+
+static void test_answer_as_recorded(void)
+{
+    static const struct { const char *text; int byte; } real[] = {
+        {SENT_REFUSED RESP "  03 \n", 3},
+        {SENT_STOP RESP "  00 \n", 0},
+        {SENT_STOP RESP "  03 \n", 3}, /* a refused stop: the zeros it sent are not its answer */
+        {SENT_STOP "Resp message, len = 1, data:\r\n  00 \r\n", 0},
+    };
+    for (size_t i = 0; i < sizeof real / sizeof *real; i++) {
+        const char *text = real[i].text;
+        const size_t n = strlen(text);
+        for (size_t cut = 0; cut <= n; cut++) CHECK(cut_at(text, n, cut) == real[i].byte);
+        for (size_t piece = 1; piece <= 100; piece++) CHECK(in_pieces(text, n, piece) == real[i].byte);
+        /* output that ends early has no answer, down to the last line's end */
+        for (size_t end = 0; end < n; end++) CHECK(cut_at(text, end, end / 2) == -1);
+    }
+}
+
+static void test_answer_bytes(void)
+{
+    char text[600];
+    for (int b = 0; b < 256; b++) {
+        snprintf(text, sizeof text, "Send message, len: 1, data:\n  00 \n" RESP "  %02x \n", (unsigned)b);
+        CHECK(answer(text) == b);
+        snprintf(text, sizeof text, "Resp message, len = 3, data:\n  %02X 00 00 \n", (unsigned)b);
+        CHECK(answer(text) == b);
+    }
+    CHECK(answer("Resp message, len = 5, data:\n  00 01 02 03 04 \n") == 0);
+    CHECK(answer("Resp message, len = 16, data:\n  e0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \n") == 0xe0);
+    CHECK(answer("Resp message, len = 32, data:\n  00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f \n"
+                 "  10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f \n") == 0);
+    CHECK(answer("Resp message, len = 1000, data:\n00\n") == 0);
+}
+
+static void test_no_answer(void)
+{
+    static const char *const none[] = {
+        "", "\n", SENT_STOP, SENT_STOP RESP, SENT_STOP RESP "\n", SENT_STOP RESP "  \n",
+        SENT_STOP RESP "  00 ",                            /* the line did not end */
+        SENT_STOP RESP "\n  00 \n",                        /* not the next line */
+        SENT_STOP RESP DUSS "something else\n  00 \n",
+        RESP "  0 \n", RESP "  000 \n", RESP "  0x00 \n", RESP "  0g \n", RESP "  g0 \n", RESP "  00: \n", RESP "  -0 \n",
+        "Resp message, len = 0, data:\n  00 \n",
+        "Resp message, len = , data:\n  00 \n",
+        "Resp message, len = x, data:\n  00 \n",
+        "Resp message, len = -1, data:\n  00 \n",
+        "Resp message, len = 1\n  00 \n",
+        "Resp message, len = 1, data: none\n  00 \n",
+        "Resp message, len = 1, data\n  00 \n",
+        "Send message, len = 1, data:\n  00 \n",
+        "No Resp message, len = 1, data:\n  00 \n",        /* the line must begin with it */
+        "  00 \n" RESP,
+    };
+    for (size_t i = 0; i < sizeof none / sizeof *none; i++) CHECK(answer(none[i]) == -1);
+    CHECK(in_pieces(RESP "  00\0 \n", sizeof RESP "  00\0 \n" - 1, 7) == -1);
+}
+
+static void test_answer_among_other_output(void)
+{
+    enum { MANY = 200 * 1024 };
+    static char big[2 * MANY + 200];
+    CHECK(answer(BEFORE RESP "  00 \n" BEFORE "  03 \n") == 0);
+    CHECK(answer(BEFORE RESP "  05 \n" BEFORE "  00 \n") == 5);
+    CHECK(answer(RESP RESP "  00 \n") == 0);
+    /* of several answers the one that is not 00 counts */
+    CHECK(answer(RESP "  00 \n" RESP "  03 \n") == 3);
+    CHECK(answer(RESP "  03 \n" RESP "  00 \n") == 3);
+    CHECK(answer(RESP "  00 \n" RESP "  00 \n") == 0);
+
+    for (int lines = 0; lines <= 1; lines++) { /* one endless line, then lines of 80 */
+        memset(big, 'x', sizeof big);
+        for (size_t i = 79; lines && i < sizeof big; i += 80) big[i] = '\n';
+        memcpy(big + MANY, "\n" RESP "  00 \n", sizeof RESP "  00 \n");
+        CHECK(in_pieces(big, sizeof big, 4096) == 0);
+        CHECK(in_pieces(big, sizeof big, 1) == 0);
+        CHECK(in_pieces(big, MANY, 4096) == -1);
+        if (lines) break;
+        big[MANY] = 'x'; /* the same words at the end of the endless line */
+        CHECK(in_pieces(big, sizeof big, 4096) == -1);
+    }
+}
+
+static void test_answered(void)
+{
+    struct head_answer a;
+    head_answer_init(&a);
+    CHECK(!head_answered(0, &a)); /* exit code 0 alone says nothing */
+    head_answer_add(&a, RESP "  00 \n", strlen(RESP "  00 \n"));
+    CHECK(head_answered(0, &a));
+    CHECK(!head_answered(1, &a) && !head_answered(-1, &a) && !head_answered(128 + 9, &a));
+    head_answer_init(&a); /* nothing stays from the command before */
+    CHECK(!head_answered(0, &a));
+    for (int b = 1; b < 256; b++) {
+        a.byte = b;
+        CHECK(!head_answered(0, &a));
+    }
+}
+
 int main(void)
 {
     test_parse();
@@ -412,6 +547,11 @@ int main(void)
     test_messages_keep_it_running();
     test_start_refused();
     test_failed_stop();
+    test_answer_as_recorded();
+    test_answer_bytes();
+    test_no_answer();
+    test_answer_among_other_output();
+    test_answered();
     puts("n3_head: ok");
     return 0;
 }
