@@ -36,6 +36,9 @@ corresponding source or a written offer for it (section 5).
 - `tests/`, `tools/`, `build_exe.ps1`
 - the documentation and pictures of this project
 
+`src/openn3display/head_tracker.py` and the `head_*` settings in `config.py` contain parts by Fotograf38
+(https://github.com/Fotograf38/OpenN3Display, commit `c9acc0e`, GPL-3.0-or-later).
+
 ### GPL-3.0-or-later: the receiver and radio hooks, descended from AnalG3N
 
 - `device/analog-sdr/s2_sdr_daemon_n3.c`
