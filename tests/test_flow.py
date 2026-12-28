@@ -19,9 +19,10 @@ from openn3display.update import version_key
 
 
 def goggles(data: Any = "same", menu: Any = "same", persist: Any = "on", battery: int | None = 78, version: str = "",
-            ok: bool = True, interrupted: bool = False) -> Goggles:
+            ok: bool = True, interrupted: bool = False, reader: bool | None = None) -> Goggles:
     compat = CompatibilityResult(ok, "e3t_zv300", "01.00.0900" if ok else "01.00.0800", "" if ok else "Wrong firmware")
-    return Goggles(compat, Installed(data, menu, version, interrupted), persist, battery)
+    reader = menu == "same" if reader is None else reader  # an older menu usually has none for head tracking
+    return Goggles(compat, Installed(data, menu, version, interrupted, head_reader=reader), persist, battery)
 
 
 def model(g: Goggles | None = None, **state: Any) -> Model:
@@ -324,7 +325,9 @@ def test_the_first_moment_has_no_number() -> None:
     assert flow.head_text(model(head="on")) == "On"
 
 
-def test_the_menu_is_only_asked_for_when_the_goggles_have_none() -> None:
+def test_the_menu_is_asked_for_when_the_goggles_have_no_reader() -> None:
     usual = "Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view."
-    assert flow.head_note(model()) == flow.head_note(model(OLD)) == flow.head_note(model(goggles())) == usual
-    assert flow.head_note(model(NEW)) == "Needs the goggles menu. Install or update it on the Goggles page."
+    needed = "Needs the goggles menu. Install or update it on the Analog page."
+    assert flow.head_note(model()) == flow.head_note(model(goggles())) == usual
+    assert flow.head_note(model(NEW)) == flow.head_note(model(OLD)) == needed
+    assert flow.head_note(model(goggles("older", "older", reader=True))) == usual  # the file counts, not the version

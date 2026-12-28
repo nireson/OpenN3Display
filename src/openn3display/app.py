@@ -337,7 +337,6 @@ class OpenN3DisplayApp(tk.Tk):
             self._on_stop_stream()
         else:
             self._log("Ctrl+Alt+S: starting the stream.")
-            self._stream.opentrack.commit()  # an address that is still being typed counts
             self._on_start_stream()
 
     # ------------------------------------------------------------ Buttons --
@@ -904,6 +903,10 @@ class OpenN3DisplayApp(tk.Tk):
             if not self._streaming:
                 self._notify("The goggles are busy", "Wait until the current step has finished.")
             return
+        self._page = "Stream"  # the shortcut works from any page
+        self.m.notices.pop("Stream", None)
+        # An address that is still being typed counts. After the pop: a wrong one leaves its message there.
+        self._stream.opentrack.commit()
         cfg = self.cfg
         try:
             save_settings(cfg)
@@ -911,9 +914,7 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Couldn't save the settings: {exc}")
         self._started_device = False
         self._status_epoch += 1
-        self._page = "Stream"  # the shortcut works from any page
         self._set(stream="checking", checks={}, stream_error="", encoder="", connect="", analog_stopped=stop_analog)
-        self.m.notices.pop("Stream", None)
         err_holder: list[str] = [""]
 
         def on_check(key: str, state: str, text: str) -> None:

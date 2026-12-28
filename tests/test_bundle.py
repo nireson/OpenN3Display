@@ -12,6 +12,7 @@ import pytest
 from fake_goggles import FakeGoggles
 from openn3display import bundle
 from openn3display.analog import MENU_FILES, VENDOR_STAMP_NAME, AnalogController
+from openn3display.device import DEVICE_HEAD_RX
 from openn3display.paths import bundled_analog_dir
 
 HOME = bundle.DEVICE_ANALOG_HOME
@@ -211,12 +212,21 @@ def test_a_menu_from_before_the_head_tracking_reader_is_older_not_damaged(
     (home / bundle.SUMS_NAME).write_bytes("".join(f"{h}  {n}\n" for n, h in installed.items()).encode())
     found = ctl.inspect()
     assert (found.data, found.menu, found.state) == ("older", "older", "older")
-    assert found.detail == ()
+    assert found.detail == () and not found.head_reader
 
     assert ctl.install_bundle()[0]
     put_current_menu(goggles)
     found = ctl.inspect()
     assert (found.data, found.menu, found.state) == ("same", "same", "same")
+    assert found.head_reader
+
+
+def test_an_older_menu_can_have_the_head_tracking_reader(ctl: AnalogController, goggles: FakeGoggles) -> None:
+    put_old_install(goggles, menu=True)
+    assert not ctl.inspect().head_reader
+    goggles.path(DEVICE_HEAD_RX).write_bytes(b"older reader")  # the path that a stream asks for
+    found = ctl.inspect()
+    assert found.menu == "older" and found.head_reader
 
 
 def test_menu_without_the_analog_files_is_damaged(ctl: AnalogController, goggles: FakeGoggles) -> None:

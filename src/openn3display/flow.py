@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from . import __version__, package_check
-from .head_tracker import HeadState
+from .head_tracker import NEEDS_MENU, HeadState
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
 from .update import version_key
@@ -703,8 +703,8 @@ def head_text(m: Model) -> str:
 
 def head_note(m: Model) -> str:
     """The line under the head tracking switch."""
-    if m.goggles is not None and m.goggles.installed.menu == "none":
-        return "Needs the goggles menu. Install or update it on the Goggles page."
+    if m.goggles is not None and not m.goggles.installed.head_reader:
+        return NEEDS_MENU
     return "Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view."
 
 

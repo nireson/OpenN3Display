@@ -208,8 +208,9 @@ class Field(Box):
         self.entry.pack(fill="both", expand=True, padx=theme.px(14), pady=theme.px(8))
         for event in ("<Return>", "<KP_Enter>", "<FocusOut>"):
             self.entry.bind(event, lambda _e: self.commit())
-        # A click on one of our own buttons doesn't move the focus, so the field would never be left.
-        self.winfo_toplevel().bind("<Button-1>", self._clicked, add="+")
+        # A click on one of our own buttons doesn't move the focus, so the field would never be left. On release, after
+        # the button has acted: a message about a wrong address moves the page, and the button away from the mouse.
+        self.winfo_toplevel().bind("<ButtonRelease-1>", self._clicked, add="+")
 
     def _clicked(self, event: tk.Event) -> None:
         if event.widget is not self.entry and str(self.tk.call("focus")) == str(self.entry):
@@ -247,7 +248,7 @@ class Select(tk.Frame):
         arrow = tk.Canvas(self, width=w, height=h, bg=SOFT, bd=0, highlightthickness=0, cursor="hand2")
         arrow.create_line(1, 1, w // 2, h - 1, w - 1, 1, fill=SUB, width=theme.px(2))
         arrow.place(relx=1.0, rely=0.5, x=-theme.px(16), anchor="e")
-        arrow.bind("<Button-1>", lambda _e: self.button.invoke())
+        arrow.bind("<ButtonRelease-1>", lambda _e: self.button.invoke())  # as the button; the menu swallows a release
         self.menu = tk.Menu(self, tearoff=False, bg=SOFT, fg=FG, activebackground=BLUE, activeforeground=INK_BLUE,
                             font=theme.body, bd=0, relief="flat", activeborderwidth=0)
 

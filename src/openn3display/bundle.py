@@ -235,6 +235,7 @@ class Installed:
     interrupted: bool = False  # an earlier install or update was cut off
     hook_current: bool = True  # the boot hook is the one this app writes
     detail: tuple[str, ...] = field(default=())
+    head_reader: bool = False  # the menu's files include the one that head tracking needs
 
     @property
     def newer(self) -> bool:
@@ -295,8 +296,9 @@ def classify(out: str, menu_files: dict[str, str], stamp: str) -> Installed:
     del want[SUMS_NAME]  # its line endings depend on the checkout; the files themselves decide
     data, bad = _compare(sums(part("D")), want, sums(part("S")), CORE_FILES)
     stamped = dict(re.findall(r"^(\S+)=([0-9a-f]{64})$", part("T"), re.M))
+    vendor = sums(part("V"))
     menu, menu_bad = _compare(
-        sums(part("V")),
+        vendor,
         {dst: want[src] for src, dst in menu_files.items()},
         {menu_files[n]: h for n, h in stamped.items() if n in menu_files},
         tuple(dst for src, dst in menu_files.items() if src in CORE_FILES),
@@ -305,5 +307,6 @@ def classify(out: str, menu_files: dict[str, str], stamp: str) -> Installed:
     hook = sums(part("H")).get(BOOT_HOOK.rsplit("/", 1)[-1], "")
     hook_current = hook == hashlib.sha256(BOOT_HOOK_TEXT.encode("ascii")).hexdigest()
     return Installed(
-        data, menu, info[1] if info else "", "CUT=1" in out, hook_current or menu == "none", (*bad, *menu_bad)
+        data, menu, info[1] if info else "", "CUT=1" in out, hook_current or menu == "none", (*bad, *menu_bad),
+        head_reader=menu_files["n3_head_rx"] in vendor,
     )

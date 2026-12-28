@@ -324,7 +324,7 @@ Texts of `head_text`, exact:
 | `no_reader` | `Needs the goggles menu` |
 
 Behaviour:
-- Settings card, under the battery switch: `Head tracking`, `Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view.` With the switch on, below it: `Turn around:` with `left/right`, `up/down`, `tilt`, and `OpenTrack at` with the address. When the goggles were read and have no menu, the second line is `Needs the goggles menu. Install or update it on the Goggles page.`
+- Settings card, under the battery switch: `Head tracking`, `Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view.` With the switch on, below it: `Turn around:` with `left/right`, `up/down`, `tilt`, and `OpenTrack at` with the address. When the goggles were read and have no reader file, the second line is `Needs the goggles menu. Install or update it on the Analog page.`
 - Live panel: a line `Head tracking` with the text above; the **Center** button and the three flips are shown while head tracking runs.
 - `_start_head_tracking` runs on the stream's thread after the worker is live and only creates the tracker. Its `prepare` calls `start_head_reader()` and, for "Plug and play", `setup_usb_forward(5573, 5573)`. Any exception is logged and the stream goes on.
 - `_stop_head_tracking` runs before `restore_stock_ui`: shortcut back, `tracker.stop()`, `cancel_head_start()`, forward removed.

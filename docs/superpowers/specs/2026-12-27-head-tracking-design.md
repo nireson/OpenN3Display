@@ -132,7 +132,7 @@ is running that could start it: the app removes it and says `Restart the goggles
 - The file joins `MENU_FILES`, so the existing transaction, checksums, rollback, Repair and Uninstall cover it. No new install button.
 - The app looks for the reader file, not for the menu's version: an older menu that has a reader is good enough. The version field
   in the records decides whether app and reader understand each other.
-- No reader on the goggles: the switch says `Needs the goggles menu. Install or update it on the Goggles page.` Streaming works as before.
+- No reader on the goggles: the switch says `Needs the goggles menu. Install or update it on the Analog page.` Streaming works as before.
 - The build script, `device/prebuilt/analog/SHA256SUMS.txt`, `analog.stamp`, the packaging list and the ELF check get the new file.
 
 ### 5. PC: `head_tracker.py`

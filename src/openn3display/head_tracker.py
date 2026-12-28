@@ -37,7 +37,8 @@ TICK_SEC = 0.1  # how long a wait for data may delay everything else
 STOP_SEC = 1.0
 STEEP_DEG = 80.0
 
-_NO_READER = "Head tracking needs the goggles menu. Install or update it on the Goggles page."
+NEEDS_MENU = "Needs the goggles menu. Install or update it on the Analog page."
+_NO_READER = f"Head tracking: {NEEDS_MENU}"
 _RESTART = "Head tracking: nothing on the goggles started its reader. Restart the goggles."
 _START_REFUSED = "Head tracking: the goggles refused to start their orientation stream. Trying again."
 

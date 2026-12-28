@@ -454,14 +454,40 @@ def test_the_address_is_saved_on_enter_and_when_the_field_is_left(window: Any) -
     assert "Stream" in window.m.notices and window.cfg.head_port == 5000
     assert entry.get() == "192.168.1.5:5000"
     type_in("localhost:5001")
-    page.title.event_generate("<Button-1>")  # Tk moves the focus only when told to
+    page.title.event_generate("<Button-1>")
+    page.title.event_generate("<ButtonRelease-1>")  # Tk moves the focus only when told to
     window.update()
     assert (window.cfg.head_host, window.cfg.head_port) == ("localhost", 5001)
-    type_in("localhost:5002")
-    window._on_start_stream = MagicMock()
-    window._on_hotkey()
-    assert window.cfg.head_port == 5002
-    window._on_start_stream.assert_called_once_with()
+
+
+@pytest.mark.parametrize("way", ["shortcut", "click"])
+def test_an_address_still_being_typed_counts_when_the_stream_starts(window: Any, way: str) -> None:  # noqa: F811
+    page = _stream_page(window)
+    page.head._command(True)
+    window.update()
+    entry = page.opentrack.entry
+    window._tasks = MagicMock()
+
+    def start(address: str) -> None:
+        window._set(stream="")
+        window.update()
+        entry.focus_force()
+        entry.delete(0, "end")
+        entry.insert(0, address)
+        if way == "shortcut":
+            window._on_hotkey()
+        else:  # a tap on a touchpad: nothing is drawn between press and release
+            page.start.event_generate("<Button-1>", x=20, y=20)
+            page.start.event_generate("<ButtonRelease-1>", x=20, y=20)
+        window.update()
+
+    start("localhost:99999")
+    window._tasks.submit_exclusive.assert_called_once()  # a wrong address never holds the picture up
+    assert window.cfg.head_port == 4242 and window.m.stream == "checking"
+    assert window.m.notices["Stream"].title == "Couldn't save this setting" and _visible(page.notice)
+    start("localhost:5002")
+    assert window._tasks.submit_exclusive.call_count == 2
+    assert window.cfg.head_port == 5002 and "Stream" not in window.m.notices
 
 
 def test_the_live_panel_shows_head_tracking(window: Any) -> None:  # noqa: F811
@@ -490,7 +516,8 @@ def test_the_page_says_when_the_goggles_have_no_menu(window: Any) -> None:  # no
     page = _stream_page(window)
     assert page.head_note["text"] == "Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view."
     page = _stream_page(window, goggles=goggles("same", "none"))
-    assert page.head_note["text"] == "Needs the goggles menu. Install or update it on the Goggles page."
+    assert page.head_note["text"] == "Needs the goggles menu. Install or update it on the Analog page."
+    assert "Analog" in window._nav  # the text names a page that is there
 
 
 def test_the_shortcut_is_ctrl_alt_home(window: Any) -> None:  # noqa: F811
