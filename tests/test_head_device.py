@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from fake_goggles import FakeGoggles
-from openn3display.analog import AnalogController
+from openn3display.analog import MENU_VERIFIED_MARK, AnalogController
 from openn3display.device import AdbTimeout, DeviceController
 
 RUN = "/data/local/tmp/odji"
@@ -246,7 +246,7 @@ def test_no_clear_answer_is_not_off(
 @pytest.fixture
 def ready(ctl: AnalogController, monkeypatch: pytest.MonkeyPatch) -> AnalogController:
     """Everything up to the check passes, and nothing may use the USB helper."""
-    monkeypatch.setattr(ctl, "menu_preflight", lambda _remove=False: (True, ""))
+    monkeypatch.setattr(ctl, "menu_preflight", lambda _remove=False, **_kw: (True, ""))
     monkeypatch.setattr(ctl, "_has_adb", lambda: True)
     monkeypatch.setattr(ctl.dev, "check_persistent_root", lambda: (True, "ARMED"))
 
@@ -314,3 +314,63 @@ def test_a_menu_change_looks_for_a_reader_only_after_its_other_checks(
     sent = count_calls(goggles)
     assert ready._change_menu(True) == (False, "Menu changes require a charge")
     assert sent == []
+
+
+# ------------------------------------------------------------------ a menu change that was cut off
+
+def cut_off(goggles: FakeGoggles, phase: str) -> None:
+    """The new reader is in /vendor and the old one still lies next to it."""
+    install_reader(goggles)
+    goggles.path("/vendor/.odji_prev_odji_n3_head_rx").write_bytes(b"old")
+    if phase == "finish":
+        goggles.path(MENU_VERIFIED_MARK).write_bytes(b"")
+
+
+@pytest.mark.parametrize("phase", ["rollback", "finish"])
+@pytest.mark.parametrize("entry", ["undo_unfinished_install", "recover_menu_transaction"])
+def test_a_cut_off_menu_change_waits_until_the_reader_stops(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch, entry: str, phase: str
+) -> None:
+    """Both ways to end it delete a file the reader may run from."""
+    def never(*_a: Any) -> Any:
+        raise AssertionError("the goggles were changed")
+
+    monkeypatch.setattr(ready, "_vendor_is_ro", lambda: True)
+    monkeypatch.setattr(ready, "_stop_glasses_clean", never)
+    monkeypatch.setattr(ready, "_open_vendor_window", never)
+    reader_runs(goggles)
+    cut_off(goggles, phase)
+    before = files(goggles)
+    assert getattr(ready, entry)() == (False, STUCK)
+    assert files(goggles) == before
+
+
+@pytest.mark.parametrize("phase", ["rollback", "finish"])
+def test_the_reader_has_ended_before_a_cut_off_menu_change_goes_on(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    steps: list[str] = []
+
+    def step(name: str) -> tuple[bool, str]:
+        assert not (goggles.root / "lock_held").exists()
+        steps.append(name)
+        return True, ""
+
+    monkeypatch.setattr(ready, "_stop_glasses_clean", lambda: step("stop UI"))
+    monkeypatch.setattr(ready, "_menu_phase", step)
+    monkeypatch.setattr(ready.dev, "restore_stock_ui", lambda: step("start UI"))
+    reader_runs(goggles, streams=False)
+    cut_off(goggles, phase)
+    during_wait(goggles, '[ ! -e head_stop ] || rm -f "$GOGGLES/lock_held"')
+    assert ready.undo_unfinished_install() == (True, "")
+    assert steps == (["stop UI", "rollback", "start UI"] if phase == "rollback" else ["finish"])
+    assert naps(goggles) == 1
+
+
+def test_without_a_cut_off_menu_change_the_reader_is_left_alone(
+    ready: AnalogController, goggles: FakeGoggles
+) -> None:
+    reader_runs(goggles)
+    before = files(goggles)
+    assert ready.undo_unfinished_install() == (True, "")
+    assert files(goggles) == before and naps(goggles) == 0

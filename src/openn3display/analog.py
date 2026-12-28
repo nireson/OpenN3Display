@@ -518,6 +518,9 @@ class AnalogController:
         phase = self._pending_menu_transaction()
         if phase is None:
             return True, ""
+        # Both phases delete files the reader may run from. An install gets here before _change_menu checks.
+        if not self.dev.stop_head_reader():
+            return False, HEAD_STILL_ON
         self.on_log(f"Found an interrupted /vendor menu transaction; running {phase}...")
         if not self._stage_commit_script(remove=True):
             return False, "Failed staging the menu recovery script."
