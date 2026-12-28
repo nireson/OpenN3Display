@@ -33,14 +33,16 @@ QUAT = (0.5, -0.5, 0.5, -0.5)
 
 # Stands in for dji_mb_ctrl: notes its last argument, exits with the code in ctrl.rc. ctrl.slow holds it up before
 # that, ctrl.hang for good (exec: killing it leaves no sleep behind). Any other call than DJI's goes to ctrl.bad.
+# It reads its code before it notes anything: a test that sees the line may change ctrl.rc for the next call.
 CTRL = """#!/bin/sh
 cd "{folder}" || exit 9
 for last; do :; done
 [ "$*" = "-S test -R diag -g 25 -t 2 -s 0x15 -c 0x31 $last" ] || echo "$*" >>ctrl.bad
 [ ! -f ctrl.slow ] || sleep 1
+rc=$(cat ctrl.rc)
 echo "$last" >>ctrl.log
 [ ! -f ctrl.hang ] || exec sleep 60
-exit "$(cat ctrl.rc)"
+exit "$rc"
 """
 
 # Built into the program: fsync fails while the file fsync.bad is there.
@@ -267,6 +269,17 @@ def rx(tmp_path: Path) -> Iterator[Reader]:
         reader.clean_up()
     bad = reader.dir / "ctrl.bad"
     assert not bad.exists(), bad.read_text()
+
+
+def test_the_stand_in_knows_its_answer_before_it_shows_its_line(rx: Reader) -> None:
+    rc = rx.dir / "ctrl.rc"
+    rc.unlink()
+    os.mkfifo(rc)
+    p = subprocess.Popen([str(rx.dir.parent / "ctrl.sh"), *"-S test -R diag -g 25 -t 2 -s 0x15 -c 0x31".split(), STOP])
+    with rc.open("w") as f:  # waits until the script opens it too
+        assert rx.sent() == []
+        f.write("1\n")
+    assert p.wait(5) == 1 and rx.sent() == [STOP]
 
 
 def test_poses_arrive_and_the_stream_stops_when_the_pc_leaves(rx: Reader) -> None:
