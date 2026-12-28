@@ -247,7 +247,7 @@ def test_on_comes_with_a_pose_and_then_every_second_with_the_rate(rig: Rig) -> N
         time.sleep(0.02)
     ons = [rate for name, rate in rig.states if name == "on"]
     assert rig.names() == ["waiting", "on"]
-    assert len(ons) == 3
+    assert len(ons) == 3 and ons[0] == 0  # nothing is counted yet
     assert all(20 <= rate <= 52 for rate in ons[1:])  # 50 a second, less when this PC is busy
 
 

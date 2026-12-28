@@ -22,6 +22,7 @@ VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
 VALID_UPDATE_CHANNELS = ("stable", "prerelease")
 _HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
 _RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
+_ADDRESS_RE = re.compile(r"([A-Za-z0-9._-]{1,253}):([0-9]{1,5})")
 
 
 def _check_types(obj: object, ints: tuple[str, ...], bools: tuple[str, ...], texts: tuple[str, ...] = ()) -> None:
@@ -37,6 +38,14 @@ def _check_types(obj: object, ints: tuple[str, ...], bools: tuple[str, ...], tex
     for name in texts:
         if not isinstance(getattr(obj, name), str):
             raise ValueError(f"{name} must be text, not {getattr(obj, name)!r}")
+
+
+def opentrack_address(text: str) -> tuple[str, int]:
+    """Host and port of an address such as 127.0.0.1:4242, as the user writes it."""
+    m = _ADDRESS_RE.fullmatch(text.strip())
+    if m is None or not 1 <= int(m[2]) <= 65535:
+        raise ValueError(f"{text.strip()!r} is no address with a port from 1 to 65535. An example: 127.0.0.1:4242.")
+    return m[1], int(m[2])
 
 
 def _rate_to_bps(rate: str) -> int:

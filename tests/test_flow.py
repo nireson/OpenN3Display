@@ -308,3 +308,23 @@ def test_the_restart_after_an_update_says_why_it_matters() -> None:
     view = flow.analog_view(model(OLD, setup="restart"))
     assert view is not None and "Recording" in view.sub
     assert [b[0] for b in view.buttons] == ["Restart later"]
+
+
+# ------------------------------------------------------------------ head tracking
+
+@pytest.mark.parametrize(("state", "text"), [
+    ("", "Off"), ("waiting", "Waiting for the goggles"), ("on", "On, 100 a second"), ("lost", "No data, trying again"),
+    ("busy", "Used by DJI's player"), ("restart", "Restart the goggles"), ("no_reader", "Needs the goggles menu"),
+])
+def test_every_state_has_its_text(state: Any, text: str) -> None:
+    assert flow.head_text(model(head=state, head_rate=100)) == text
+
+
+def test_the_first_moment_has_no_number() -> None:
+    assert flow.head_text(model(head="on")) == "On"
+
+
+def test_the_menu_is_only_asked_for_when_the_goggles_have_none() -> None:
+    usual = "Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view."
+    assert flow.head_note(model()) == flow.head_note(model(OLD)) == flow.head_note(model(goggles())) == usual
+    assert flow.head_note(model(NEW)) == "Needs the goggles menu. Install or update it on the Goggles page."

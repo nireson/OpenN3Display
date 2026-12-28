@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from . import __version__, package_check
+from .head_tracker import HeadState
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
 from .update import version_key
@@ -159,6 +160,8 @@ class Model:
     encoder: str = ""  # the one in use while streaming
     fast_ready: bool = False
     encoders: tuple[str, ...] | None = None  # None: not checked yet
+    head: HeadState = ""  # head tracking; "" is off
+    head_rate: int = 0  # poses in the last second; 0: not counted yet
 
     live: Live = Live()
     analog_busy: str = ""  # start, stop, bars, scan, copy, tune or record
@@ -680,6 +683,29 @@ ENCODER_NAMES = {
     "amf-d3d11": "AMD",
     "testsrc2": "Test picture",
 }
+
+
+_HEAD_TEXTS: dict[HeadState, str] = {
+    "": "Off",
+    "waiting": "Waiting for the goggles",
+    "on": "On",
+    "lost": "No data, trying again",
+    "busy": "Used by DJI's player",
+    "restart": "Restart the goggles",
+    "no_reader": "Needs the goggles menu",
+}
+
+
+def head_text(m: Model) -> str:
+    """What head tracking does now, in the live panel."""
+    return f"On, {m.head_rate} a second" if m.head == "on" and m.head_rate else _HEAD_TEXTS[m.head]
+
+
+def head_note(m: Model) -> str:
+    """The line under the head tracking switch."""
+    if m.goggles is not None and m.goggles.installed.menu == "none":
+        return "Needs the goggles menu. Install or update it on the Goggles page."
+    return "Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view."
 
 
 def card_maker(m: Model) -> str:

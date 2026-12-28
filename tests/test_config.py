@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from fake_app import headless_app
-from openn3display.config import OmxConfig, StreamConfig, load_settings, save_settings
+from openn3display.config import OmxConfig, StreamConfig, load_settings, opentrack_address, save_settings
 from openn3display.mod_manager import verify_vendor_backups
 from openn3display.paths import bundled_launcher_sh, bundled_mod_so
 
@@ -268,3 +268,18 @@ def test_bare_bitrate_rejected_and_start_receiver_cancel_event(monkeypatch):
     ok, msg = dev.start_receiver(cancel_event=cancel)
     assert ok is False
     assert "Cancelled" in msg
+
+
+def test_settings_of_v070_load_with_head_tracking_off(tmp_path):
+    old = {k: v for k, v in StreamConfig(bitrate="20M", fps=120).to_dict().items() if not k.startswith("head_")}
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    warnings: list[str] = []
+    cfg = load_settings(path, on_warn=warnings.append)
+    assert cfg == StreamConfig(bitrate="20M", fps=120) and not cfg.head_tracking
+    assert warnings == []
+
+
+@pytest.mark.parametrize("text, want", [("127.0.0.1:4242", ("127.0.0.1", 4242)), (" my-pc.local:1 ", ("my-pc.local", 1))])
+def test_opentrack_address(text, want):
+    assert opentrack_address(text) == want

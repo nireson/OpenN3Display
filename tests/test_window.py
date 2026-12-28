@@ -361,6 +361,10 @@ def window(request: pytest.FixtureRequest) -> Iterator[Any]:
         win.report_callback_exception = lambda *e: errors.append(repr(e[1]))
         yield win
         win._destroyed = True
+        # Python may clear the window away later on another test's thread, where each picture waits a second for Tk.
+        win.theme._corners.clear()
+        win.theme._pictures.clear()
+        win.theme._sheet = None
         win.destroy()
     assert errors == []
 
@@ -387,6 +391,7 @@ def test_every_state_can_be_drawn(window: Any) -> None:
         {"goggles": goggles(), "setup": "done"}, {"goggles": goggles(), "live": Live(True, "F2", 5760, True, -9)},
         {"goggles": goggles(), "stream": "checking"}, {"goggles": goggles(), "stream": "live"},
         {"goggles": goggles(), "stream": "stopping"}, {"goggles": goggles(), "stream": "failed"},
+        *({"goggles": goggles(), "stream": "live", "head": head} for head in ("on", "restart", "no_reader")),
         {"goggles": goggles(), "uninstall": "ask"}, {"goggles": goggles(), "uninstall": "run"},
     ]
     for state in states:

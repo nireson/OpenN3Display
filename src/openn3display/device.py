@@ -840,7 +840,6 @@ class DeviceController:
         r = self.adb("forward", f"tcp:{local_port}", f"tcp:{remote_port}", timeout=10.0)
         if r.returncode != 0:
             return False, f"adb forward tcp:{local_port} tcp:{remote_port} failed: {(r.stderr or r.stdout).strip()}"
-        self._log(f"USB ADB forward active: 127.0.0.1:{local_port} -> goggles:{remote_port} (no RNDIS IP required)")
         return True, f"Forwarded tcp:{local_port} -> tcp:{remote_port}"
 
     def remove_usb_forward(self, local_port: int) -> None:

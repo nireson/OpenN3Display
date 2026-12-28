@@ -12,7 +12,7 @@ from ..config import StreamConfig
 from ..flow import Model, Offer, Side, Strip
 from .taskcard import RowList, TaskCard, bullet
 from .theme import AMBER, BG, BLUE, CARD, FG, OK, SOFT, SUB, TONES, Theme, blend
-from .widgets import Box, Button, Choice, Goggles, Scroller, Select, Switch, Text, frame, small_button
+from .widgets import Box, Button, Choice, Field, Goggles, Scroller, Select, Switch, Text, Toggles, frame, small_button
 
 Act = Callable[[str], None]
 GAP = 14  # between cards
@@ -333,11 +333,14 @@ LIVE_HINT = Strip(
 START_SUB = "Puts your monitor on the goggles. Ctrl+Alt+S also starts and stops it, even inside a game."
 
 
+FLIPS = (("yaw", "left/right"), ("pitch", "up/down"), ("roll", "tilt"))
+
+
 class StreamPage(Page):
     name = "Stream"
 
     def __init__(self, parent: tk.Misc, theme: Theme, act: Act, change: Callable[..., None], cfg: StreamConfig,
-                 monitors: int) -> None:
+                 monitors: int, flip: Callable[[str, bool], None], change_opentrack: Callable[[str], None]) -> None:
         super().__init__(parent, theme, act)
         px = theme.px
         self._hero_action = "stream"
@@ -386,6 +389,18 @@ class StreamPage(Page):
         self.hud.pack(side="right")
         Text(hud, "Show battery and temperature", theme.bold).pack(anchor="w")
         Text(hud, "Only on the goggles, not on your PC.", theme.small, fg=SUB).pack(anchor="w")
+        head = frame(f)
+        head.pack(fill="x", pady=(px(8), px(8)))
+        self.head = Switch(head, theme, lambda on: change(head_tracking=on))
+        self.head.pack(side="right")
+        Text(head, "Head tracking", theme.bold).pack(anchor="w")
+        self.head_note = Text(head, "", theme.small, fg=SUB, wrap=True)
+        self.head_note.pack(anchor="w", fill="x")
+        self.head_more = frame(f)
+        self.head_flips = Toggles(self._line(self.head_more, "Turn around:", 92), theme, FLIPS, flip)
+        self.opentrack = Field(self._line(self.head_more, "OpenTrack at", 92), theme, change_opentrack)
+        for w in (self.head_flips, self.opentrack):
+            w.pack(side="left", fill="x", expand=True)
 
         self.live, v = self._panel(20)
         grid = frame(v)
@@ -404,7 +419,19 @@ class StreamPage(Page):
             self.stats[key].pack(side="left")
             Text(number, unit, theme.bold, fg=SUB).pack(side="left", anchor="s", padx=(px(6), 0), pady=(0, px(4)))
             Text(inner, label, theme.small, fg=SUB).pack(anchor="w")
-        Text(v, "Settings", theme.bold).pack(anchor="w", pady=(px(18), px(6)))
+        head = frame(v)
+        head.pack(fill="x", pady=(px(18), 0))
+        Text(head, "Head tracking", theme.bold).pack(side="left")
+        self.head_state = Text(head, "", theme.label_bold)
+        self.head_state.pack(side="right")
+        self.head_live = frame(v)
+        line = self._line(self.head_live, "Turn around:", 92)
+        self.center = small_button(line, theme, "Center", lambda: act("center_head"))
+        self.center.pack(side="right", padx=(px(10), 0))
+        self.live_flips = Toggles(line, theme, FLIPS, flip)
+        self.live_flips.pack(side="left", fill="x", expand=True)
+        self.live_settings = Text(v, "Settings", theme.bold)
+        self.live_settings.pack(anchor="w", pady=(px(18), px(6)))
         self.used: dict[str, Text] = {}
         for title in ("Connection", "Bitrate limit", "Monitor", "Encoder"):
             line = frame(v)
@@ -449,6 +476,7 @@ class StreamPage(Page):
         self.monitor.choose(str(cfg.output_idx), enabled=free)
         self.encoder.show(flow.encoder_options(m, cfg.encoder_mode), cfg.encoder_mode)
         self.hud.show(cfg.show_hud)
+        self._show_head(m, cfg)
         encoder = m.encoder or cfg.encoder_mode
         for title, text in (("Connection", "Fast" if fast else "Plug and play"),
                             ("Bitrate limit", f"{flow.mbps(cfg.bitrate)} Mbps"), ("Monitor", str(cfg.output_idx + 1)),
@@ -457,6 +485,23 @@ class StreamPage(Page):
         running = on or stopping
         stack([(self.setup, need_setup), (self.hero, not need_setup), (self.live, running),
                (self.settings, not running)], self.theme.px(GAP))
+
+    def _show_head(self, m: Model, cfg: StreamConfig) -> None:
+        self.head.show(cfg.head_tracking)
+        self.head_note.configure(text=flow.head_note(m))
+        self.opentrack.show(f"{cfg.head_host}:{cfg.head_port}")
+        flipped = [axis for axis, _text in FLIPS if getattr(cfg, f"head_invert_{axis}")]
+        for flips in (self.head_flips, self.live_flips):
+            flips.show(flipped)
+        if cfg.head_tracking:
+            self.head_more.pack(fill="x", pady=(0, self.theme.px(8)))
+        else:
+            self.head_more.pack_forget()
+        self.head_state.configure(text=flow.head_text(m))
+        if m.head in ("", "no_reader"):  # nothing runs that could be centered
+            self.head_live.pack_forget()
+        else:
+            self.head_live.pack(fill="x", before=self.live_settings)
 
 
 # ------------------------------------------------------------------ Device

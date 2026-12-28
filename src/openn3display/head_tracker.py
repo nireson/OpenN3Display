@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Literal
 
 from .config import StreamConfig
-from .device import HEAD_PORT
+from .device import HEAD_PORT, DeviceController
 
 HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader"]
 
@@ -99,8 +99,8 @@ class HeadTracker:
     """Gets the poses from the goggles and passes each one on at once, until stop().
 
     ``prepare`` runs before each connection attempt and gets the reader on the goggles going. ``on_state`` gets the
-    state and the poses of the last second, once a second while it is "on". All three callbacks run on the tracker's
-    thread, and none of them starts after stop() has returned.
+    state and the poses of the last second, once a second while it is "on"; 0 when it has just begun. All three
+    callbacks run on the tracker's thread, and none of them starts after stop() has returned.
     """
 
     def __init__(self, cfg: StreamConfig, prepare: Callable[[], str],
@@ -121,6 +121,10 @@ class HeadTracker:
         self._send_failed = False
         self._last_pose = 0.0
         self._count, self._count_from = 0, 0.0  # poses since then
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="head-tracker", daemon=True)
@@ -271,7 +275,7 @@ class HeadTracker:
         self._count += count
         if self._state != "on":
             self._count, self._count_from = count, now
-            self._set("on", count)
+            self._set("on")
 
     def _check_rate(self, now: float) -> None:
         if self._state != "on":
@@ -282,3 +286,28 @@ class HeadTracker:
             rate = round(self._count / (now - self._count_from))
             self._count, self._count_from = 0, now
             self._set("on", rate)
+
+
+def prepare_reader(dev: DeviceController, stopped: Callable[[], bool]) -> str:
+    """A HeadTracker's ``prepare``: start the reader and, for "Plug and play", open the way to it."""
+    answer = dev.start_head_reader()
+    # The goggles take up to 5 s for their answer, and stop() doesn't wait for that long.
+    if answer == "ok" and dev.cfg.transport_mode == "usb-adb" and not stopped():
+        ok, msg = dev.setup_usb_forward(HEAD_PORT, HEAD_PORT)
+        if stopped():
+            dev.remove_usb_forward(HEAD_PORT)  # end_tracking may have looked before it was there
+        elif not ok:
+            raise RuntimeError(msg)
+    return answer
+
+
+def end_tracking(tracker: HeadTracker, dev: DeviceController, on_log: Callable[[str], None]) -> None:
+    """Stop the tracker and take back what prepare_reader did. Never raises: the DJI screen comes back after this."""
+    steps: list[Callable[[], object]] = [tracker.stop, dev.cancel_head_start]
+    if dev.cfg.transport_mode == "usb-adb":
+        steps.append(lambda: dev.remove_usb_forward(HEAD_PORT))
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            on_log(f"Head tracking didn't stop cleanly: {exc}")

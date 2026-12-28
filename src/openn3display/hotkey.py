@@ -14,6 +14,7 @@ from typing import Any
 
 WM_QUIT, WM_HOTKEY = 0x0012, 0x0312
 CTRL_ALT = 0x4003  # with MOD_NOREPEAT
+VK_HOME = 0x24
 
 
 def _user32() -> Any:

@@ -10,9 +10,11 @@ import sys
 
 from . import __version__
 from .analog import FPV_BANDS, AnalogController
-from .config import VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
+from .config import VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings, opentrack_address
 from .device import DeviceController
+from .flow import Model, head_text
 from .gpu_probe import detect_best_encoder
+from .head_tracker import HeadState, HeadTracker, end_tracking, prepare_reader
 from .install import Installer, steps
 from .mod_manager import ModManager, verify_vendor_backups
 from .stream_checks import CHECKS
@@ -42,6 +44,31 @@ def _whole(low: int, high: int):  # noqa: ANN202
         return value
 
     return parse
+
+
+def _address(text: str) -> tuple[str, int]:
+    try:
+        return opentrack_address(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _start_head_tracking(cfg: StreamConfig, dev: DeviceController) -> HeadTracker | None:
+    """The stream runs in any case, so a problem here is only printed."""
+    shown: list[HeadState] = []
+
+    def news(state: HeadState, _rate: int) -> None:
+        if shown[-1:] != [state]:  # "on" comes every second
+            shown.append(state)
+            print(f"Head tracking: {head_text(Model(head=state))}", flush=True)
+
+    try:
+        tracker = HeadTracker(cfg, lambda: prepare_reader(dev, lambda: tracker.stopped), print, news)
+        tracker.start()
+        return tracker
+    except Exception as exc:
+        print(f"Head tracking didn't start: {exc}")
+        return None
 
 
 def _analog_version(cfg: StreamConfig, *, update: bool, reinstall: bool) -> int:
@@ -92,6 +119,13 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--bitrate", default=None, help="Target bitrate e.g. 12M (default: saved setting)")
     p_stream.add_argument("--bufsize", default=None, help="VBV buffer size e.g. 400K (default: saved setting)")
     p_stream.add_argument("--duration", type=float, default=None, help="Seconds (0 = until Ctrl+C; default: saved setting)")
+    p_stream.add_argument("--headtrack", action=argparse.BooleanOptionalAction, default=None,
+                          help="Send the head movement to OpenTrack (default: saved setting)")
+    p_stream.add_argument("--opentrack", type=_address, default=None, metavar="HOST:PORT",
+                          help="Where OpenTrack listens, e.g. 127.0.0.1:4242 (default: saved setting)")
+    for axis, words in (("yaw", "left/right"), ("pitch", "up/down"), ("roll", "tilt")):
+        p_stream.add_argument(f"--invert-{axis}", action=argparse.BooleanOptionalAction, default=None,
+                              help=f"Turn {words} of the head tracking around (default: saved setting)")
     p_stream.add_argument("--no-device-launch", action="store_true", help="Connect to already-listening port 5572")
     p_stream.add_argument("--no-auto-adb", action="store_true", help="Do not auto-trigger boot-adb.sh if ADB is absent")
     p_stream.add_argument("--dry-run-enc", action="store_true", help="Encode locally without opening TCP socket")
@@ -301,6 +335,13 @@ def main(argv: list[str] | None = None) -> int:
             cfg.bufsize = args.bufsize
         if args.duration is not None:
             cfg.duration_sec = args.duration
+        if args.headtrack is not None:
+            cfg.head_tracking = args.headtrack
+        if args.opentrack is not None:
+            cfg.head_host, cfg.head_port = args.opentrack
+        for name in ("invert_yaw", "invert_pitch", "invert_roll"):
+            if getattr(args, name) is not None:
+                setattr(cfg, f"head_{name}", getattr(args, name))
         cfg.csv_log_path = args.csv
         cfg.auto_start_device = not args.no_device_launch
         cfg.auto_enable_adb = not args.no_auto_adb
@@ -336,7 +377,12 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 dry_run_enc=args.dry_run_enc,
             )
-            stats = worker.run()
+            tracker = _start_head_tracking(cfg, dev) if cfg.head_tracking and not args.dry_run_enc else None
+            try:
+                stats = worker.run()
+            finally:  # a second Ctrl+C in here still brings the DJI screen back
+                if tracker is not None:
+                    end_tracking(tracker, dev, print)
         except KeyboardInterrupt:
             if worker is not None:
                 worker.stop()

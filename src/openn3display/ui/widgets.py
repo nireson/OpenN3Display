@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from typing import Callable, Sequence
+from typing import Callable, Container, Sequence
 
 from . import sprites
 from .theme import BG, BLUE, CARD, FG, INK, INK_BLUE, INK_RED, LINE, MUTED, RAISE, RED, SOFT, SUB, Theme, blend
@@ -179,6 +179,60 @@ class Choice(tk.Frame):
         self.value = value
         for v, chip in self.chips.items():
             chip.update_button(kind="chip_on" if v == value else "chip", enabled=enabled)
+
+
+class Toggles(Choice):
+    """A row of chips, each on or off by itself."""
+
+    def __init__(self, parent: tk.Misc, theme: Theme, options: Sequence[tuple[str, str]],
+                 command: Callable[[str, bool], None]) -> None:
+        super().__init__(parent, theme, [(value, text, "") for value, text in options],
+                         lambda v: command(v, self.chips[v].kind != "chip_on"))
+
+    def show(self, on: Container[str]) -> None:
+        for value, chip in self.chips.items():
+            chip.update_button(kind="chip_on" if value in on else "chip")
+
+
+class Field(Box):
+    """One line of text that looks like a chip. ``command`` gets it on Enter and when the field is left."""
+
+    def __init__(self, parent: tk.Misc, theme: Theme, command: Callable[[str], None]) -> None:
+        super().__init__(parent, theme, bg=SOFT, outside=parent["bg"], radius=12)
+        self._command = command
+        self._saved = ""
+        self.configure(height=theme.px(44))
+        self.pack_propagate(False)
+        self.entry = tk.Entry(self, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
+                              selectforeground=INK_BLUE, bd=0, relief="flat", highlightthickness=0)
+        self.entry.pack(fill="both", expand=True, padx=theme.px(14), pady=theme.px(8))
+        for event in ("<Return>", "<KP_Enter>", "<FocusOut>"):
+            self.entry.bind(event, lambda _e: self.commit())
+        # A click on one of our own buttons doesn't move the focus, so the field would never be left.
+        self.winfo_toplevel().bind("<Button-1>", self._clicked, add="+")
+
+    def _clicked(self, event: tk.Event) -> None:
+        if event.widget is not self.entry and str(self.tk.call("focus")) == str(self.entry):
+            self.commit()
+            self.winfo_toplevel().focus_set()
+
+    def commit(self) -> None:
+        """Hand over what was typed. The field shows the saved text again until show() brings a new one."""
+        text = self.entry.get()
+        if text != self._saved:
+            self._put(self._saved)
+            self._command(text)
+
+    def show(self, saved: str) -> None:
+        typing = self.entry.get() != self._saved
+        self._saved = saved
+        if not typing:
+            self._put(saved)
+
+    def _put(self, text: str) -> None:
+        if self.entry.get() != text:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, text)
 
 
 class Select(tk.Frame):
