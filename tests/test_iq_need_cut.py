@@ -156,7 +156,9 @@ int main(int argc, char **argv)
     }
     checked = N;
     pthread_join(b, NULL);
-    for (int t = 0; t < 2000 && g_bb_wr + iq_tail_len() < N; t++) nap(1000);      /* no flush: the thread has to finish by itself */
+    /* no flush: the thread has to finish by itself. Count only then: while it works, a block of 64 samples is for a
+     * moment neither held back nor in the ring yet, and a busy PC can stop this thread at just that moment. */
+    for (int t = 0; t < 2000 && __atomic_load_n(&g_iq_rd, __ATOMIC_ACQUIRE) != g_iq_wr; t++) nap(1000);
     printf("%u %u %u %u %llu %u %u\n", waits, late, bad, over, (unsigned long long)(N - g_bb_wr - iq_tail_len()), g_iq_drops, g_bb_hole_n);
     fflush(stdout); _exit(0);
 }
