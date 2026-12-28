@@ -3,18 +3,22 @@
 
 from __future__ import annotations
 
+import shutil
 from typing import Any
 
 import pytest
 
 from fake_goggles import FakeGoggles
 from openn3display import bundle, install
+from openn3display.analog import DEVICE_MENU_SUPERVISOR
 from openn3display.bundle import Installed
 from openn3display.compat import CompatibilityResult
 from openn3display.config import StreamConfig
 from openn3display.device import DEVICE_SCRATCH, PERSIST_HASH, PERSIST_RECORD
 from openn3display.install import Goggles, Installer, steps
+from openn3display.paths import bundled_analog_dir
 from test_bundle import is_old, put_current_menu, put_old_install
+from test_head_device import STUCK, during_wait, reader_runs
 
 OK = CompatibilityResult(True, "e3t_zv300", "01.00.0900", "")
 
@@ -124,6 +128,26 @@ def test_update_keeps_settings_and_reinstalls_nothing_twice(bench: Bench) -> Non
     assert (bench.goggles.path(bundle.DEVICE_ANALOG_HOME) / "choice.conf").read_text() == "band=F\nch=4\n"
     bench.seen.clear()
     assert bench.i.run().message == "Already up to date." and not bench.seen
+
+
+def test_a_stuck_head_tracking_stream_is_noticed_before_anything_is_copied(bench: Bench) -> None:
+    put_old_install(bench.goggles, menu=True)
+    reader_runs(bench.goggles)
+    during_wait(bench.goggles, ":")
+    out = bench.i.run()
+    assert (out.ok, out.message, out.failed, out.changed) == (False, STUCK, "", False)
+    assert bench.goggles.pushed == [] and bench.seen == []
+
+
+def test_a_new_persistent_root_leaves_head_tracking_alone(bench: Bench) -> None:
+    assert bench.i.run().ok
+    bench.goggles.path(PERSIST_RECORD).unlink()
+    reader_runs(bench.goggles)
+    put_current_menu(bench.goggles)
+    shutil.copyfile(bundled_analog_dir() / "n3_menu_supervisor.sh", bench.goggles.path(DEVICE_MENU_SUPERVISOR))
+    bench.seen.clear()
+    assert bench.i.run().ok
+    assert [k for k, s in bench.seen if s == "done"] == ["persist"]
 
 
 def test_a_failed_menu_step_puts_the_old_version_back(bench: Bench) -> None:

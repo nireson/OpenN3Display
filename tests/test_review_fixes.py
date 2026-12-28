@@ -162,7 +162,7 @@ def test_uninstall_does_not_mistake_its_own_command_for_a_running_session() -> N
         return adb_result("RUN=1\n" if found else "RUN=0\nMENU=0\nBUNDLE=0\nSCRATCH=0\n")
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
-    ctl.dev.stop_head_reader = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.check_persistent_root = MagicMock(return_value=(True, "ARMED"))  # type: ignore[method-assign]
     ctl.dev.uninstall_persistent_root = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]

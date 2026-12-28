@@ -23,7 +23,7 @@ from . import bundle as _bundle, package_check
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
-from .device import PERSIST_UNKNOWN, DeviceController
+from .device import DEVICE_MENU_SUPERVISOR, PERSIST_UNKNOWN, DeviceController
 from .paths import bundled_analog_dir
 
 FPV_BANDS: dict[str, list[int]] = {
@@ -43,7 +43,6 @@ STAMP_FORMAT = 1
 
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
-DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
 DVR_ROOTS = (
     "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
@@ -84,7 +83,6 @@ def analog_stamp_text(bundle_dir: Path | None = None) -> str:
     return f"format={STAMP_FORMAT}\nset={digest}\n{body}"
 
 
-HEAD_STILL_ON = "The head tracking stream on the goggles didn't stop. Restart the goggles, then try again."
 MENU_COMMIT_SCRIPT = "/data/dji/.n3_menu_commit.sh"
 # Written by the host only after the new /vendor state passed its SHA-256 and UI
 # checks. Leftover backups with this marker are finished; without it, rolled back.
@@ -392,7 +390,8 @@ class AnalogController:
         self.dev.shell(
             "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null; "
             "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
-            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start; true"
+            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
+            "/data/local/tmp/odji/head_start; true"
         )
         self.dev.shell("setprop dji.glasses_service 0")
         for _ in range(25):
@@ -469,6 +468,12 @@ class AnalogController:
     def _menu_phase(self, phase: str) -> tuple[bool, str]:
         if phase not in ("apply", "finish", "rollback") or not self._vendor_is_ro():
             return False, "Unsafe transaction phase or /vendor not read-only."
+        if phase != "finish":
+            # Both replace or delete the reader's file. A stream may have asked for its reader again since the last
+            # look; now nothing is left that would answer. At "finish" the new menu runs, and its reader may stay.
+            ended, why = self.dev.stop_head_reader()
+            if not ended:
+                return False, why
         ok, detail = False, ""
         try:
             opened, detail = self._open_vendor_window()
@@ -519,8 +524,9 @@ class AnalogController:
         if phase is None:
             return True, ""
         # Both phases delete files the reader may run from. An install gets here before _change_menu checks.
-        if not self.dev.stop_head_reader():
-            return False, HEAD_STILL_ON
+        ok, why = self.dev.stop_head_reader()
+        if not ok:
+            return False, why
         self.on_log(f"Found an interrupted /vendor menu transaction; running {phase}...")
         if not self._stage_commit_script(remove=True):
             return False, "Failed staging the menu recovery script."
@@ -582,8 +588,9 @@ class AnalogController:
         ok, msg = self.menu_preflight(remove)
         if not ok:
             return False, msg
-        if not self.dev.stop_head_reader():
-            return False, HEAD_STILL_ON
+        ok, why = self.dev.stop_head_reader()
+        if not ok:
+            return False, why
         try:
             recovered, recover_msg = self._recover_menu_transaction()
         except Exception as exc:
@@ -721,6 +728,8 @@ class AnalogController:
         if ok:
             ok, msg = self.menu_preflight()
         if ok:
+            ok, msg = self.dev.stop_head_reader()  # _change_menu asks too, but only after all the copying
+        if ok:
             ok, msg = self.undo_unfinished_install()
         if ok:
             ok, msg = _bundle.stage_bundle(self.dev)
@@ -851,8 +860,9 @@ class AnalogController:
             )
 
         # Before anything goes: the reader's marker and the scripts that would repeat its stop are deleted below.
-        if not self.dev.stop_head_reader():
-            return False, f"Nothing was removed. {HEAD_STILL_ON}"
+        reader_ended, why = self.dev.stop_head_reader()
+        if not reader_ended:
+            return False, f"Nothing was removed. {why}"
 
         removed: list[str] = []
         errors: list[str] = []

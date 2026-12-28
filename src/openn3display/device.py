@@ -42,6 +42,8 @@ DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
 DEVICE_UI_OUT = f"{DEVICE_SCRATCH}/ui.out"
 DEVICE_HEAD_RX = "/vendor/odji_n3_head_rx"
+DEVICE_MENU_STAMP = "/vendor/odji_analog.stamp"
+DEVICE_MENU_SUPERVISOR = "/data/dji/analog/n3_menu_supervisor.sh"
 HEAD_PORT = 5573
 PERSIST_DIR = "/cache/upgrade_test"
 PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
@@ -273,22 +275,29 @@ read rb rp 2>/dev/null < head_on
 '''
 # The reader holds head_rx.lock until it ends, except while it repeats an unanswered stop, and then head_on is there.
 # So the lock is only tried without head_on: the reader needs it itself at the moment it clears head_on.
+# Answers OFF, STREAM (still on), LOCK (still held) or "LOCK <why it could not be tried>": flock says nothing about a
+# lock that is held.
 _HEAD_STOP_SH = f'''cd {DEVICE_SCRATCH} 2>/dev/null || {{ echo OFF; exit 0; }}
+rm -f head_start
 {_HEAD_IS_ON_SH}head_is_off() {{
+s=STREAM; e=
 ! head_is_on || return 1
+s=LOCK
 [ -e head_rx.lock ] || return 0
-{{ flock -n 9; }} 2>/dev/null 9< head_rx.lock
+e=$( {{ {{ flock -n 9; }} 9< head_rx.lock; }} 2>&1 )
 }}
 head_is_off && {{ echo OFF; exit 0; }}
 echo 1 > head_stop
-s=ON; i=0
+i=0
 while [ $i -lt 25 ]; do
 sleep 0.2; i=$((i+1))
-head_is_off && {{ s=OFF; break; }}
+head_is_off && {{ s=OFF; e=; break; }}
 done
 rm -f head_stop
-echo $s
+echo "$s $e"
 '''
+HEAD_STILL_ON = "The head tracking stream on the goggles didn't stop. Restart the goggles, then try again."
+HEAD_NO_ANSWER = "Could not ask the goggles. Check the cable, then try again."
 
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
@@ -977,11 +986,13 @@ class DeviceController:
     def start_head_reader(self) -> Literal["ok", "no_reader", "restart"]:
         """Ask the goggles to start the head tracking reader. Harmless when it already runs.
 
-        "no_reader": the installed goggles menu has none. "restart": nothing on the goggles picked the
-        request up. Raises if the goggles can't be asked.
+        "no_reader": the installed goggles menu has none, or can't start it. "restart": nothing on the
+        goggles picked the request up. Raises if the goggles can't be asked.
         """
         r = self.shell(
-            f"[ -e {DEVICE_HEAD_RX} ] || {{ echo NO_READER; exit 0; }}; "
+            # The file alone is not enough: the app of v0.7.0 leaves it behind, and its menu never looks at head_start.
+            f"[ -e {DEVICE_HEAD_RX} ] && grep -qs '^n3_head_rx=' {DEVICE_MENU_STAMP} "
+            f"&& grep -qs head_start {DEVICE_MENU_SUPERVISOR} || {{ echo NO_READER; exit 0; }}; "
             # A stop request left by a cut connection would end the new reader at once.
             f"cd {DEVICE_SCRATCH} && rm -f head_stop && echo 1 > head_start || exit 1; "
             "i=0; while [ -e head_start ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; "
@@ -1005,34 +1016,44 @@ class DeviceController:
         except Exception:
             pass
 
-    def head_stream_on(self) -> bool:
-        """Is the goggles' orientation stream still on? False as well if the goggles don't answer."""
+    def head_stream_on(self) -> bool | None:
+        """Is the goggles' orientation stream still on? None if the goggles give no answer."""
         try:
-            r = self.shell(f"{_HEAD_IS_ON_SH}cd {DEVICE_SCRATCH} 2>/dev/null && head_is_on && echo ON; true", timeout=8.0)
+            r = self.shell(
+                f"{_HEAD_IS_ON_SH}cd {DEVICE_SCRATCH} 2>/dev/null && head_is_on && echo ON || echo OFF", timeout=8.0
+            )
         except Exception:
-            return False
-        return r.returncode == 0 and (r.stdout or "").strip() == "ON"
+            return None
+        return {"ON": True, "OFF": False}.get((r.stdout or "").strip()) if r.returncode == 0 else None
 
-    def stop_head_reader(self) -> bool:
+    def stop_head_reader(self) -> tuple[bool, str]:
         """End the head tracking reader. True only if its stream is off and the program has ended.
 
         An idle reader runs on from /vendor for up to 10 s, and deleting a running file can keep
-        /vendor from going back to read-only.
+        /vendor from going back to read-only. Also takes back a request to start it.
         """
+        state = why = ""
         try:
             r = self.shell(_HEAD_STOP_SH, timeout=15.0)
         except Exception as exc:
-            self._log(f"Could not stop the head tracking reader: {exc}")
-            return False
-        answer = (r.stdout or "").strip()
-        if r.returncode == 0 and answer == "OFF":
-            return True
-        if r.returncode == 0 and answer == "ON":
-            self._log("The head tracking reader did not stop within 5 s.")
+            why = str(exc)
         else:
-            why = (r.stderr or answer or "no answer").strip()
-            self._log(f"Could not stop the head tracking reader: {why}")
-        return False
+            state, _, why = (r.stdout or "").strip().partition(" ")
+            if r.returncode:
+                state, why = "", (r.stderr or r.stdout or "").strip()
+        if (state, why) == ("OFF", ""):
+            return True, ""
+        if state == "STREAM":
+            self._log("Head tracking: the stream on the goggles is still on after 5 s (head_on is still there).")
+            return False, HEAD_STILL_ON
+        if state == "LOCK" and not why:
+            self._log("Head tracking: the stream is off, but after 5 s a reader still runs (it holds head_rx.lock).")
+            return False, HEAD_STILL_ON
+        if state == "LOCK":
+            self._log(f"Head tracking: the stream is off, but head_rx.lock on the goggles could not be tested: {why}")
+        else:
+            self._log(f"Could not stop the head tracking reader: {f'{state} {why}'.strip() or 'no answer'}")
+        return False, HEAD_NO_ANSWER
 
     def _stop_video0_receiver(self) -> bool:
         """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL).

@@ -212,6 +212,7 @@ def test_menu_phase_retries_ro_and_fails_closed():
 
     ctl = AnalogController(StreamConfig())
     ctl.dev = MagicMock()
+    ctl.dev.stop_head_reader.return_value = (True, "")
     ctl._open_vendor_window = MagicMock(return_value=(True, ""))
     ctl._close_vendor_window = MagicMock(return_value=True)
     ctl._vendor_is_ro = MagicMock(return_value=True)

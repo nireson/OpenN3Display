@@ -360,7 +360,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
             _adb_result(""),  # rm -rf /data/dji/analog ...
         ]
     )
-    ctl.dev.stop_head_reader = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.check_persistent_root = MagicMock(return_value=(True, "ARMED"))  # type: ignore[method-assign]
     ctl.remove_native_menu = MagicMock(return_value=(True, "Menu removed"))  # type: ignore[method-assign]
     ctl.dev.uninstall_persistent_root = MagicMock(return_value=(True, "Persist removed"))  # type: ignore[method-assign]
@@ -403,7 +403,7 @@ def test_uninstall_everything_aborts_if_active_analog_fails_to_stop() -> None:
         return subprocess.CompletedProcess(["adb"], 0, "ACTIVE\n", "")
 
     ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
-    ctl.dev.stop_head_reader = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.check_persistent_root = MagicMock(return_value=(True, "ARMED"))  # type: ignore[method-assign]
     ctl.stop_analog = MagicMock(return_value=(False, "still locked"))  # type: ignore[method-assign]
     ctl.remove_native_menu = MagicMock(return_value=(True, "ok"))  # type: ignore[method-assign]
@@ -436,7 +436,7 @@ def test_uninstall_everything_handles_legacy_partial_installs() -> None:
         return subprocess.CompletedProcess(["adb"], 0, "", "")
 
     ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
-    ctl.dev.stop_head_reader = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.check_persistent_root = MagicMock(return_value=(False, "NOT INSTALLED"))  # type: ignore[method-assign]
     ctl.remove_native_menu = MagicMock(return_value=(True, "Removed menu"))  # type: ignore[method-assign]
     ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]

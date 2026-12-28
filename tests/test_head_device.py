@@ -6,6 +6,7 @@ on goggles."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,18 +14,23 @@ from typing import Any
 import pytest
 
 from fake_goggles import FakeGoggles
-from openn3display.analog import MENU_VERIFIED_MARK, AnalogController
-from openn3display.device import AdbTimeout, DeviceController
+from openn3display.analog import DEVICE_MENU_SUPERVISOR, MENU_VERIFIED_MARK, VENDOR_STAMP_NAME, AnalogController
+from openn3display.device import HEAD_PORT, AdbTimeout, DeviceController
+from test_bundle import put_current_menu
 
 RUN = "/data/local/tmp/odji"
 THIS_BOOT, EARLIER_BOOT = "boot-1", "boot-0"
 STUCK = "The head tracking stream on the goggles didn't stop. Restart the goggles, then try again."
+NO_ANSWER = "Could not ask the goggles. Check the cable, then try again."
+OFF = (True, "")
 
-# $GOGGLES/lock_held: the reader still runs. Each sleep takes no time, is counted, and lets the reader do its part.
+# $GOGGLES/lock_held: the reader still runs. $GOGGLES/lock_error: what flock complains about. Each sleep takes no
+# time, is counted, and lets the reader do its part.
 _STAND_INS = """
 flock() {{
     [ "$*" = "-n 9" ] && (true <&9) 2>/dev/null || {{ echo "$*" >> "$GOGGLES/bad_flock"; return 1; }}
     ! grep -qs "^{boot} " head_on || echo early >> "$GOGGLES/bad_flock"
+    ! cat "$GOGGLES/lock_error" >&2 2>/dev/null || return 1
     [ ! -e "$GOGGLES/lock_held" ]
 }}
 sleep() {{
@@ -62,7 +68,12 @@ def put(goggles: FakeGoggles, name: str, text: str = "") -> Path:
 
 
 def install_reader(goggles: FakeGoggles) -> None:
+    """The reader's file, and what shows that this menu uses it."""
     goggles.path("/vendor/odji_n3_head_rx").write_bytes(b"")
+    goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_bytes(b"format=1\nmod_n3_menu.so=0\nn3_head_rx=0\n")
+    script = goggles.path(DEVICE_MENU_SUPERVISOR)
+    script.parent.mkdir(exist_ok=True)
+    script.write_bytes(b'[ -f "$RUN_DIR/head_start" ]\n')
 
 
 def reader_runs(goggles: FakeGoggles, *, streams: bool = True) -> None:
@@ -87,6 +98,26 @@ def count_calls(goggles: FakeGoggles) -> list[str]:
 # ------------------------------------------------------------------ start
 
 def test_without_the_reader_file_nothing_is_asked_for(dev: DeviceController, goggles: FakeGoggles) -> None:
+    before = files(goggles)
+    assert dev.start_head_reader() == "no_reader"
+    assert files(goggles) == before and naps(goggles) == 0
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    (f"/vendor/{VENDOR_STAMP_NAME}", b"format=1\nmod_n3_menu.so=0\n"),
+    (f"/vendor/{VENDOR_STAMP_NAME}", None),
+    (DEVICE_MENU_SUPERVISOR, b"echo v0.7.0\n"),
+    (DEVICE_MENU_SUPERVISOR, None),
+])
+def test_a_menu_that_never_looks_for_the_request_has_no_reader(
+    dev: DeviceController, goggles: FakeGoggles, path: str, text: bytes | None
+) -> None:
+    """The app of v0.7.0 leaves odji_n3_head_rx behind when it removes or changes the menu."""
+    install_reader(goggles)
+    if text is None:
+        goggles.path(path).unlink()
+    else:
+        goggles.path(path).write_bytes(text)
     before = files(goggles)
     assert dev.start_head_reader() == "no_reader"
     assert files(goggles) == before and naps(goggles) == 0
@@ -174,7 +205,7 @@ def test_without_a_reader_the_stop_changes_nothing_and_does_not_wait(
         put(goggles, name, text)
     before, sent = files(goggles), count_calls(goggles)
     during_wait(goggles, ":")
-    assert dev.stop_head_reader() is True
+    assert dev.stop_head_reader() == OFF
     assert files(goggles) == before
     assert naps(goggles) == 0 and len(sent) == 1
     assert not (goggles.root / "bad_flock").exists()
@@ -182,7 +213,7 @@ def test_without_a_reader_the_stop_changes_nothing_and_does_not_wait(
 
 def test_goggles_without_our_folder_count_as_off(dev: DeviceController, goggles: FakeGoggles) -> None:
     goggles.path(RUN).rmdir()
-    assert dev.stop_head_reader() is True
+    assert dev.stop_head_reader() == OFF
     assert dev.head_stream_on() is False
     assert not goggles.path(RUN).exists()
 
@@ -192,7 +223,7 @@ def test_a_stop_waits_for_the_stream_and_for_the_program(dev: DeviceController, 
     during_wait(goggles, '[ ! -e head_stop ] || [ "$n" -lt 3 ] || rm -f head_on\n'
                          '    [ "$n" -lt 6 ] || rm -f "$GOGGLES/lock_held"')
     sent = count_calls(goggles)
-    assert dev.stop_head_reader() is True
+    assert dev.stop_head_reader() == OFF
     assert naps(goggles) == 6 and len(sent) == 1
     assert not goggles.path(f"{RUN}/head_stop").exists()
     # The reader must be able to take the lock at the moment it clears head_on.
@@ -206,23 +237,43 @@ def test_an_idle_reader_is_ended_too(dev: DeviceController, goggles: FakeGoggles
     if marker:
         put(goggles, "head_on", marker)
     during_wait(goggles, '[ ! -e head_stop ] || rm -f "$GOGGLES/lock_held"')
-    assert dev.stop_head_reader() is True
+    assert dev.stop_head_reader() == OFF
     assert naps(goggles) == 1
 
 
-@pytest.mark.parametrize("ends", ["rm -f head_on", 'rm -f "$GOGGLES/lock_held"'])
-def test_half_a_stop_is_not_off(ctl: AnalogController, goggles: FakeGoggles, ends: str) -> None:
+def test_a_stop_takes_a_waiting_request_back(dev: DeviceController, goggles: FakeGoggles) -> None:
+    """Picked up a moment later, it would start the next reader."""
+    request = put(goggles, "head_start", "1\n")
+    assert dev.stop_head_reader() == OFF
+    assert not request.exists()
+
+
+@pytest.mark.parametrize(("ends", "names"), [
+    ("rm -f head_on", "head_rx.lock"),
+    ('rm -f "$GOGGLES/lock_held"', "head_on"),
+])
+def test_half_a_stop_is_not_off(ctl: AnalogController, goggles: FakeGoggles, ends: str, names: str) -> None:
     said: list[str] = []
     ctl.dev.on_log = said.append
     reader_runs(goggles)
     during_wait(goggles, ends)
-    assert ctl.dev.stop_head_reader() is False
+    assert ctl.dev.stop_head_reader() == (False, STUCK)
     assert (goggles.root / "naps").read_text().split() == ["0.2"] * 25
     assert not goggles.path(f"{RUN}/head_stop").exists()
-    assert len(said) == 1
+    assert len(said) == 1 and names in said[0]  # the half that is missing
 
 
-@pytest.mark.parametrize("answer", ["", "HEAD", "OFF\nON", AdbTimeout("adb", 15.0), 1])
+def test_a_lock_that_cannot_be_tested_is_named_in_the_log(ctl: AnalogController, goggles: FakeGoggles) -> None:
+    """The lock file stays for good. Without its reason, this would look like a reader that never ends."""
+    said: list[str] = []
+    ctl.dev.on_log = said.append
+    put(goggles, "head_rx.lock")
+    (goggles.root / "lock_error").write_bytes(b"flock: No locks available\n")
+    assert ctl.dev.stop_head_reader() == (False, NO_ANSWER)
+    assert len(said) == 1 and "head_rx.lock" in said[0] and "flock: No locks available" in said[0]
+
+
+@pytest.mark.parametrize("answer", ["", "HEAD", "OFF\nON", "OFF then more", AdbTimeout("adb", 15.0), 1])
 def test_no_clear_answer_is_not_off(
     dev: DeviceController, monkeypatch: pytest.MonkeyPatch, answer: str | int | Exception
 ) -> None:
@@ -236,9 +287,9 @@ def test_no_clear_answer_is_not_off(
 
     monkeypatch.setattr(dev, "shell", shell)
     dev.on_log = said.append
-    assert dev.stop_head_reader() is False
+    assert dev.stop_head_reader() == (False, NO_ANSWER)
     assert len(said) == 1
-    assert dev.head_stream_on() is False  # nobody knows: no advice to restart the goggles
+    assert dev.head_stream_on() is None  # nobody knows: neither on nor off
 
 
 # ------------------------------------------------------------------ menu change and uninstall
@@ -273,7 +324,7 @@ def test_uninstall_removes_nothing_when_the_reader_does_not_stop(
     ready: AnalogController, goggles: FakeGoggles
 ) -> None:
     reader_runs(goggles)
-    goggles.path("/data/dji/analog").mkdir()
+    goggles.path("/data/dji/analog").mkdir(exist_ok=True)
     goggles.path("/data/dji/on_boot.sh").write_bytes(b"#\n")
     before, sent = files(goggles), count_calls(goggles)
     assert ready.uninstall_everything() == (False, f"Nothing was removed. {STUCK}")
@@ -374,3 +425,118 @@ def test_without_a_cut_off_menu_change_the_reader_is_left_alone(
     before = files(goggles)
     assert ready.undo_unfinished_install() == (True, "")
     assert files(goggles) == before and naps(goggles) == 0
+
+
+# ------------------------------------------------------------------ a reader that starts during the change
+
+@pytest.fixture
+def change(ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """_change_menu up to the point where only /vendor and the UI are stand-ins. Lists what happened, in order."""
+    steps: list[str] = []
+
+    def opened() -> tuple[bool, str]:
+        steps.append("open with a reader" if (goggles.root / "lock_held").exists() else "open")
+        return True, ""
+
+    def commit(cmd: str, timeout: float = 45.0) -> tuple[int, str]:
+        steps.append(cmd.split()[-1])
+        if steps[-1] == "apply":
+            put_current_menu(goggles)
+        return 0, ""
+
+    monkeypatch.setattr(ready, "_vendor_is_ro", lambda: True)
+    monkeypatch.setattr(ready, "_open_vendor_window", opened)
+    monkeypatch.setattr(ready, "_close_vendor_window", lambda: True)
+    monkeypatch.setattr(ready, "_stop_glasses_clean", lambda: steps.append("stop UI"))
+    monkeypatch.setattr(ready.dev, "run_in_dji_services", commit)
+    monkeypatch.setattr(ready.dev, "find_mapped_pids", lambda _p: (True, [], ""))
+    monkeypatch.setattr(ready.dev, "restore_stock_ui", lambda: steps.append("stock UI") or (True, ""))
+    # Git Bash puts a star before the name.
+    goggles.tools = "sha256sum() { command sha256sum \"$@\" | sed 's/ [*]/  /'; }\n" + goggles.tools
+    return steps
+
+
+def test_a_reader_started_after_the_change_ends_before_the_way_back(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch, change: list[str]
+) -> None:
+    """A stream asks for its reader again every second, and the new menu's helper answers that."""
+    def menu_fails() -> None:
+        reader_runs(goggles)
+        during_wait(goggles, '[ ! -e head_stop ] || rm -f head_on "$GOGGLES/lock_held"')
+        change.append("new UI")
+        raise RuntimeError("More than one menu UI instance")
+
+    monkeypatch.setattr(ready, "_start_single_menu_ui", menu_fails)
+    assert ready._change_menu(False) == (False, "More than one menu UI instance")
+    assert change == ["stop UI", "open", "apply", "new UI", "stop UI", "open", "rollback", "stock UI"]
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_vendor_stays_closed_for_a_reader_started_after_the_first_check(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch, change: list[str], remove: bool
+) -> None:
+    monkeypatch.setattr(ready, "_stop_glasses_clean", lambda: reader_runs(goggles))
+    assert ready._change_menu(remove) == (False, STUCK)
+    assert change == ["stock UI"]
+
+
+def test_the_way_back_waits_for_a_reader_that_does_not_stop(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch, change: list[str]
+) -> None:
+    def menu_fails() -> None:
+        reader_runs(goggles)
+        raise RuntimeError("no menu")
+
+    monkeypatch.setattr(ready, "_start_single_menu_ui", menu_fails)
+    ok, msg = ready._change_menu(False)
+    assert not ok and "will be retried before the next menu change" in msg and STUCK in msg
+    assert change == ["stop UI", "open", "apply", "stop UI", "stock UI"]
+
+
+def test_tidying_up_leaves_the_new_reader_alone(
+    ready: AnalogController, goggles: FakeGoggles, change: list[str]
+) -> None:
+    reader_runs(goggles)
+    before = files(goggles)
+    assert ready._menu_phase("finish") == (True, "")
+    assert change == ["open with a reader", "finish"]
+    assert files(goggles) == before and naps(goggles) == 0
+
+
+def test_a_request_goes_with_the_other_request_files(
+    ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ready.dev, "run_in_dji_services", lambda _c, timeout=45.0: (0, ""))
+    goggles.tools += "pkill() { :; }\nsetprop() { :; }\ngetprop() { echo stopped; }\ngrep() { echo 0; }\n"
+    left = [put(goggles, name, "1\n") for name in ("glasses_start", "glasses_stop", "head_start")]
+    ready._stop_glasses_clean()
+    assert not any(path.exists() for path in left)
+
+
+def test_an_install_looks_for_a_stuck_reader_before_it_copies(
+    ready: AnalogController, goggles: FakeGoggles
+) -> None:
+    reader_runs(goggles)
+    before = files(goggles)
+    assert ready.install_native_menu() == (False, STUCK)
+    assert goggles.pushed == [] and files(goggles) == before
+
+
+# ------------------------------------------------------------------ what the program says to DJI
+
+def test_the_program_talks_to_the_right_places() -> None:
+    """test_head_rx.py builds it with an address and a script of its own, so the real ones are checked here."""
+    src = (Path(__file__).resolve().parents[1] / "device/analog-sdr/n3_head_rx.c").read_text(encoding="utf-8")
+    assert dict(re.findall(r"^#ifndef (\w+)\n#define \1 (.+)\n#endif$", src, re.M)) == {
+        "HEAD_DIR": f'"{RUN}"',
+        "HEAD_CTRL": '"/system/bin/dji_mb_ctrl"',
+        "HEAD_BUS": '"/duss/mb/0x1e03"',
+        "HEAD_PORT": str(HEAD_PORT),
+    }
+    argv = re.search(r"argv\[\] = \{(.*?)\};", src, re.S)
+    assert argv and " ".join(argv[1].split()) == (
+        '"dji_mb_ctrl", "-S", "test", "-R", "diag", "-g", "25", "-t", "2", "-s", "0x15", "-c", "0x31", '
+        "(char *)payload, NULL"
+    )
+    assert dict(re.findall(r'^#define (CMD_ST\w+) "(\d+)"$', src, re.M)) == {
+        "CMD_START": "0100000000", "CMD_STOP": "0000000000"}

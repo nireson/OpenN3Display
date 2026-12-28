@@ -235,7 +235,7 @@ class Installed:
     interrupted: bool = False  # an earlier install or update was cut off
     hook_current: bool = True  # the boot hook is the one this app writes
     detail: tuple[str, ...] = field(default=())
-    head_reader: bool = False  # the menu's files include the one that head tracking needs
+    head_reader: bool = False  # this menu comes with the file that head tracking needs
 
     @property
     def newer(self) -> bool:
@@ -308,5 +308,6 @@ def classify(out: str, menu_files: dict[str, str], stamp: str) -> Installed:
     hook_current = hook == hashlib.sha256(BOOT_HOOK_TEXT.encode("ascii")).hexdigest()
     return Installed(
         data, menu, info[1] if info else "", "CUT=1" in out, hook_current or menu == "none", (*bad, *menu_bad),
-        head_reader=menu_files["n3_head_rx"] in vendor,
+        # The app of v0.7.0 doesn't know the file and leaves it behind, so the menu's own list must name it too.
+        head_reader=menu_files["n3_head_rx"] in vendor and "n3_head_rx" in stamped,
     )

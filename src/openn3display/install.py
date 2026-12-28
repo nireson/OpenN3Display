@@ -155,6 +155,9 @@ class Installer:
             return Outcome(True, "Already up to date.")
         try:
             ok, msg = self.preflight()
+            if ok and any(step.key == "switch" for step in todo):
+                # The switch would refuse a stuck head tracking stream too, but only after all the copying.
+                ok, msg = self.dev.stop_head_reader()
         except Exception as exc:
             ok, msg = False, str(exc)
         if not ok:
