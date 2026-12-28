@@ -120,12 +120,13 @@ static int marker_is_mine(void)
     return n < 0 || ((size_t)n == strlen(g_mine) && memcmp(b, g_mine, (size_t)n) == 0);
 }
 
-/* Renamed into place: the supervisor's loop reads it at any moment. */
+/* Renamed into place: the supervisor's loop reads it at any moment. On the disk first: after a power cut an empty
+ * head_on would count as this boot's for good. */
 static int marker_write(void)
 {
     size_t len = strlen(g_mine);
     int fd = open(FILE_ON ".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    int ok = fd >= 0 && write(fd, g_mine, len) == (ssize_t)len;
+    int ok = fd >= 0 && write(fd, g_mine, len) == (ssize_t)len && fsync(fd) == 0;
     if (fd >= 0 && close(fd) < 0) ok = 0;
     if (ok && rename(FILE_ON ".new", FILE_ON) == 0) return 0;
     say("ERROR: could not write head_on: %s", strerror(errno));
@@ -210,6 +211,7 @@ struct rx {
     int busy;                     /* the PC was told that the address is taken */
     int quit;
     unsigned long good, bad;      /* messages since the last start */
+    unsigned long unsent;         /* poses among them that found the socket to the PC still full */
 };
 
 /* 1 when nothing waits any more. A broken connection is noticed in pc_read. */
@@ -239,11 +241,14 @@ static void pc_status(struct rx *r, int status)
 
 static void pc_pose(struct rx *r, const struct head_pose *p)
 {
-    if (r->pc < 0 || !pc_flush(r)) return;
-    head_record(r->out, HEAD_KIND_POSE, p->seq, p->us, p->q);
-    r->out_left = HEAD_RECORD_LEN;
-    pc_flush(r);
-    if (r->out_left == HEAD_RECORD_LEN) r->out_left = 0; /* not begun: the next pose is newer */
+    if (r->pc < 0) return;
+    if (pc_flush(r)) {
+        head_record(r->out, HEAD_KIND_POSE, p->seq, p->us, p->q);
+        r->out_left = HEAD_RECORD_LEN;
+        if (pc_flush(r) || r->out_left < HEAD_RECORD_LEN) return;
+        r->out_left = 0; /* not begun: the next pose is newer */
+    }
+    if (errno == EAGAIN) r->unsent++; /* else the PC has gone */
 }
 
 static void pc_close(struct rx *r, const char *why)
@@ -364,7 +369,7 @@ static void start_stream(struct rx *r, int64_t now)
         return;
     }
     r->owed = 1;
-    r->good = r->bad = 0;
+    r->good = r->bad = r->unsent = 0;
     if (cmd_begin(&r->cmd, CMD_START) < 0) head_ctl_done(&r->ctl, now, HEAD_START, 0);
 }
 
@@ -383,7 +388,7 @@ static void command_finished(struct rx *r, int64_t now, int rc)
     if (r->act == HEAD_START) {
         say("start: exit %d", rc);
     } else {
-        say("stop: exit %d, %lu messages, %lu ignored", rc, r->good, r->bad);
+        say("stop: exit %d, %lu messages, %lu ignored, %lu not passed on", rc, r->good, r->bad, r->unsent);
         if (rc == 0) {
             r->owed = 0;
             marker_remove();
@@ -450,7 +455,7 @@ static int serve(void)
         if (act == HEAD_STOP) stop_stream(&r, now);
         if (act == HEAD_EXIT || (r.quit && !r.ctl.stop_owed && r.ctl.cmd == HEAD_NONE)) break;
     }
-    if (asked) unlink(FILE_STOP);
+    if (asked && !r.owed) unlink(FILE_STOP); /* else the parent still needs it: it brings its first try forward */
     say(r.owed ? "no answer to the stop" : "done");
     return r.owed ? EXIT_GAVE_UP : 0;
 }
@@ -488,8 +493,8 @@ static int still_ours(int held)
     return held ? access(FILE_ON, F_OK) == 0 || errno != ENOENT : marker_is_mine();
 }
 
-/* Without the lock, or with it (held) when head_on could not be written and names somebody else. Ends when a stop
- * was answered or head_on is no longer ours. */
+/* Without the lock, or with it (held) for as long as head_on cannot be written and names somebody else. Ends when a
+ * stop was answered or head_on is no longer ours. */
 static void stop_until_answered(int lock, int fails, int held)
 {
     struct stat seen;
@@ -499,6 +504,10 @@ static void stop_until_answered(int lock, int fails, int held)
             for (int64_t until = now_ms() + head_stop_wait(fails);
                  now_ms() < until && still_ours(held) && !asked_to_stop(&seen);) usleep(200000);
         if (!still_ours(held)) return;
+        if (held && fails && marker_write() == 0) { /* there is room again: go on as normal */
+            held = 0;
+            flock(lock, LOCK_UN);
+        }
         if (send_stop() == 0) break;
     }
     /* No lock: a new reader is there and takes head_on over. */

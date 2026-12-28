@@ -32,14 +32,27 @@ RECORD = struct.Struct("<4sHHII4f")
 QUAT = (0.5, -0.5, 0.5, -0.5)
 
 # Stands in for dji_mb_ctrl: notes its last argument, exits with the code in ctrl.rc. ctrl.slow holds it up before
-# that, ctrl.hang for good (exec: killing it leaves no sleep behind).
+# that, ctrl.hang for good (exec: killing it leaves no sleep behind). Any other call than DJI's goes to ctrl.bad.
 CTRL = """#!/bin/sh
 cd "{folder}" || exit 9
 for last; do :; done
+[ "$*" = "-S test -R diag -g 25 -t 2 -s 0x15 -c 0x31 $last" ] || echo "$*" >>ctrl.bad
 [ ! -f ctrl.slow ] || sleep 1
 echo "$last" >>ctrl.log
 [ ! -f ctrl.hang ] || exec sleep 60
 exit "$(cat ctrl.rc)"
+"""
+
+# Built into the program: fsync fails while the file fsync.bad is there.
+FSYNC = """#include <errno.h>
+#include <unistd.h>
+static inline int test_fsync(int fd)
+{
+    if (access(HEAD_DIR "/fsync.bad", F_OK) != 0) return fsync(fd);
+    errno = ENOSPC;
+    return -1;
+}
+#define fsync test_fsync
 """
 
 
@@ -131,12 +144,14 @@ class Reader:
         ctrl = folder / "ctrl.sh"
         ctrl.write_text(CTRL.format(folder=self.dir))
         ctrl.chmod(0o755)
+        (folder / "fsync.h").write_text(FSYNC)
         self.answer(0)
         gcc = shutil.which("gcc") or shutil.which("cc")
         if not gcc:
             pytest.skip("Host C compiler unavailable")
         subprocess.run(
-            [gcc, "-std=gnu11", "-O2", "-Wall", "-Wextra", *os.environ.get("N3_TEST_CFLAGS", "").split(),
+            [gcc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-D_GNU_SOURCE=", "-include", str(folder / "fsync.h"),
+             *os.environ.get("N3_TEST_CFLAGS", "").split(),
              f'-DHEAD_DIR="{self.dir}"', f'-DHEAD_CTRL="{ctrl}"', f'-DHEAD_BUS="{self.bus}"', f"-DHEAD_PORT={self.port}",
              str(SOURCE), "-o", str(self.exe)],
             check=True, timeout=120)
@@ -250,6 +265,8 @@ def rx(tmp_path: Path) -> Iterator[Reader]:
         yield reader
     finally:
         reader.clean_up()
+    bad = reader.dir / "ctrl.bad"
+    assert not bad.exists(), bad.read_text()
 
 
 def test_poses_arrive_and_the_stream_stops_when_the_pc_leaves(rx: Reader) -> None:
@@ -446,6 +463,23 @@ def test_head_stop_ends_the_pause_between_two_stops(rx: Reader) -> None:
     assert not rx.stop_file.exists()
 
 
+def test_head_stop_brings_the_parents_stop_forward(rx: Reader) -> None:
+    """The worker ends without an answer. head_stop stays for the parent, which would else wait 10 s."""
+    parent = rx.run()
+    rx.connect()
+    rx.wait_sent([START], 5)
+    wait_for(lambda: "start: exit 0" in rx.log(), 2, "the answer to the start")
+    rx.answer(1)
+    rx.stop_file.touch()
+    rx.wait_sent([START] + [STOP] * 4, 6)  # three from the worker within 3 s, then one from the parent
+    assert parent.poll() is None and rx.stop_file.exists()
+    rx.answer(0)
+    rx.stop_file.unlink()
+    rx.stop_file.touch()
+    assert parent.wait(2) == 0
+    assert not rx.on.exists() and not rx.stop_file.exists()
+
+
 def test_one_head_stop_file_causes_one_early_stop(rx: Reader) -> None:
     _reader_that_cannot_stop(rx)
     rx.stop_file.touch()
@@ -517,11 +551,15 @@ def test_head_stop_ends_the_pause_of_stop_mode_too(rx: Reader) -> None:
     assert rx.sent() == [STOP] * 4 and not rx.on.exists() and not rx.stop_file.exists()
 
 
-def test_stop_mode_goes_on_when_head_on_cannot_be_written(rx: Reader) -> None:
+@pytest.mark.parametrize("fails", ["open", "fsync"])
+def test_stop_mode_goes_on_when_head_on_cannot_be_written(rx: Reader, fails: str) -> None:
     """As with a full /data. The marker still names the reader that is gone, so the lock keeps others out."""
     marker = f"{rx.boot} 1\n"
     rx.on.write_text(marker)
-    (rx.dir / "head_on.new").mkdir()
+    if fails == "open":
+        (rx.dir / "head_on.new").mkdir()
+    else:
+        (rx.dir / "fsync.bad").touch()  # not safe on the disk: it could be empty after a power cut
     rx.answer(1)
     p = rx.run("--stop")
     rx.wait_sent([STOP] * 2, 4)
@@ -530,6 +568,23 @@ def test_stop_mode_goes_on_when_head_on_cannot_be_written(rx: Reader) -> None:
     rx.answer(0)
     assert p.wait(12) == 0
     assert rx.sent()[-1] == STOP and not rx.on.exists()
+
+
+def test_stop_mode_goes_on_as_normal_once_head_on_can_be_written(rx: Reader) -> None:
+    rx.on.write_text(f"{rx.boot} 1\n")
+    (rx.dir / "fsync.bad").touch()
+    rx.answer(1)
+    old = rx.run("--stop")
+    rx.wait_sent([STOP], 2)
+    (rx.dir / "fsync.bad").unlink()
+    wait_for(lambda: rx.on.read_text() == f"{rx.boot} {old.pid}\n", 3, "its own number in head_on")
+    rx.wait_sent([STOP] * 3, 3)
+    rx.answer(0)
+    new = rx.run()  # the lock is free: a new reader takes over
+    assert old.wait(3) == 0
+    rx.wait_sent([STOP] * 4, 2)
+    wait_for(lambda: not rx.on.exists(), 2, "head_on gone")
+    assert new.poll() is None
 
 
 def test_stop_mode_without_a_marker_sends_nothing(rx: Reader) -> None:
@@ -559,6 +614,11 @@ def test_a_pc_that_does_not_read_gets_new_poses_not_old_ones(rx: Reader) -> None
     assert counters == sorted(set(counters))
     assert len([c for c in counters if c < newest]) < 1000  # what waited in the two sockets, not all of it
     assert counters[-1] > newest + 100 - 50
+    pc.close()
+    rx.wait_sent([START, STOP], 2)
+    wait_for(lambda: "stop: exit 0" in rx.log(), 2, "the stop in the log")
+    total = newest + 100
+    assert f"stop: exit 0, {total} messages, 0 ignored, {total - len(got)} not passed on\n" in rx.log()
 
 
 def test_the_log_has_no_line_for_a_pose(rx: Reader) -> None:
