@@ -139,7 +139,7 @@ class Rig:
         self.prepare: Callable[[], str] = lambda: "ok"
         self.asked = 0
         self.cfg = StreamConfig(transport_mode="usb-adb", head_port=self.opentrack.getsockname()[1])
-        monkeypatch.setattr(head_tracker, "HEAD_PORT", self.reader.getsockname()[1])
+        monkeypatch.setattr(head_tracker, "HEAD_USB_PORT", self.reader.getsockname()[1])
         monkeypatch.setattr(head_tracker, "RETRY_SEC", 0.05)
         self.tracker: HeadTracker | None = None
 
@@ -567,7 +567,7 @@ def test_stop_is_quick_while_connecting(rig: Rig, monkeypatch: pytest.MonkeyPatc
             s.setblocking(False)
             s.connect_ex(full.getsockname())
         time.sleep(0.1)
-        monkeypatch.setattr(head_tracker, "HEAD_PORT", full.getsockname()[1])
+        monkeypatch.setattr(head_tracker, "HEAD_USB_PORT", full.getsockname()[1])
         tracker = rig.start()
         until(lambda: rig.asked == 1)
         time.sleep(0.2)
@@ -700,7 +700,18 @@ def test_the_goggles_have_time_to_say_why() -> None:
     assert head_tracker.QUIET_SEC * 1000 > (2 * tries - 1) * (retry + cmd) + retry
 
 
-def test_the_video_port_is_never_taken_for_the_reader() -> None:
+@pytest.mark.parametrize("port", [head_tracker.HEAD_PORT, head_tracker.HEAD_USB_PORT])
+def test_the_video_port_is_never_taken_for_the_reader(port: int) -> None:
     """The receiver takes the newest connection, so the tracker would push the picture out."""
-    with pytest.raises(ValueError, match=str(head_tracker.HEAD_PORT)):
-        HeadTracker(StreamConfig(port=head_tracker.HEAD_PORT), lambda: "ok", print, lambda *_: None)
+    with pytest.raises(ValueError, match=str(port)):
+        HeadTracker(StreamConfig(port=port), lambda: "ok", print, lambda *_: None)
+
+
+def test_adb_never_takes_the_forwarded_port_for_an_emulator() -> None:
+    """adb connects to every odd port from 5555 to 5585 on the PC by itself. The reader takes each connection for a
+    new PC and drops ours: with 5573 there, a third of the poses were lost (seen on the goggles)."""
+    usb, fast = (HeadTracker(StreamConfig(transport_mode=mode), lambda: "ok", print, lambda *_: None)._goggles
+                 for mode in ("usb-adb", "rndis-tcp"))
+    assert usb == ("127.0.0.1", head_tracker.HEAD_USB_PORT)
+    assert fast == (StreamConfig().host, head_tracker.HEAD_PORT)
+    assert not 5554 <= head_tracker.HEAD_USB_PORT <= 5585

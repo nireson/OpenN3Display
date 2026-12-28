@@ -18,7 +18,7 @@ import pytest
 from fake_app import headless_app
 from openn3display import app as app_mod, cli, head_tracker
 from openn3display.config import StreamConfig
-from openn3display.device import HEAD_PORT, DeviceController
+from openn3display.device import HEAD_PORT, HEAD_USB_PORT, DeviceController
 from openn3display.flow import Live
 from openn3display.head_tracker import prepare_reader
 from openn3display.hotkey import VK_HOME
@@ -119,7 +119,7 @@ def test_the_dji_screen_comes_back_when_head_tracking_cannot_stop() -> None:
         s.tracker.stop.side_effect = s.dev.cancel_head_start.side_effect = RuntimeError("stuck")
         s.begin()
         s.end()
-        assert s.calls[-3:] == ["shortcut back", f"forward {HEAD_PORT} removed", "dji screen"]
+        assert s.calls[-3:] == ["shortcut back", f"forward {HEAD_USB_PORT} removed", "dji screen"]
 
 
 def test_off_means_no_command_to_the_goggles() -> None:
@@ -144,9 +144,9 @@ def test_plug_and_play_forwards_its_own_port_and_removes_it() -> None:
     with stream(transport_mode="usb-adb") as s:
         s.begin()
         assert s.tracker.args[1]() == "ok"
-        s.dev.setup_usb_forward.assert_called_once_with(HEAD_PORT, HEAD_PORT)
+        s.dev.setup_usb_forward.assert_called_once_with(HEAD_USB_PORT, HEAD_PORT)
         s.end()
-        assert s.calls[-3:] == ["cancel request", f"forward {HEAD_PORT} removed", "dji screen"]
+        assert s.calls[-3:] == ["cancel request", f"forward {HEAD_USB_PORT} removed", "dji screen"]
 
 
 def test_a_stop_during_the_start_leaves_no_request() -> None:
@@ -185,7 +185,7 @@ def test_a_stop_while_the_port_is_forwarded_takes_it_back() -> None:
     dev.start_head_reader.return_value = "ok"
     dev.setup_usb_forward.side_effect = lambda *_p: stopped.append(1) or (True, "")
     prepare_reader(dev, lambda: bool(stopped))
-    dev.remove_usb_forward.assert_called_once_with(HEAD_PORT)
+    dev.remove_usb_forward.assert_called_once_with(HEAD_USB_PORT)
 
 
 def test_a_stop_while_forwarding_takes_too_long_takes_it_back() -> None:
@@ -201,7 +201,7 @@ def test_a_stop_while_forwarding_takes_too_long_takes_it_back() -> None:
     dev.setup_usb_forward.side_effect = hangs
     with pytest.raises(subprocess.TimeoutExpired):
         prepare_reader(dev, lambda: bool(stopped))
-    dev.remove_usb_forward.assert_called_once_with(HEAD_PORT)
+    dev.remove_usb_forward.assert_called_once_with(HEAD_USB_PORT)
 
 
 @pytest.mark.parametrize("cut", ["tracker", "request", "forward"])
@@ -252,7 +252,7 @@ def test_forwarding_again_and_again_does_not_fill_the_log() -> None:
     log: list[str] = []
     dev = DeviceController(StreamConfig(), on_log=log.append)
     with patch.object(dev, "adb", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
-        assert dev.setup_usb_forward(HEAD_PORT, HEAD_PORT)[0]
+        assert dev.setup_usb_forward(HEAD_USB_PORT, HEAD_PORT)[0]
     assert log == []
 
 

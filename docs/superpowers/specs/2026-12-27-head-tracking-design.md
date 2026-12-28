@@ -143,7 +143,8 @@ Taken from `Fotograf38/OpenN3Display`, branch `feat/headtracking` (GPL-3.0-or-la
 the OpenTrack sender, recentre, states, settings, switch, shortcut and CLI options. Pinned commit: `c9acc0edc6011c17097af82c0b57f9943d810251`.
 It starts from 2026-12-22, so the parts are carried over by hand, with the author named in the commit, changelog and references. Changed or left out:
 
-- **Source:** a TCP client for port 5573 replaces the flight-log reader. "Plug and play" uses `adb forward`, as for 5572.
+- **Source:** a TCP client for port 5573 replaces the flight-log reader. "Plug and play" uses `adb forward`, as for 5572,
+  but from port 15573 on the PC: adb looks for emulators on the odd ports from 5555 to 5585 and would push our connection out (measured).
 - **No smoothing.** Each pose goes to OpenTrack as it arrives. The replay code and its setting are left out.
 - **Quaternion to angles** on the PC. Every angle is shown as it is, also near straight up and down. The planned rule that held yaw and roll
   above 80 degrees is out: measured on the whole recording, the rule itself made jumps of up to 138 degrees, and without it the

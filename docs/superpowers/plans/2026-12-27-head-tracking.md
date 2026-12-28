@@ -214,6 +214,7 @@ def test_analog_without_a_marker_loses_no_time(tmp_path): ...   # no sleep calle
 
 ```python
 HEAD_PORT = 5573
+HEAD_USB_PORT = 15573  # the PC's end for "Plug and play"; adb takes 5573 there for an emulator
 def start_head_reader(self) -> Literal["ok", "no_reader", "restart"]
     # no /vendor/odji_n3_head_rx → "no_reader". Else remove head_stop, write head_start,
     # wait up to 5 s for it to go. Still there → remove it, "restart".
@@ -264,14 +265,14 @@ class HeadTracker:
 
 - `StreamConfig` gets `head_tracking: bool = False`, `head_host: str = "127.0.0.1"`, `head_port: int = 4242`, `head_invert_yaw/pitch/roll: bool = False`, checked like the fork does. No `head_smooth_ms`.
 - `prepare` is called before each connection attempt and returns `ok`, `no_reader` or `restart`; anything but `ok` becomes the state. Attempts are 1 s apart. `no_reader` ends the thread.
-- One thread: connect to `cfg.effective_host()` port 5573, send a byte every second, take the **newest** pose in what arrived, send it to OpenTrack at once.
+- One thread: connect to `cfg.effective_host()` port 5573 (15573 for "Plug and play"), send a byte every second, take the **newest** pose in what arrived, send it to OpenTrack at once.
 - The state becomes `on` only with a pose, never with a connection. No pose for 1 s: `lost`, nothing is sent. Status 1 → `busy`, 2 and 3 → `lost`, 3 also one log line. Wrong magic or version → `no_reader`.
 - `on_state` gets the state and the poses of the last second; while `on` it is called once a second.
 - The view lives as long as the tracker, so a reconnect keeps the center.
 - Every angle is shown as it is. The rule that held yaw and roll above 80 degrees of pitch is out: measured on the whole recording, the rule itself made jumps of up to 138 degrees, without it the largest step between two poses is 15.1.
 - OpenTrack's address can't be found: `no_address`, the goggles are not asked, and the lookup is tried again every second.
 - A pose came on this connection, no status 1, 2 or 3 since, and then nothing at all for 40 s: connect again. The reader itself needs up to 32 s before it reports missing data, and a new connection starts its count again.
-- A pose that is not finite or not of unit length is left out. `cfg.port` 5573 is refused: it would be the video receiver.
+- A pose that is not finite or not of unit length is left out. `cfg.port` 5573 or 15573 is refused: it would be the video receiver.
 - Each problem is logged once until it works again.
 
 - [ ] **Step 1: Make the test data.** `head_move.bin`: every 5th 50-byte message of `move.bin` from the research folder, without the time stamps (1,240 messages, 62,000 bytes). Head movements only, nothing personal in it.
@@ -329,7 +330,7 @@ Texts of `head_text`, exact:
 Behaviour:
 - Settings card, under the battery switch: `Head tracking`, `Sends your head movement to OpenTrack. Ctrl+Alt+Home centers the view.` With the switch on, below it: `Turn around:` with `left/right`, `up/down`, `tilt`, and `OpenTrack at` with the address. When the goggles were read and have no reader file, the second line is `Needs the goggles menu. Install or update it on the Analog page.`
 - Live panel: a line `Head tracking` with the text above; the **Center** button and the three flips are shown while head tracking runs.
-- `_start_head_tracking` runs on the stream's thread after the worker is live and only creates the tracker. Its `prepare` calls `start_head_reader()` and, for "Plug and play", `setup_usb_forward(5573, 5573)`. Any exception is logged and the stream goes on.
+- `_start_head_tracking` runs on the stream's thread after the worker is live and only creates the tracker. Its `prepare` calls `start_head_reader()` and, for "Plug and play", `setup_usb_forward(15573, 5573)`. Any exception is logged and the stream goes on.
 - `_stop_head_tracking` runs before `restore_stock_ui`: shortcut back, `tracker.stop()`, `cancel_head_start()`, forward removed.
 - 60 s after the stream, only if head tracking ran and no new stream runs: `head_stream_on()` on a worker thread. True → notice on the Stream page: `Restart the goggles`, `The head tracking stream on the goggles didn't switch off. A restart ends it.` No answer is not "off": the app asks again as soon as the goggles answer.
 - `_flip_head` saves the setting and works in every state; all other settings stay locked while streaming. The address is saved in every state too, but it is only read when a stream starts.

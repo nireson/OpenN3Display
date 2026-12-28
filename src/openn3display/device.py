@@ -45,6 +45,9 @@ DEVICE_HEAD_RX = "/vendor/odji_n3_head_rx"
 DEVICE_MENU_STAMP = "/vendor/odji_analog.stamp"
 DEVICE_MENU_SUPERVISOR = "/data/dji/analog/n3_menu_supervisor.sh"
 HEAD_PORT = 5573
+# The PC's end of the forward for "Plug and play". Not 5573 as well: adb looks for emulators on the odd ports from 5555
+# to 5585, and the reader takes each of its connections for a new PC and drops ours.
+HEAD_USB_PORT = 15573
 PERSIST_DIR = "/cache/upgrade_test"
 PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
 PERSIST_SCRIPT = """#!/system/bin/sh

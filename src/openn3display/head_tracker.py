@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Literal
 
 from .config import StreamConfig
-from .device import HEAD_PORT, DeviceController
+from .device import HEAD_PORT, HEAD_USB_PORT, DeviceController
 
 HeadState = Literal["", "waiting", "on", "lost", "busy", "restart", "no_reader", "no_address"]
 
@@ -104,10 +104,10 @@ class HeadTracker:
 
     def __init__(self, cfg: StreamConfig, prepare: Callable[[], str],
                  on_log: Callable[[str], None], on_state: Callable[[HeadState, int], None]) -> None:
-        if cfg.port == HEAD_PORT:  # its receiver would take us for a new PC and drop the picture
-            raise ValueError(f"port {HEAD_PORT} belongs to head tracking, but the settings use it for the picture")
+        if cfg.port in (HEAD_PORT, HEAD_USB_PORT):  # its receiver would take us for a new PC and drop the picture
+            raise ValueError(f"port {cfg.port} belongs to head tracking, but the settings use it for the picture")
         self.view = HeadView((cfg.head_invert_yaw, cfg.head_invert_pitch, cfg.head_invert_roll))
-        self._goggles = (cfg.effective_host(), HEAD_PORT)
+        self._goggles = (cfg.effective_host(), HEAD_USB_PORT if cfg.transport_mode == "usb-adb" else HEAD_PORT)
         self._opentrack = (cfg.head_host, cfg.head_port)
         self._target: Any = None  # the same as an address, looked up once and not for every pose
         self._prepare = prepare
@@ -327,10 +327,10 @@ def prepare_reader(dev: DeviceController, stopped: Callable[[], bool]) -> str:
     # The goggles take up to 5 s for their answer, and stop() doesn't wait for that long.
     if answer == "ok" and dev.cfg.transport_mode == "usb-adb" and not stopped():
         try:
-            ok, msg = dev.setup_usb_forward(HEAD_PORT, HEAD_PORT)
+            ok, msg = dev.setup_usb_forward(HEAD_USB_PORT, HEAD_PORT)
         finally:  # also when adb took too long: it may have done it all the same
             if stopped():
-                dev.remove_usb_forward(HEAD_PORT)  # end_tracking may have looked before it was there
+                dev.remove_usb_forward(HEAD_USB_PORT)  # end_tracking may have looked before it was there
         if not ok and not stopped():
             raise RuntimeError(msg)
     return answer
@@ -340,7 +340,7 @@ def end_tracking(tracker: HeadTracker, dev: DeviceController, on_log: Callable[[
     """Stop the tracker and take back what prepare_reader did. Never raises: the DJI screen comes back after this."""
     steps: list[Callable[[], object]] = [tracker.stop, dev.cancel_head_start]
     if dev.cfg.transport_mode == "usb-adb":
-        steps.append(lambda: dev.remove_usb_forward(HEAD_PORT))
+        steps.append(lambda: dev.remove_usb_forward(HEAD_USB_PORT))
     for step in steps:
         for _ in range(2):
             try:
