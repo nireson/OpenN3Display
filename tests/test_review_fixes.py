@@ -81,9 +81,10 @@ def test_a_shortcut_that_fails_holds_nobody_up() -> None:
     from openn3display import hotkey
 
     with patch.object(hotkey, "_user32", side_effect=OSError("no user32")):
-        began = time.monotonic()
-        assert hotkey.GlobalHotkey(key=0x84, modifiers=0x4007).start() is False
+        key, began = hotkey.GlobalHotkey(key=0x84, modifiers=0x4007), time.monotonic()
+        assert key.start() is False
         assert time.monotonic() - began < 1
+        key._thread.join(5)  # type: ignore[union-attr]  # its error belongs to this test, not to the next one
 
 
 @windows_only
