@@ -227,7 +227,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
   - **Run complete host + native C regression suite:**
     `.\.venv\Scripts\python.exe -m pytest -v tests`
     *(Compiles host C unit tests like `test_cvbs.c`, `test_n3_scale_yuv.c`, `test_n3_media.c` dynamically — add a C + pytest test for every new C module or guard hook.)*
-    *(Two tests can fail without a fault in the code. `test_the_download_line_can_be_seen` looks at the real screen and fails when another window covers the app: keep the screen free. `test_vendor_guard_remounts_ro_at_deadline_and_ignores_hangup` sends its signal after 0.3 s, which can be too early on a very busy PC. Run the file again by itself before you look for a fault, and say so when you quote the counts.)*
+    *(Two tests can fail without a fault in the code. `test_the_download_line_can_be_seen` looks at the real screen and fails when another window covers the app: keep the screen free. Other window tests fail when somebody minimizes the test window. `test_vendor_guard_remounts_ro_at_deadline_and_ignores_hangup` sends its signal after 0.3 s, which can be too early on a very busy PC. Run the file again by itself before you look for a fault, and say so when you quote the counts.)*
   - **Rebuild portable Windows package (only when requested for release):**
     `.\build_exe.ps1 -Portable`
 

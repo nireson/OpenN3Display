@@ -540,6 +540,20 @@ def test_the_page_shows_more_with_the_switch_on(window: Any) -> None:  # noqa: F
     assert not window.cfg.head_invert_pitch
 
 
+@pytest.mark.parametrize("window", [100, 150, 200], indirect=True)
+def test_the_whole_address_row_shows_when_drawing_took_long(window: Any) -> None:  # noqa: F811
+    """The page grows, and its height used to be measured only once, sometimes before Tk had worked it out."""
+    page = _stream_page(window)
+    body, entry, draw = page.home.body, page.opentrack.entry, page._show_head
+    page._show_head = lambda *a: (draw(*a), time.sleep(0.06))
+    page.head._command(True)
+    end = time.monotonic() + 1
+    while time.monotonic() < end:
+        window.update()
+        time.sleep(0.01)
+    assert _visible(entry) and body.winfo_height() >= body.winfo_reqheight()
+
+
 def test_the_address_is_saved_on_enter_and_when_the_field_is_left(window: Any) -> None:  # noqa: F811
     page = _stream_page(window)
     page.head._command(True)
@@ -573,11 +587,12 @@ def test_the_address_is_saved_on_enter_and_when_the_field_is_left(window: Any) -
 def _type_address(window: Any, page: Any, text: str) -> Any:  # noqa: F811
     """Switch head tracking on and type into the address field, without leaving it."""
     page.head._command(True)
-    end = time.monotonic() + 0.5
-    while time.monotonic() < end:  # until the page has its final size
+    entry = page.opentrack.entry
+    start = time.monotonic()
+    # Until the page has its final size.
+    while time.monotonic() < start + 0.5 or not _visible(entry) and time.monotonic() < start + 5:
         window.update()
         time.sleep(0.01)
-    entry = page.opentrack.entry
     assert _visible(entry)
     entry.focus_force()
     window.update()

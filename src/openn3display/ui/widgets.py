@@ -404,13 +404,19 @@ class Scroller(tk.Frame):
         self.canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0, width=10, height=10,
                                 yscrollincrement=theme.px(24))
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.body = tk.Frame(self.canvas, bg=BG, bd=0, highlightthickness=0)
-        self._win = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        # The body lies in a frame that is as high as the body needs, but fills the canvas (minsize in fit()). It gets no
+        # fixed height: then Tk would send no event when the content grows, and its last row could stay cut off.
+        self._holder = tk.Frame(self.canvas, bg=BG, bd=0, highlightthickness=0)
+        self._holder.grid_columnconfigure(0, weight=1)
+        self._holder.grid_rowconfigure(0, weight=1)
+        self.body = tk.Frame(self._holder, bg=BG, bd=0, highlightthickness=0)
+        self.body.grid(sticky="nsew")
+        self._win = self.canvas.create_window(0, 0, window=self._holder, anchor="nw")
         self._bar = tk.Canvas(self, width=theme.px(10), bg=BG, bd=0, highlightthickness=0)
         self._shown = False
         self.canvas.configure(yscrollcommand=self._moved)
         self.canvas.bind("<Configure>", lambda _e: self.fit_soon())
-        self.body.bind("<Configure>", lambda _e: self.fit_soon())
+        self._holder.bind("<Configure>", lambda _e: self._fit_later())
         self._fit_job = ""
         self._bar.bind("<B1-Motion>", self._drag)
         self._bar.bind("<Button-1>", self._drag)
@@ -419,7 +425,14 @@ class Scroller(tk.Frame):
         """Fit now, and once more when wrapped texts have settled."""
         self.fit()
         if not self._fit_job:
-            self._fit_job = self.after(40, self._fit_again)
+            self._fit_later()
+
+    def _fit_later(self) -> None:
+        """Fit when the height has been the same for a moment. The bar makes texts wrap anew, and that changes the height:
+        judged at once, on the height from before, the bar could come and go without end."""
+        if self._fit_job:
+            self.after_cancel(self._fit_job)
+        self._fit_job = self.after(40, self._fit_again)
 
     def _fit_again(self) -> None:
         self._fit_job = ""
@@ -429,7 +442,8 @@ class Scroller(tk.Frame):
         w, h, need = self.canvas.winfo_width(), self.canvas.winfo_height(), self.body.winfo_reqheight()
         if w <= 10:
             return
-        self.canvas.itemconfigure(self._win, width=w, height=max(h, need))
+        self.canvas.itemconfigure(self._win, width=w)
+        self._holder.grid_rowconfigure(0, minsize=h)
         self.canvas.configure(scrollregion=(0, 0, w, max(h, need)))
         if (need > h + 1) != self._shown:
             self._shown = not self._shown

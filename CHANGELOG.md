@@ -17,6 +17,7 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - Command line: `stream` has `--headtrack`, `--opentrack HOST:PORT`, `--invert-yaw`, `--invert-pitch` and `--invert-roll`.
   - The OpenTrack sender, the center, the states and the settings come from Fotograf38's version of this project (commit `c9acc0e`), changed for the new source.
 - **Removed:** the head tracking harness of v0.6.3 (#18 by NatasFX). It decoded a message that nobody has captured. The research stays in [HEADTRACKING_PRELOG.md](docs/HEADTRACKING_PRELOG.md).
+- **Fixed:** the last row of a page could stay cut off, without a scroll bar to reach it, when the PC was busy or the display scaling high. Seen on the Stream page (the OpenTrack address) and on the Device page (a button). `[OFFLINE]`
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
 
