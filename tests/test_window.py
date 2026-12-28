@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+import gc
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -592,3 +593,10 @@ def test_pictures_have_no_strip_of_their_neighbour(window: Any) -> None:
     seen = [todo.get(x, y) for x in range(todo.width()) for y in range(todo.height())
             if not todo.transparency_get(x, y)]
     assert seen and all(red - green < 60 for red, green, _blue in seen)
+
+
+def test_no_closed_window_is_left_for_another_thread() -> None:
+    """The windows of the tests above. Python 3.11 and Tcl end the whole test run when another thread clears one away."""
+    import tkinter as tk
+
+    assert not [o for o in gc.get_objects() if isinstance(o, tk.Tk)]
