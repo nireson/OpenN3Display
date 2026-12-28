@@ -41,6 +41,8 @@ DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
 DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
 DEVICE_UI_OUT = f"{DEVICE_SCRATCH}/ui.out"
+DEVICE_HEAD_RX = "/vendor/odji_n3_head_rx"
+HEAD_PORT = 5573
 PERSIST_DIR = "/cache/upgrade_test"
 PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
 PERSIST_SCRIPT = """#!/system/bin/sh
@@ -257,6 +259,35 @@ done
 rm -f glasses_start
 [ "$(sock)" = 1 ]
 }
+'''
+
+# Head tracking (n3_head_rx.c). su can neither see the reader nor use DJI's message bus, so these files are the only
+# way to talk to it. head_on says "<boot id> <pid>". A restart ends the stream, so a marker of an earlier boot is only a
+# file. The number comes last: without it the marker is not whole and may be of this boot.
+_HEAD_IS_ON_SH = r'''head_is_on() {
+[ -e head_on ] || return 1
+b=$(cat /proc/sys/kernel/random/boot_id); rb=; rp=
+read rb rp 2>/dev/null < head_on
+[ -z "$b" ] || [ -z "$rp" ] || [ "$rb" = "$b" ]
+}
+'''
+# The reader holds head_rx.lock until it ends, except while it repeats an unanswered stop, and then head_on is there.
+# So the lock is only tried without head_on: the reader needs it itself at the moment it clears head_on.
+_HEAD_STOP_SH = f'''cd {DEVICE_SCRATCH} 2>/dev/null || {{ echo OFF; exit 0; }}
+{_HEAD_IS_ON_SH}head_is_off() {{
+! head_is_on || return 1
+[ -e head_rx.lock ] || return 0
+{{ flock -n 9; }} 2>/dev/null 9< head_rx.lock
+}}
+head_is_off && {{ echo OFF; exit 0; }}
+echo 1 > head_stop
+s=ON; i=0
+while [ $i -lt 25 ]; do
+sleep 0.2; i=$((i+1))
+head_is_off && {{ s=OFF; break; }}
+done
+rm -f head_stop
+echo $s
 '''
 
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
@@ -943,6 +974,66 @@ class DeviceController:
 
         self.restore_stock_ui(stability_sec=0.0)
         return False, f"Timed out after {self.cfg.listen_timeout_sec}s waiting for port {self.cfg.port} LISTEN"
+
+    def start_head_reader(self) -> Literal["ok", "no_reader", "restart"]:
+        """Ask the goggles to start the head tracking reader. Harmless when it already runs.
+
+        "no_reader": the installed goggles menu has none. "restart": nothing on the goggles picked the
+        request up. Raises if the goggles can't be asked.
+        """
+        r = self.shell(
+            f"[ -e {DEVICE_HEAD_RX} ] || {{ echo NO_READER; exit 0; }}; "
+            # A stop request left by a cut connection would end the new reader at once.
+            f"cd {DEVICE_SCRATCH} && rm -f head_stop && echo 1 > head_start || exit 1; "
+            "i=0; while [ -e head_start ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; "
+            "[ -e head_start ] || { echo OK; exit 0; }; "
+            "rm -f head_start; echo RESTART",
+            timeout=15.0,
+        )
+        answer = (r.stdout or "").strip()
+        if r.returncode == 0 and answer == "OK":
+            return "ok"
+        if r.returncode == 0 and answer == "NO_READER":
+            return "no_reader"
+        if r.returncode == 0 and answer == "RESTART":
+            return "restart"
+        raise RuntimeError(f"Could not start the head tracking reader: {(r.stderr or answer or 'no answer').strip()}")
+
+    def cancel_head_start(self) -> None:
+        """Take back a request that nothing has picked up, so that no reader starts after the stream."""
+        try:
+            self.shell(f"rm -f {DEVICE_SCRATCH}/head_start", timeout=5.0)
+        except Exception:
+            pass
+
+    def head_stream_on(self) -> bool:
+        """Is the goggles' orientation stream still on? False as well if the goggles don't answer."""
+        try:
+            r = self.shell(f"{_HEAD_IS_ON_SH}cd {DEVICE_SCRATCH} 2>/dev/null && head_is_on && echo ON; true", timeout=8.0)
+        except Exception:
+            return False
+        return r.returncode == 0 and (r.stdout or "").strip() == "ON"
+
+    def stop_head_reader(self) -> bool:
+        """End the head tracking reader. True only if its stream is off and the program has ended.
+
+        An idle reader runs on from /vendor for up to 10 s, and deleting a running file can keep
+        /vendor from going back to read-only.
+        """
+        try:
+            r = self.shell(_HEAD_STOP_SH, timeout=15.0)
+        except Exception as exc:
+            self._log(f"Could not stop the head tracking reader: {exc}")
+            return False
+        answer = (r.stdout or "").strip()
+        if r.returncode == 0 and answer == "OFF":
+            return True
+        if r.returncode == 0 and answer == "ON":
+            self._log("The head tracking reader did not stop within 5 s.")
+        else:
+            why = (r.stderr or answer or "no answer").strip()
+            self._log(f"Could not stop the head tracking reader: {why}")
+        return False
 
     def _stop_video0_receiver(self) -> bool:
         """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL).

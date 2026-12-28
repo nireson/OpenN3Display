@@ -199,6 +199,7 @@ def _menu_change_controller(finish_ok: bool) -> tuple[Any, list[str]]:
         return MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
     ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]

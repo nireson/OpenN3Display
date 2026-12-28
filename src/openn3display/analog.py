@@ -84,6 +84,7 @@ def analog_stamp_text(bundle_dir: Path | None = None) -> str:
     return f"format={STAMP_FORMAT}\nset={digest}\n{body}"
 
 
+HEAD_STILL_ON = "The head tracking stream on the goggles didn't stop. Restart the goggles, then try again."
 MENU_COMMIT_SCRIPT = "/data/dji/.n3_menu_commit.sh"
 # Written by the host only after the new /vendor state passed its SHA-256 and UI
 # checks. Leftover backups with this marker are finished; without it, rolled back.
@@ -578,6 +579,8 @@ class AnalogController:
         ok, msg = self.menu_preflight(remove)
         if not ok:
             return False, msg
+        if not self.dev.stop_head_reader():
+            return False, HEAD_STILL_ON
         try:
             recovered, recover_msg = self._recover_menu_transaction()
         except Exception as exc:
@@ -843,6 +846,10 @@ class AnalogController:
                 "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
                 f"Check the USB driver on the Device page, then try again. ({persist_detail})"
             )
+
+        # Before anything goes: the reader's marker and the scripts that would repeat its stop are deleted below.
+        if not self.dev.stop_head_reader():
+            return False, f"Nothing was removed. {HEAD_STILL_ON}"
 
         removed: list[str] = []
         errors: list[str] = []

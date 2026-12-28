@@ -39,6 +39,7 @@ class FakeGoggles:
         self.cut_on: Callable[[str], bool] = lambda _c: False
         self.online = True
         self.pushed: list[str] = []
+        self.tools = _TOOLS  # a test may add its own stand-ins; $GOGGLES is the folder
         self.model, self.firmware = "e3t_zv300", "01.00.0900"
         for d in ("data/dji", "data/local/tmp/odji", "vendor", "blackbox/system"):
             (root / d).mkdir(parents=True)
@@ -79,7 +80,7 @@ class FakeGoggles:
             p if p.startswith("<< 'EOF'") else self._map(p)
             for p in parts
         )
-        script = f"MODEL='{self.model}'; FW='{self.firmware}'\n{_TOOLS}{script}"
+        script = f"MODEL='{self.model}'; FW='{self.firmware}'; GOGGLES='{base}'\n{self.tools}{script}"
         r = subprocess.run([posix_shell(), "-s"], input=script.encode(), capture_output=True, timeout=60)
         if os.name == "nt" and r.returncode == 0xC0000142:
             pytest.skip("Git Bash could not start in this Windows environment")
