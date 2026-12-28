@@ -259,10 +259,10 @@ def test_poses_arrive_and_the_stream_stops_when_the_pc_leaves(rx: Reader) -> Non
     rx.wait_sent([START], 2)
     assert rx.on.read_text() == f"{rx.boot} {parent.pid}\n"
     with rx.bus_socket() as s:
-        for i in range(50):
-            s.sendto(message(1000 + i, us=10000 * i), "\0" + rx.bus)
+        for i in range(50):  # each one is read before the next: the reader drops poses when the socket is full
             s.sendto(message(1)[:-1], "\0" + rx.bus)  # too short: must not become a pose
-        assert [pc.record() for _ in range(50)] == [(POSE, 1000 + i, 10000 * i, QUAT) for i in range(50)]
+            s.sendto(message(1000 + i, us=10000 * i), "\0" + rx.bus)
+            assert pc.record() == (POSE, 1000 + i, 10000 * i, QUAT)
         pc.close()
         rx.wait_sent([START, STOP], 2)
         wait_for(lambda: not rx.on.exists(), 2, "head_on gone")
