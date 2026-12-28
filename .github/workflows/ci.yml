@@ -52,6 +52,8 @@ jobs:
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
           # Threads of the decoder and the renderer (pthreads, futexes, ThreadSanitizer): skipped on Windows.
           pytest -v -rs tests/test_iq_need_cut.py tests/test_tail_workers.py tests/test_log_pipe.py
+          # The head tracking reader as a real program (fork, abstract sockets): skipped on Windows.
+          pytest -v -rs tests/test_head_rx.py
 
   manifests:
     runs-on: ubuntu-latest

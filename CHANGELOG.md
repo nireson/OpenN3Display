@@ -2,6 +2,25 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC.
+
+- **New: head tracking for PC games.** While the goggles show the PC picture, the app sends your head movement to OpenTrack, which passes it on to the game. The switch **Head tracking** is on the **Stream** page and is off by default. How to set it up: [HEAD_TRACKING.md](docs/HEAD_TRACKING.md).
+  - 100 head positions a second. "Fast", 5 minutes: 30,042 positions, 0 missing; 0 video pictures dropped, 7 of 16,431 skipped (without head tracking 6 of 15,504). The PC showed a mostly quiet picture then, not a game. "Plug and play", 1 minute: 6,037 positions, 0 missing. `[LIVE]`
+  - **Center**, or `Ctrl+Alt+Home`, makes the current direction straight ahead. Press it after putting the goggles on: the first position after the start is the center until then.
+  - Left/right, up/down and tilt can be turned around, also during a stream. The directions are correct, and turning left/right around during a game works. `[LIVE]` The buttons for up/down and tilt are `[OFFLINE]`.
+  - Tried with OpenTrack 2026.1.0 and the demo of Euro Truck Simulator 2, over "Fast": the view followed the head, and Center worked from inside the game. `[LIVE]`
+  - Lying still, left/right and tilt each moved by about 1 degree in 3.5 minutes. `[LIVE]`
+  - **It needs the Settings > Analog menu of this version on the goggles.** One of its files, `/vendor/odji_n3_head_rx`, reads the head movement. Streaming alone still writes nothing to `/vendor`.
+  - DJI's orientation stream runs only while the app uses it. It was off again after Stop, after the app was killed, after the cable was pulled, after Analog was started over it, after its own processes were ended, and for a menu update right after a stream. `[LIVE]` ([SAFETY.md](docs/SAFETY.md#head-tracking))
+  - Command line: `stream` has `--headtrack`, `--opentrack HOST:PORT`, `--invert-yaw`, `--invert-pitch` and `--invert-roll`.
+  - The OpenTrack sender, the center, the states and the settings come from Fotograf38's version of this project (commit `c9acc0e`), changed for the new source.
+- **Removed:** the head tracking harness of v0.6.3 (#18 by NatasFX). It decoded a message that nobody has captured. The research stays in [HEADTRACKING_PRELOG.md](docs/HEADTRACKING_PRELOG.md).
+- **Fixed:** the last row of a page could stay cut off, without a scroll bar to reach it, when the PC was busy or the display scaling high. Seen on the Stream page (the OpenTrack address) and on the Device page (a button). `[OFFLINE]`
+- **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
+- **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
+
 ## [0.7.0] — (2026-12-27)
 
 Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).

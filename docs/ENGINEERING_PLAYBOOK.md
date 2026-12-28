@@ -155,6 +155,12 @@ Keep the table in the task notes or PR, with one line on why the others lost. Th
 - **True:** Eight mixed-order A/B captures gave 0.75 % against 0.71 %: no difference. Raw I/Q captures then showed the real DC jumps, and the chord-fit tracker cut bad bands from 9.0 to 0.4 per field.
 - **Guardrail:** Run the cheapest experiment that could refute the idea before building it. The daemon's debug command could flip that setting live, with no new hook.
 
+**A7 — The rule against jumps that made the jumps (head tracking, 2026-12-28)**
+- **Incident:** The approved design held left/right and tilt while the head pointed more than 80 degrees up or down, so that the view would not jump there. It was built and tested as designed.
+- **Assumed:** The angles jump near straight up and down, so holding them helps.
+- **True:** `[OFFLINE]` On a recording of 6,196 poses, 492 of them above 80 degrees, the rule itself made steps of up to 138 degrees and showed the view up to 18 degrees wrong. Without it the largest step was 15.1. A review found it before anything was installed.
+- **Guardrail:** Run a new filter or protective rule over a saved recording, with and without it, before it goes into a design. Here the recording was already on disk.
+
 ### 3.2 Tunnel vision: reinventing instead of surveying
 
 | ID | Incident | What we assumed | What was true | Guardrail |
@@ -230,6 +236,7 @@ Keep the table in the task notes or PR, with one line on why the others lost. Th
 | **E13** | `0x09a4` in the radio log was suspected of stopping the stream | DJI's stock software sends it in every session | Diff a failing log against a **passing stock** log before blaming a line |
 | **E14** | Taking the radio from 4 chains back to 2, or changing `bw`, mid-session stopped L1C | Some transitions are only safe at start | Choose `bw` at start only, and keep the 4-chain state latched (`g_l1c_4r`) for the session |
 | **E15** | A fix variant looked broken: no video | The VTX was off. Bench VTXs have also run flat and burned out | Confirm the VTX first (`rssi`, `hsync`). Use 25 mW or pit mode and a fan |
+| **E16** | The head tracking reader took exit code 0 of `dji_mb_ctrl` as "done". Its tests agreed, because their stand-in gave another code for "refused" | DJI's program gives 0 for a refused command too. Only the answer it prints tells them apart (2026-12-28) | Before you trust a sign of success, provoke one refusal on the goggles and see that the sign changes. Build the stand-in from that recorded output |
 
 **F1 — Retrying at the same instant (cold boot, #14/#15/#16; fixed in v0.5.0)**
 - **Incident:** Untethered starts failed three times in a row, every time.
@@ -307,6 +314,7 @@ Tick each row as *tested*, *not affected because …*, or *not tested*. "Not tes
 |---|---|
 | Start | Tethered from the PC · **untethered cold boot from Settings > Analog** · second start in one boot · straight after an O4 link |
 | Execution route | `/data/dji/analog` as `su` · `/vendor/odji_*` as `start_dji_system` / `dji_services` |
+| PC connection | "Fast" (USB network) · "Plug and play" (`adb forward`). A pass on one doesn't count for the other |
 | Video | NTSC · PAL · colour · B/W · very bright picture |
 | Signal | Strong · medium · near threshold · none · VTX switched on late or off mid-session |
 | Radio | QUAD4R · DUAL · AUTO at 10 MHz · the same three at 20 MHz · mode change and channel hop |
@@ -353,7 +361,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 | Loss | No growth in `holes=`, `iqdrop=`, `rtdrop=` or `freezes=` after start-up |
 | Timing | `dec_us` under the 10.5 ms ceiling, `lat_us` p50/p95, `restage=` about 0, `iqpk_kb` steady |
 | Picture | SHM3 capture opened and looked at, plus a look through the goggles |
-| Exit | `STOCK_DIGITAL`: `/vendor` `ro`, `dji_glasses` running, `0x1c00` = 1, `dji_gfsk_agent`, `sys_perf_log` and `dji_media_server` running, test clips and `exp_*` files removed |
+| Exit | `STOCK_DIGITAL`: `/vendor` `ro`, `0x1c00` = 1, `dji_glasses` running (with the Analog menu installed `init` reports it as `stopped`, that is normal), `dji_gfsk_agent`, `sys_perf_log` and `dji_media_server` running, `head_on` gone, test clips and `exp_*` files removed |
 
 - If only part of this was seen, name the part: *"live, no VTX: QUAD4R stream starts, 337 snow frames in 16 s, 0 refusals; picture lock not tested"*. That sentence is worth more than a tick.
 - State the number of runs. An intermittent fault needs enough of them: at a 25 % failure rate, 5 clean starts still happen by luck about 1 time in 4 (0.75^5 = 0.24), 10 about 1 in 18.
@@ -399,6 +407,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 - [ ] **Untethered cold boot**, cable out, from **Settings > Analog**: at least 5 starts over at least 2 power cycles.
 - [ ] Channel hop, channel search with the VTX on, VTX off and on again.
 - [ ] Recording to SD card untethered, then the clip in DJI's album. PC streaming start, stop, and return of the DJI UI with its menu.
+- [ ] Head tracking after a power-on, over "Fast" and "Plug and play": the panel says `On, 100 a second`, OpenTrack's preview follows the head, and after Stop `head_on` is gone and still gone 30 s later.
 - [ ] Weak signal checked, or listed as not tested. The same for PAL.
 - [ ] Upgrade from the previous release with its saved `analog.conf`. Uninstall returns to stock.
 - [ ] Goggles left in `STOCK_DIGITAL`.

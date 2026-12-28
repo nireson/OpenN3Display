@@ -22,6 +22,7 @@ VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
 VALID_UPDATE_CHANNELS = ("stable", "prerelease")
 _HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
 _RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
+_ADDRESS_RE = re.compile(r"([A-Za-z0-9._-]{1,253}):([0-9]{1,5})")
 
 
 def _check_types(obj: object, ints: tuple[str, ...], bools: tuple[str, ...], texts: tuple[str, ...] = ()) -> None:
@@ -37,6 +38,14 @@ def _check_types(obj: object, ints: tuple[str, ...], bools: tuple[str, ...], tex
     for name in texts:
         if not isinstance(getattr(obj, name), str):
             raise ValueError(f"{name} must be text, not {getattr(obj, name)!r}")
+
+
+def opentrack_address(text: str) -> tuple[str, int]:
+    """Host and port of an address such as 127.0.0.1:4242, as the user writes it."""
+    m = _ADDRESS_RE.fullmatch(text.strip())
+    if m is None or not 1 <= int(m[2]) <= 65535:
+        raise ValueError(f"{text.strip()!r} is no address with a port from 1 to 65535. An example: 127.0.0.1:4242.")
+    return m[1], int(m[2])
 
 
 def _rate_to_bps(rate: str) -> int:
@@ -117,6 +126,12 @@ class StreamConfig:
     opendji_root: str = ""
     backup_dir: str = r"C:\n3-backup"
     csv_log_path: str = ""
+    head_tracking: bool = False  # send the head movement to OpenTrack while streaming
+    head_host: str = "127.0.0.1"
+    head_port: int = 4242  # OpenTrack's own default for "UDP over network"
+    head_invert_yaw: bool = False
+    head_invert_pitch: bool = False
+    head_invert_roll: bool = False
     update_checks: bool = True  # look for a new version of this app on GitHub
     update_channel: str = "stable"  # "stable" or "prerelease"
     omx: OmxConfig = field(default_factory=OmxConfig)
@@ -132,14 +147,19 @@ class StreamConfig:
     def validate(self) -> None:
         _check_types(
             self,
-            ("port", "output_idx", "fps", "width", "height", "gop", "video0_max_queued"),
-            ("dup_frames", "use_experimental_mod", "auto_start_device", "auto_enable_adb", "show_hud"),
-            ("host", "bitrate", "bufsize", "ffmpeg_path", "adb_path", "opendji_root", "backup_dir", "csv_log_path"),
+            ("port", "output_idx", "fps", "width", "height", "gop", "video0_max_queued", "head_port"),
+            ("dup_frames", "use_experimental_mod", "auto_start_device", "auto_enable_adb", "show_hud",
+             "head_tracking", "head_invert_yaw", "head_invert_pitch", "head_invert_roll"),
+            ("host", "head_host", "bitrate", "bufsize", "ffmpeg_path", "adb_path", "opendji_root", "backup_dir", "csv_log_path"),
         )
         if not _HOST_RE.fullmatch(self.host):
             raise ValueError(f"Invalid host: {self.host!r}")
         if not (1 <= self.port <= 65535):
             raise ValueError(f"Invalid port: {self.port}")
+        if not _HOST_RE.fullmatch(self.head_host):
+            raise ValueError(f"Invalid head_host: {self.head_host!r}")
+        if not (1 <= self.head_port <= 65535):
+            raise ValueError(f"Invalid head_port: {self.head_port}")
         if self.transport_mode not in VALID_TRANSPORT_MODES:
             raise ValueError(f"Unsupported transport_mode: {self.transport_mode!r}")
         if self.encoder_mode not in VALID_ENCODER_MODES:

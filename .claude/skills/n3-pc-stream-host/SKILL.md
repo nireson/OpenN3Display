@@ -35,6 +35,10 @@ Use this guide when modifying Windows host orchestration (`src/openn3display/`),
   - Enforce `device/compatibility.json` before persistent root (`/cache/upgrade_test` with pre-write backup) or `/vendor` operations.
   - Require explicit confirmation for persistent root, preserve clean distinction between session ADB unlock and persistent root, and always provide verified `Restore Stock UI`.
   - Keep `diagnostics.py` redacted/bounded (never dump broad private files).
+- **Head tracking (`head_tracker.py`, `docs/HARDWARE_AND_HEADTRACKING.md` §5.4):**
+  - It has its own connection and thread. A fault there must never stop, delay or fail the video.
+  - `end_tracking` runs before the DJI screen comes back. Keep that order: DJI's orientation stream must be off after every stream (`docs/SAFETY.md`, Head tracking).
+  - Ports 5573 (goggles) and 15573 (PC, "Plug and play") belong to it. No odd local port from 5555 to 5585 for `adb forward` (`docs/AGENT_KT.md` §4).
 
 ## 3. Measurement & Verification Rules
 

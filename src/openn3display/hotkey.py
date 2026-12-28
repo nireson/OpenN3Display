@@ -14,6 +14,7 @@ from typing import Any
 
 WM_QUIT, WM_HOTKEY = 0x0012, 0x0312
 CTRL_ALT = 0x4003  # with MOD_NOREPEAT
+VK_HOME = 0x24
 
 
 def _user32() -> Any:
@@ -73,10 +74,12 @@ class GlobalHotkey:
     def _loop(self) -> None:
         from ctypes import wintypes
 
-        user32, msg = _user32(), wintypes.MSG()
-        self.thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
-        self._registered = bool(user32.RegisterHotKey(None, self.ID, self._modifiers, self._key))
-        self._ready.set()
+        try:
+            user32, msg = _user32(), wintypes.MSG()
+            self.thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+            self._registered = bool(user32.RegisterHotKey(None, self.ID, self._modifiers, self._key))
+        finally:  # start() waits for this, also when something above fails
+            self._ready.set()
         if not self._registered:
             return
         try:

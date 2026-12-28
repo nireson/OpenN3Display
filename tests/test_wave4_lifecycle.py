@@ -617,6 +617,7 @@ def _change_ctl() -> tuple[Any, list[str]]:
         return MagicMock(returncode=0, stdout="", stderr="")
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
     ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
@@ -667,6 +668,7 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
     ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev = MagicMock()
     ctl.dev.check_persistent_root.return_value = (False, "")
+    ctl.dev.stop_head_reader.return_value = (True, "")
     ctl.dev.restore_stock_ui.return_value = (True, "ok")
     ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="ODJI_V=1\n", stderr="")
     ctl.remove_native_menu = MagicMock(return_value=(True, "removed"))  # type: ignore[method-assign]

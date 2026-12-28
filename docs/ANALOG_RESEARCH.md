@@ -2541,7 +2541,7 @@ Built and unit-tested on the PC only. The checklist for the bench is in [AGENT_K
   - `n3_menu_supervisor.sh`: if the menu UI does not bind `0x1c00` within 10 s, or a helper does not restore it within 5 s, the stock UI comes back instead of none.
   - `PERSIST_SCRIPT` in `device.py`: `early_boots` in `/cache/upgrade_test/` counts boots in a row that ended within 60 s. At 3 or more, the script waits 8 s before re-arming and skips `/data/dji/on_boot.sh`. The count is cleared only at 60 s, so a boot that ends while the menu attaches (15–30 s after boot) still counts.
   - `n3_analog_launcher.sh`: a PC `analog-start` is refused with exit 3 while a goggles-started session (`$MENU_SESSION`) owns the radio. `do_recover()` ignores `INT`/`TERM`/`HUP` while it runs. Before, a signal during recovery ran the caller's trap, which called `do_recover` again, and the second call waited forever on the lock the first one held.
-- **PR #18, head-tracking pre-log decoder** (`src/openn3display/headtracking.py`, `tools/read_headtracking.py`; [HEADTRACKING_PRELOG.md](HEADTRACKING_PRELOG.md)). This is a passive decoder for a copied pre-log stream. It writes nothing to the goggles.
+- **PR #18, head-tracking pre-log decoder** (`src/openn3display/headtracking.py`, `tools/read_headtracking.py`; [HEADTRACKING_PRELOG.md](HEADTRACKING_PRELOG.md)). This is a passive decoder for a copied pre-log stream. It writes nothing to the goggles. *(Both files were removed on 2026-12-28: head tracking uses DJI's orientation stream now, [HARDWARE_AND_HEADTRACKING.md](HARDWARE_AND_HEADTRACKING.md) §5.4.)*
 
 ## 40. Analog CPU and threading latency: decode mask, I/Q hand-over, parfor rows, parallel pre-staging (2026-12-21, PC only)
 

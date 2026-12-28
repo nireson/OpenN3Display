@@ -23,12 +23,13 @@ from typing import Any, Callable
 
 from . import __app_name__, __version__, update
 from .analog import AnalogController
-from .config import StreamConfig, load_settings, save_settings
+from .config import StreamConfig, load_settings, opentrack_address, save_settings
 from .device import DeviceController, stop_bundled_adb_server
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
 from .flow import Live, Model, Strip, allowed, device_rows, last_line, side, update_banner
 from .gpu_probe import detect_best_encoder
-from .hotkey import GlobalHotkey
+from .head_tracker import HeadState, HeadTracker, end_tracking, prepare_reader
+from .hotkey import VK_HOME, GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
@@ -40,6 +41,7 @@ from .usb_state import UsbState, goggles_on_usb
 
 PAGES = ("Analog", "Stream", "Device", "Logs")
 WATCH_MS = 1500
+HEAD_CHECK_MS = 60_000  # the goggles switch their orientation stream off by themselves long before
 CLIPS_DIR = Path.home() / "Videos" / "OpenN3Display"
 
 
@@ -104,6 +106,12 @@ class OpenN3DisplayApp(tk.Tk):
         self._fsm = StateMachine()
         self._tasks = DeviceTaskRunner(self._fsm, on_bg_error=self._log)
         self._hotkey = GlobalHotkey()
+        self._center_key = GlobalHotkey(VK_HOME)  # ours only while head tracking runs
+        self._head_tracker: HeadTracker | None = None
+        self._head_news: tuple[HeadState, int] = ("", 0)  # the tracker's thread writes it, the Tk thread shows it
+        self._head_ran = False  # since the last look whether its stream is off
+        self._head_check = 0  # the newest planned look; older ones do nothing
+        self._head_unsure = False  # the last look got no answer
 
         self.m = Model()
         self._page = "Analog"
@@ -173,7 +181,8 @@ class OpenN3DisplayApp(tk.Tk):
         self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
         self._analog = AnalogPage(self._holder, t, self._act, self._on_pick_channel)
         self._analog.choose("R", 5)
-        self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count())
+        self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count(),
+                                  self._flip_head, self._change_opentrack)
         self._logs = LogsPage(self._holder, t, self._act, self._on_read_goggles_logs)
         self._pages: dict[str, Page] = {
             "Analog": self._analog, "Stream": self._stream,
@@ -290,6 +299,8 @@ class OpenN3DisplayApp(tk.Tk):
         try:
             if self._hotkey.pressed():
                 self._on_hotkey()
+            if self._center_key.pressed():
+                self._on_center_head()
             if not resizing:
                 self._show_news()
         finally:  # one error must not end the log, the statistics and the shortcut
@@ -310,6 +321,12 @@ class OpenN3DisplayApp(tk.Tk):
             latest = self._stats_queue.get_nowait()
         if latest is not None:
             self._stream.show_stats(latest)
+        head, rate = self._head_news
+        if head != self.m.head:
+            self._set(head=head, head_rate=rate)
+        elif rate != self.m.head_rate:  # every second: only the number changes
+            self.m.head_rate = rate
+            self._stream.show_head_state(self.m)
 
     def _register_global_hotkey(self) -> None:
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
@@ -348,6 +365,7 @@ class OpenN3DisplayApp(tk.Tk):
             "stream": self._on_start_stream,
             "stop_stream": self._on_stop_stream,
             "stream_plug": self._on_stream_plug_and_play,
+            "center_head": self._on_center_head,
             "swap_to_stream": lambda: self._on_start_stream(stop_analog=True),
             "stream_back": lambda: self._set(stream=""),
             "start_analog": self._on_analog_start,
@@ -406,6 +424,31 @@ class OpenN3DisplayApp(tk.Tk):
             save_settings(cfg)
         except (OSError, ValueError) as exc:
             self._notify("Couldn't save this setting", str(exc))
+        self._render()
+
+    def _change_opentrack(self, address: str) -> None:
+        """Also while the app works on the goggles: the click that began the work is what ends the typing. What runs
+        has its own copy of the settings, and the address is only read when a stream starts."""
+        try:
+            host, port = opentrack_address(address)
+            cfg = replace(self.cfg, head_host=host, head_port=port)
+            cfg.validate()
+            self.cfg = cfg
+            save_settings(cfg)
+        except (OSError, ValueError) as exc:
+            self._notify("Couldn't save this setting", str(exc), page="Stream")
+        self._render()
+
+    def _flip_head(self, axis: str, on: bool) -> None:
+        """The only setting that also works during a stream: a wrong direction shows in the running game."""
+        self.cfg = replace(self.cfg, **{f"head_invert_{axis}": on})  # type: ignore[arg-type]
+        tracker = self._head_tracker  # one look: the stream's thread clears it
+        if tracker is not None:
+            tracker.view.flip(axis, on)  # type: ignore[arg-type]
+        try:
+            save_settings(self.cfg)
+        except OSError as exc:
+            self._notify("Couldn't save this setting", str(exc), page="Stream")
         self._render()
 
     def _open_folder(self, folder: Path, select: Path | None = None) -> None:
@@ -483,6 +526,8 @@ class OpenN3DisplayApp(tk.Tk):
         if live.running and live.channel and live.channel != m.live.channel:
             self._analog.choose(live.channel[0], int(live.channel[1:]))
         m.live, m.dji_screen = live, dji_screen
+        if self._head_unsure:  # the goggles answer again
+            self._plan_head_check(0)
 
     def _forget_goggles(self) -> None:
         m = self.m
@@ -869,6 +914,10 @@ class OpenN3DisplayApp(tk.Tk):
             if not self._streaming:
                 self._notify("The goggles are busy", "Wait until the current step has finished.")
             return
+        self._page = "Stream"  # the shortcut works from any page
+        self.m.notices.pop("Stream", None)
+        # An address that is still being typed counts. After the pop: a wrong one leaves its message there.
+        self._stream.opentrack.commit()
         cfg = self.cfg
         try:
             save_settings(cfg)
@@ -876,9 +925,7 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Couldn't save the settings: {exc}")
         self._started_device = False
         self._status_epoch += 1
-        self._page = "Stream"  # the shortcut works from any page
         self._set(stream="checking", checks={}, stream_error="", encoder="", connect="", analog_stopped=stop_analog)
-        self.m.notices.pop("Stream", None)
         err_holder: list[str] = [""]
 
         def on_check(key: str, state: str, text: str) -> None:
@@ -913,6 +960,7 @@ class OpenN3DisplayApp(tk.Tk):
                     self._log("Stopped before the stream began.")
                     return
                 self._safe_after(0, lambda: self._on_stream_live(encoder))
+                self._start_head_tracking(cfg, dev)
                 stats = worker.run()
                 self._log(f"Stream ended after {stats.frames} frames ({stats.elapsed_sec:.1f} s).")
             except Exception as exc:
@@ -924,6 +972,7 @@ class OpenN3DisplayApp(tk.Tk):
                 if self._started_device:
                     self._fsm.transition(AppState.RESTORING_STOCK, label="RESTORING...")
                     self._safe_after(0, lambda: self._set(stream="stopping"))
+                    self._stop_head_tracking(dev)
                     problem = ""
                     try:
                         r_ok, r_msg = dev.restore_stock_ui()
@@ -954,6 +1003,8 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_stream_finished(self, err_msg: str) -> None:
         self._set(stream="failed" if err_msg else "", stream_error=err_msg)
+        if self._head_ran:
+            self._plan_head_check(HEAD_CHECK_MS)
         self._refresh_all_status_async()
 
     def _on_stop_stream(self) -> None:
@@ -969,6 +1020,73 @@ class OpenN3DisplayApp(tk.Tk):
         worker = self._stream_worker  # one look: the stream's thread clears it when the stream ends
         if worker:
             worker.stop()
+
+    # ------------------------------------------------------------ Head tracking --
+
+    def _start_head_tracking(self, cfg: StreamConfig, dev: DeviceController) -> None:
+        """Runs on the stream's thread and must not hold the picture up: the tracker's own thread asks the goggles."""
+        if not cfg.head_tracking:
+            return
+
+        def news(state: HeadState, rate: int) -> None:
+            self._head_news = (state, rate)  # not after(): that would hold the poses up while the window draws
+
+        try:
+            tracker = HeadTracker(cfg, lambda: prepare_reader(dev, lambda: tracker.stopped), self._log, news)
+            self._head_tracker, self._head_ran = tracker, True
+            tracker.start()
+            if not self._center_key.start():
+                self._log("Ctrl+Alt+Home doesn't work now: another program uses it. The Center button still works.")
+        except Exception as exc:
+            self._log(f"Head tracking didn't start cleanly: {exc}")
+
+    def _stop_head_tracking(self, dev: DeviceController) -> None:
+        tracker, self._head_tracker = self._head_tracker, None
+        if tracker is None:
+            return
+        try:
+            self._center_key.stop()
+        except Exception as exc:
+            self._log(f"Couldn't give Ctrl+Alt+Home back: {exc}")
+        end_tracking(tracker, dev, self._log)
+        self._head_news = ("", 0)
+
+    def _on_center_head(self) -> None:
+        tracker = self._head_tracker  # one look: the stream's thread clears it
+        if tracker is not None:
+            tracker.view.recenter()
+
+    def _plan_head_check(self, ms: int) -> None:
+        self._head_check += 1
+        self._head_unsure = False
+        number = self._head_check
+        self._safe_after(ms, lambda: number == self._head_check and self._check_head_stream())
+
+    def _check_head_stream(self) -> None:
+        """Did the goggles switch their orientation stream off? Left on, it fills their log until a restart."""
+        if self._streaming:
+            return  # the end of this stream plans the next look
+        if not self._fsm.is_idle:
+            self._plan_head_check(5000)
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            on = DeviceController(cfg).head_stream_on()
+            self._safe_after(0, lambda: seen(on))
+
+        def seen(on: bool | None) -> None:
+            if self._streaming:
+                return  # it may be the new stream's
+            if on is None:  # the cable is out, for example: _show_live asks again
+                self._head_unsure = True
+                return
+            self._head_ran = False
+            if on:
+                self._notify("Restart the goggles", "The head tracking stream on the goggles didn't switch off. "
+                             "A restart ends it.", page="Stream")
+
+        self._tasks.submit_background("head-check", work)
 
     # ------------------------------------------------------------ Device --
 
@@ -1334,6 +1452,7 @@ class OpenN3DisplayApp(tk.Tk):
             return
         if self._closing:
             return
+        self._stream.opentrack.commit()  # an address that is still being typed counts
         self._hotkey.stop()
         self._stop_worker()
         if self._tasks.has_active_exclusive:

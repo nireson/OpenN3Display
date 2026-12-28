@@ -151,6 +151,7 @@ jobs:
               "OpenN3Display/_internal/device/prebuilt/analog/s2_ap_hook.bin",
               "OpenN3Display/_internal/device/prebuilt/analog/s2_cp_hook_n3.bin",
               "OpenN3Display/_internal/device/prebuilt/analog/n3_lk_load",
+              "OpenN3Display/_internal/device/prebuilt/analog/n3_head_rx",
               "OpenN3Display/_internal/device/prebuilt/analog/s2_sdr_daemon",
               "OpenN3Display/_internal/device/prebuilt/analog/n3_analog_disp"
             )

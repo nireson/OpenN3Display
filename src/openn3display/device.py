@@ -41,6 +41,13 @@ DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
 DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
 DEVICE_UI_OUT = f"{DEVICE_SCRATCH}/ui.out"
+DEVICE_HEAD_RX = "/vendor/odji_n3_head_rx"
+DEVICE_MENU_STAMP = "/vendor/odji_analog.stamp"
+DEVICE_MENU_SUPERVISOR = "/data/dji/analog/n3_menu_supervisor.sh"
+HEAD_PORT = 5573
+# The PC's end of the forward for "Plug and play". Not 5573 as well: adb looks for emulators on the odd ports from 5555
+# to 5585, and the reader takes each of its connections for a new PC and drops ours.
+HEAD_USB_PORT = 15573
 PERSIST_DIR = "/cache/upgrade_test"
 PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
 PERSIST_SCRIPT = """#!/system/bin/sh
@@ -258,6 +265,42 @@ rm -f glasses_start
 [ "$(sock)" = 1 ]
 }
 '''
+
+# Head tracking (n3_head_rx.c). su can neither see the reader nor use DJI's message bus, so these files are the only
+# way to talk to it. head_on says "<boot id> <pid>". A restart ends the stream, so a marker of an earlier boot is only a
+# file. The number comes last: without it the marker is not whole and may be of this boot.
+_HEAD_IS_ON_SH = r'''head_is_on() {
+[ -e head_on ] || return 1
+b=$(cat /proc/sys/kernel/random/boot_id); rb=; rp=
+read rb rp 2>/dev/null < head_on
+[ -z "$b" ] || [ -z "$rp" ] || [ "$rb" = "$b" ]
+}
+'''
+# The reader holds head_rx.lock until it ends, except while it repeats an unanswered stop, and then head_on is there.
+# So the lock is only tried without head_on: the reader needs it itself at the moment it clears head_on.
+# Answers OFF, STREAM (still on), LOCK (still held) or "LOCK <why it could not be tried>": flock says nothing about a
+# lock that is held.
+_HEAD_STOP_SH = f'''cd {DEVICE_SCRATCH} 2>/dev/null || {{ echo OFF; exit 0; }}
+rm -f head_start
+{_HEAD_IS_ON_SH}head_is_off() {{
+s=STREAM; e=
+! head_is_on || return 1
+s=LOCK
+[ -e head_rx.lock ] || return 0
+e=$( {{ {{ flock -n 9; }} 9< head_rx.lock; }} 2>&1 )
+}}
+head_is_off && {{ echo OFF; exit 0; }}
+echo 1 > head_stop
+i=0
+while [ $i -lt 25 ]; do
+sleep 0.2; i=$((i+1))
+head_is_off && {{ s=OFF; e=; break; }}
+done
+rm -f head_stop
+echo "$s $e"
+'''
+HEAD_STILL_ON = "The head tracking stream on the goggles didn't stop. Restart the goggles, then try again."
+HEAD_NO_ANSWER = "Could not ask the goggles. Check the cable, then try again."
 
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
@@ -809,7 +852,6 @@ class DeviceController:
         r = self.adb("forward", f"tcp:{local_port}", f"tcp:{remote_port}", timeout=10.0)
         if r.returncode != 0:
             return False, f"adb forward tcp:{local_port} tcp:{remote_port} failed: {(r.stderr or r.stdout).strip()}"
-        self._log(f"USB ADB forward active: 127.0.0.1:{local_port} -> goggles:{remote_port} (no RNDIS IP required)")
         return True, f"Forwarded tcp:{local_port} -> tcp:{remote_port}"
 
     def remove_usb_forward(self, local_port: int) -> None:
@@ -943,6 +985,78 @@ class DeviceController:
 
         self.restore_stock_ui(stability_sec=0.0)
         return False, f"Timed out after {self.cfg.listen_timeout_sec}s waiting for port {self.cfg.port} LISTEN"
+
+    def start_head_reader(self) -> Literal["ok", "no_reader", "restart"]:
+        """Ask the goggles to start the head tracking reader. Harmless when it already runs.
+
+        "no_reader": the installed goggles menu has none, or can't start it. "restart": nothing on the
+        goggles picked the request up. Raises if the goggles can't be asked.
+        """
+        r = self.shell(
+            # The file alone is not enough: the app of v0.7.0 leaves it behind, and its menu never looks at head_start.
+            f"[ -e {DEVICE_HEAD_RX} ] && grep -qs '^n3_head_rx=' {DEVICE_MENU_STAMP} "
+            f"&& grep -qs head_start {DEVICE_MENU_SUPERVISOR} || {{ echo NO_READER; exit 0; }}; "
+            # A stop request left by a cut connection would end the new reader at once.
+            f"cd {DEVICE_SCRATCH} && rm -f head_stop && echo 1 > head_start || exit 1; "
+            "i=0; while [ -e head_start ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; "
+            "[ -e head_start ] || { echo OK; exit 0; }; "
+            "rm -f head_start; echo RESTART",
+            timeout=15.0,
+        )
+        answer = (r.stdout or "").strip()
+        if r.returncode == 0 and answer == "OK":
+            return "ok"
+        if r.returncode == 0 and answer == "NO_READER":
+            return "no_reader"
+        if r.returncode == 0 and answer == "RESTART":
+            return "restart"
+        raise RuntimeError(f"Could not start the head tracking reader: {(r.stderr or answer or 'no answer').strip()}")
+
+    def cancel_head_start(self) -> None:
+        """Take back a request that nothing has picked up, so that no reader starts after the stream."""
+        try:
+            self.shell(f"rm -f {DEVICE_SCRATCH}/head_start", timeout=5.0)
+        except Exception:
+            pass
+
+    def head_stream_on(self) -> bool | None:
+        """Is the goggles' orientation stream still on? None if the goggles give no answer."""
+        try:
+            r = self.shell(
+                f"{_HEAD_IS_ON_SH}cd {DEVICE_SCRATCH} 2>/dev/null && head_is_on && echo ON || echo OFF", timeout=8.0
+            )
+        except Exception:
+            return None
+        return {"ON": True, "OFF": False}.get((r.stdout or "").strip()) if r.returncode == 0 else None
+
+    def stop_head_reader(self) -> tuple[bool, str]:
+        """End the head tracking reader. True only if its stream is off and the program has ended.
+
+        An idle reader runs on from /vendor for up to 10 s, and deleting a running file can keep
+        /vendor from going back to read-only. Also takes back a request to start it.
+        """
+        state = why = ""
+        try:
+            r = self.shell(_HEAD_STOP_SH, timeout=15.0)
+        except Exception as exc:
+            why = str(exc)
+        else:
+            state, _, why = (r.stdout or "").strip().partition(" ")
+            if r.returncode:
+                state, why = "", (r.stderr or r.stdout or "").strip()
+        if (state, why) == ("OFF", ""):
+            return True, ""
+        if state == "STREAM":
+            self._log("Head tracking: the stream on the goggles is still on after 5 s (head_on is still there).")
+            return False, HEAD_STILL_ON
+        if state == "LOCK" and not why:
+            self._log("Head tracking: the stream is off, but after 5 s a reader still runs (it holds head_rx.lock).")
+            return False, HEAD_STILL_ON
+        if state == "LOCK":
+            self._log(f"Head tracking: the stream is off, but head_rx.lock on the goggles could not be tested: {why}")
+        else:
+            self._log(f"Could not stop the head tracking reader: {f'{state} {why}'.strip() or 'no answer'}")
+        return False, HEAD_NO_ANSWER
 
     def _stop_video0_receiver(self) -> bool:
         """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL).

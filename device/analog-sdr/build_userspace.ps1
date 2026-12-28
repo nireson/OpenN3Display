@@ -38,6 +38,8 @@ try {
     if ($LASTEXITCODE) { throw 'Menu preload build failed' }
     & "$bin\aarch64-linux-android28-clang.cmd" -O2 -Wall -Wextra -Werror=incompatible-pointer-types -o build/n3_lk_load "$d/n3_lk_load.c"
     if ($LASTEXITCODE) { throw 'LK loader build failed' }
+    & "$bin\aarch64-linux-android28-clang.cmd" -O2 -Wall -Wextra -Werror=incompatible-pointer-types -o build/n3_head_rx "$d/n3_head_rx.c"
+    if ($LASTEXITCODE) { throw 'Head tracking reader build failed' }
     & "$bin\llvm-strip.exe" -o "$out/s2_sdr_daemon" build/daemon.elf
     if ($LASTEXITCODE) { throw 'Daemon strip failed' }
     & "$bin\llvm-strip.exe" -o "$out/n3_analog_disp" build/n3_analog_disp
@@ -46,6 +48,8 @@ try {
     if ($LASTEXITCODE) { throw 'Menu preload strip failed' }
     & "$bin\llvm-strip.exe" -o "$out/n3_lk_load" build/n3_lk_load
     if ($LASTEXITCODE) { throw 'LK loader strip failed' }
+    & "$bin\llvm-strip.exe" -o "$out/n3_head_rx" build/n3_head_rx
+    if ($LASTEXITCODE) { throw 'Head tracking reader strip failed' }
     if (-not $syncBundle) {
         Write-Host "Stripped userspace programs ready in $out"
         return
@@ -56,7 +60,7 @@ try {
     }
     # Bundle stamp (audit P2-3): the binaries the native menu copies to /vendor,
     # sorted by name. Must match analog_stamp_text() in src/openn3display/analog.py.
-    $stampBody = (@('die_probe', 'mod_n3_menu.so', 'n3_analog_disp', 'n3_lk_load', 's2_sdr_daemon', 's2_usb3_ctl') | ForEach-Object {
+    $stampBody = (@('die_probe', 'mod_n3_menu.so', 'n3_analog_disp', 'n3_head_rx', 'n3_lk_load', 's2_sdr_daemon', 's2_usb3_ctl') | ForEach-Object {
         "$_=" + (Get-FileHash "$out/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
     }) -join "`n"
     $stampBody += "`n"
@@ -67,7 +71,7 @@ try {
     $lines = foreach ($line in Get-Content $manifest) {
         $name = ($line -split '\s+')[1]
         $sha = (Get-FileHash "$out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp|mod_n3_menu\.so|n3_lk_load|analog\.stamp)$' -and $sha -ne $line.Split(' ')[0]) {
+        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp|mod_n3_menu\.so|n3_lk_load|n3_head_rx|analog\.stamp)$' -and $sha -ne $line.Split(' ')[0]) {
             throw "Unexpected change to $name"
         }
         "$sha  $name"

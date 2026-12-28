@@ -144,6 +144,19 @@ Plug in USB-C, click **Start streaming** and fly your simulator in the goggles: 
 - **Battery and temperature on the goggles**, not on your PC monitor.
 - **The DJI screen comes back by itself** when you stop, close the app or lose the connection.
 
+### Head tracking for PC games
+
+Turn your head, and the view in your PC game turns with it. The app sends your head movement to [OpenTrack](https://github.com/opentrack/opentrack), a free program that passes it on to the game.
+
+1. Install or update the **Settings > Analog** menu on the goggles from the **Analog** page. One of its files reads the head movement.
+2. In OpenTrack, choose the input **UDP over network** with port **4242**, choose the output your game needs, and click **Start**.
+3. On the **Stream** page, switch on **Head tracking** and click **Start streaming**.
+4. **Put the goggles on, look straight ahead and press Center**, or `Ctrl+Alt+Home`. Without this the view is shifted.
+
+It works with *Fast* and *Plug and play*. On one Goggles N3, 100 head positions a second arrived with none missing, for 5 minutes over *Fast* and 1 minute over *Plug and play*, and the video ran as well as without head tracking (with a mostly quiet PC picture, not a game). It was tried with OpenTrack and one game over *Fast*, the demo of Euro Truck Simulator 2. Not measured yet: how long the picture takes to follow your head. Not tested yet: sessions longer than 5 minutes, dropped video pictures while a game runs, other games, tilt inside a game, a linked drone, straight after an O4 flight, other firmware, and a second N3.
+
+The [head tracking guide](docs/HEAD_TRACKING.md) explains every step, and what to do when it doesn't work.
+
 <details>
 <summary><b>How the latency went from 95 ms to 25 ms</b></summary>
 
@@ -195,7 +208,7 @@ The radio path is Analog, the PC path is streaming. Only one of them runs at a t
 2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
 3. Restart the goggles when asked: unplug the cable, switch them off and on, plug the cable back in. The app checks that Analog came back.
 
-PC streaming needs no update step: its receiver is copied again at each start.
+PC streaming needs no update step: its receiver is copied again at each start. Only head tracking needs the menu on the goggles to be up to date.
 
 ### From source
 
@@ -249,7 +262,7 @@ What is written where, the backups and the way back to stock are in [Safety & Re
 
 ## Uninstall
 
-Click **Uninstall** on the **Device** page, or run `openn3display analog-uninstall-all`. Then restart the goggles. That removes the Analog menu, its files and Persistent Root. Recordings stay on the goggles.
+Click **Uninstall** on the **Device** page, or run `openn3display analog-uninstall-all`. Then restart the goggles. That removes the Analog menu, its files (also the one for head tracking) and Persistent Root. Recordings stay on the goggles. Use the version of the app that installed the menu, or a newer one: 0.7.0 doesn't know the file for head tracking and leaves it behind.
 
 If you only streamed your PC screen, nothing starts with the goggles. A small receiver and its log stay in `/data/local/tmp/odji` until you uninstall.
 
@@ -258,6 +271,7 @@ If you only streamed your PC screen, nothing starts with the goggles. A small re
 | For users | |
 |---|---|
 | [Setup guide](docs/SETUP.md) | Installing, connecting, command line, building |
+| [Head tracking](docs/HEAD_TRACKING.md) | Turning the view in a PC game with your head |
 | [Safety & Recovery](docs/SAFETY.md) | What is written where, backups, getting back to stock |
 | [Changelog](CHANGELOG.md) | What is new and what was tested |
 
@@ -294,7 +308,8 @@ OpenN3Display builds on the work of the DJI goggles research community:
 - **analog-n3** (GPL-3.0-or-later): weak-signal lock and N3 calibration findings.
 - **E420Z**: public documentation of the stream format.
 - **free-visor, tinkerglass, OpenG3 and toolya**: published research. No code was copied from them.
-- **[NatasFX](https://github.com/NatasFX)**: the low-battery beep, the antenna drawing on the goggles and several speed-ups of the Analog picture ([#57](https://github.com/nitinbngowda/OpenN3Display/pull/57)), and the measured priority of our backup recorder ([#74](https://github.com/nitinbngowda/OpenN3Display/pull/74)).
+- **[NatasFX](https://github.com/NatasFX)**: the low-battery beep, the antenna drawing on the goggles and several speed-ups of the Analog picture ([#57](https://github.com/nitinbngowda/OpenN3Display/pull/57)), the measured priority of our backup recorder ([#74](https://github.com/nitinbngowda/OpenN3Display/pull/74)), and the first head tracking research ([#18](https://github.com/nitinbngowda/OpenN3Display/pull/18)).
+- **[Fotograf38](https://github.com/Fotograf38/OpenN3Display)** (GPL-3.0-or-later): head tracking in the app, with the link to OpenTrack, the center, the states and the settings. We changed it for another source on the goggles.
 - **[ArmasF31](https://github.com/ArmasF31/dji-goggles-n3-pc-stream)**: the idea of showing battery and temperature while streaming.
 
 Tools: [NVIDIA Video Codec SDK](https://developer.nvidia.com/nvidia-video-codec-sdk), [Khronos OpenMAX IL](https://www.khronos.org/openmax/), [FFmpeg](https://ffmpeg.org/), [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools), [Zadig](https://github.com/pbatard/libwdi), [PyUSB](https://github.com/pyusb/pyusb), [libusb](https://libusb.info/), [PyInstaller](https://pyinstaller.org/) and the Barlow font. The full list with licenses is in [REFERENCES.md](docs/REFERENCES.md).

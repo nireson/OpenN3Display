@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+import gc
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -342,10 +343,13 @@ def window(request: pytest.FixtureRequest) -> Iterator[Any]:
     cls = app_mod.OpenN3DisplayApp
     quiet = {n: patch.object(cls, n, lambda self: None)
              for n in ("_watch", "_probe_gpu_async", "_register_global_hotkey", "_refresh_all_status_async")}
+    # As in Python 3.11 and later: 3.10 never deletes the command behind bind_all, and it keeps the closed window alive.
+    bind_all = patch.object(tk.Misc, "bind_all", lambda self, seq=None, func=None, add=None:
+                            self._root()._bind(("bind", "all"), seq, func, add, True))
     percent = getattr(request, "param", None)
     dpi = patch.object(cls, "winfo_fpixels", lambda self, _d: 96 * percent / 100) if percent else nullcontext()
     with patch.object(app_mod, "load_settings", return_value=StreamConfig()), \
-         patch.object(app_mod, "save_settings"), patch.object(app_mod, "RotatingLogWriter"), dpi, \
+         patch.object(app_mod, "save_settings"), patch.object(app_mod, "RotatingLogWriter"), dpi, bind_all, \
          quiet["_watch"], quiet["_probe_gpu_async"], quiet["_register_global_hotkey"], quiet["_refresh_all_status_async"]:
         for attempt in range(3):  # Tcl sometimes fails to start when many windows come and go
             try:
@@ -356,11 +360,17 @@ def window(request: pytest.FixtureRequest) -> Iterator[Any]:
                     pytest.skip(str(exc))
                 if attempt == 2:
                     raise
+                if tk._default_root is not None:  # Tk had started, and would keep the half-made window
+                    tk._default_root.destroy()
                 time.sleep(0.5)
         errors: list[str] = []
         win.report_callback_exception = lambda *e: errors.append(repr(e[1]))
         yield win
         win._destroyed = True
+        # Python may clear the window away later on another test's thread, where each picture waits a second for Tk.
+        win.theme._corners.clear()
+        win.theme._pictures.clear()
+        win.theme._sheet = None
         win.destroy()
     assert errors == []
 
@@ -387,6 +397,7 @@ def test_every_state_can_be_drawn(window: Any) -> None:
         {"goggles": goggles(), "setup": "done"}, {"goggles": goggles(), "live": Live(True, "F2", 5760, True, -9)},
         {"goggles": goggles(), "stream": "checking"}, {"goggles": goggles(), "stream": "live"},
         {"goggles": goggles(), "stream": "stopping"}, {"goggles": goggles(), "stream": "failed"},
+        *({"goggles": goggles(), "stream": "live", "head": head} for head in ("on", "restart", "no_reader")),
         {"goggles": goggles(), "uninstall": "ask"}, {"goggles": goggles(), "uninstall": "run"},
     ]
     for state in states:
@@ -587,3 +598,48 @@ def test_pictures_have_no_strip_of_their_neighbour(window: Any) -> None:
     seen = [todo.get(x, y) for x in range(todo.width()) for y in range(todo.height())
             if not todo.transparency_get(x, y)]
     assert seen and all(red - green < 60 for red, green, _blue in seen)
+
+
+@pytest.mark.parametrize("window", [100], indirect=True)
+def test_the_scroll_bar_does_not_flicker_where_it_makes_a_text_wrap(window: Any) -> None:
+    """At some heights the page fits without the bar, but not beside it: then either is fine, as long as it stays."""
+    import tkinter as tk
+
+    from openn3display.ui.widgets import Scroller
+
+    top = tk.Toplevel(window)
+    top.geometry("700x500")
+    page = Scroller(top, window.theme)
+    texts = [Text(page.body, "one two three four five six seven " * 6, window.theme.small, wrap=True) for _ in range(9)]
+    for text in texts:
+        text.pack(fill="x")
+
+    def size(width: int, height: int) -> int:
+        page.place(x=0, y=0, width=width, height=height)
+        end = time.monotonic() + 0.12
+        while time.monotonic() < end:
+            window.update()
+            time.sleep(0.002)
+        return page.body.winfo_reqheight()
+
+    bar = window.theme.px(10)
+    width = next(w for w in range(400, 700, bar) if size(w, 2000) > size(w + bar, 2000)) + bar
+    narrow, wide = size(width - bar, 2000), size(width, 2000)
+    toggles: list[bool] = []
+    pack, forget = page._bar.pack, page._bar.pack_forget
+    page._bar.pack = lambda **k: (toggles.append(True), pack(**k))  # type: ignore[method-assign]
+    page._bar.pack_forget = lambda: (toggles.append(False), forget())  # type: ignore[method-assign]
+    for height in range(wide, narrow, max(1, (narrow - wide) // 4)):
+        size(width - bar, 2000)
+        toggles.clear()
+        size(width, height)
+        assert len(toggles) <= 2, height
+    top.destroy()
+
+
+def test_no_closed_window_is_left_for_another_thread() -> None:
+    """The windows of the tests above. Python 3.11 and Tcl end the whole test run when another thread clears one away."""
+    import tkinter as tk
+
+    # headless_app() makes one without Tk inside, which any thread may clear away.
+    assert not [o for o in gc.get_objects() if isinstance(o, tk.Tk) and "tk" in vars(o)]

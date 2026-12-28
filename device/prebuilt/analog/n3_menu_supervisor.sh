@@ -5,7 +5,8 @@
 #
 # Two-context SELinux-clean architecture (zero extra /vendor files):
 #   1. `n3_menu_supervisor.sh helper` runs in u:r:dji_services:s0 and ONLY stops/starts
-#      `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` on request.
+#      `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` and the head
+#      tracking reader on request.
 #   2. `n3_menu_supervisor.sh` (default) runs in u:r:su:s0, watches `menu_trigger`,
 #      runs the launcher with a guarded UI when available, and asks the
 #      helper to restart the menu only when the UI is no longer bound.
@@ -300,7 +301,53 @@ pid_is_menu_sup() {
     return 0
 }
 
-# ---- Role 1: dji_services helper (owns ONLY dji_glasses stop/start) ----
+# Head tracking (n3_head_rx.c). su can neither use DJI's message bus nor see the reader, so the helper looks after
+# it, and after a power-on the supervisor. Shell builtins only until there is something to do: this runs in every pass.
+HEAD_RX=/vendor/odji_n3_head_rx
+HEAD_BOOT="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+HEAD_PAUSE=0
+HEAD_TOLD=""
+# Is the reader that wrote head_on ("<boot id> <pid>") still there? /proc hides other users' processes: then the
+# number alone has to do.
+head_alive() {
+    rb=""; rp=""; comm=""
+    read rb rp 2>/dev/null < "$RUN_DIR/head_on"
+    [ "$rb" = "$HEAD_BOOT" ] && kill -0 "$rp" 2>/dev/null || return 1
+    [ -r "/proc/$rp/comm" ] || return 0
+    read comm 2>/dev/null < "/proc/$rp/comm"
+    [ "$comm" = odji_n3_head_rx ]
+}
+head_run() {
+    # A new reader needs a moment to put its number into head_on, and a stop that cannot work must not start four
+    # programs a second.
+    HEAD_PAUSE=20
+    # The log may belong to another user, and a shell that cannot open it would not run the reader.
+    out="$RUN_DIR/head_rx.log"
+    (: >> "$out") 2>/dev/null || out=/dev/null
+    "$HEAD_RX" "$@" </dev/null >> "$out" 2>&1 &
+}
+head_tick() {
+    if [ -f "$RUN_DIR/head_start" ]; then
+        rm -f "$RUN_DIR/head_start"
+        if [ -x "$HEAD_RX" ]; then
+            log "Starting the head tracking reader"
+            head_run
+        else
+            log "Head tracking asked for, but there is no $HEAD_RX"
+        fi
+    elif [ ! -f "$RUN_DIR/head_on" ] || head_alive; then
+        HEAD_PAUSE=0
+    elif [ "$HEAD_PAUSE" -gt 0 ]; then
+        HEAD_PAUSE=$((HEAD_PAUSE - 1))
+    elif [ -x "$HEAD_RX" ]; then
+        # Once for each marker, not for each try.
+        [ "$HEAD_TOLD" = "$rb $rp" ] || log "Head tracking was left on without a reader; stopping it"
+        HEAD_TOLD="$rb $rp"
+        head_run --stop
+    fi
+}
+
+# ---- Role 1: dji_services helper (owns dji_glasses stop/start and the head tracking reader) ----
 if [ "$1" = "helper" ]; then
     PIDFILE="$RUN_DIR/menu_helper.pid"
     boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
@@ -325,6 +372,7 @@ if [ "$1" = "helper" ]; then
             [ "$hp" != "$$" ] || rm -f "$HELPER_LOCK"
             exit 0
         fi
+        head_tick
         if [ -f "$CMD_STOP" ]; then
             rm -f "$CMD_STOP"
             log "Helper: stopping dji_glasses cleanly..."
@@ -381,6 +429,8 @@ wait_stock_ui() {
 ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
 case "$ctx" in
     *start_dji_system*)
+        # Requests from before the power-on. head_on stays: head_tick clears it.
+        rm -f "$RUN_DIR/head_start" "$RUN_DIR/head_stop"
         if charge_only_boot; then
             log "Charge-only boot: not attaching the Analog menu"
             [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
@@ -413,6 +463,7 @@ while true; do
     fi
     # When running in start_dji_system (cold boot, no separate helper), handle glasses_stop/start directly!
     if [ ! -f "$RUN_DIR/menu_helper.pid" ]; then
+        case "$ctx" in *start_dji_system*) head_tick ;; esac
         if [ -f "$CMD_STOP" ]; then
             rm -f "$CMD_STOP"
             log "Cold-boot supervisor: stopping dji_glasses cleanly..."

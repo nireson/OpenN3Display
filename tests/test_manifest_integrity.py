@@ -27,8 +27,8 @@ SCRIPTS = REPO / "device" / "analog-sdr"
 LISTS = (PREBUILT, ANALOG, SENDER)
 # Source files kept next to the sender binary; everything else in that folder ships.
 SENDER_SOURCES = {"build.ps1", "n3_dxgi_nvenc.cpp", "nvEncodeAPI.h", "nvenc_api_ver.h"}
-# build_userspace.ps1 strips these four with llvm-strip (docs/AGENT_KT.md section 5).
-STRIPPED_BY_BUILD = ("s2_sdr_daemon", "n3_analog_disp", "n3_lk_load", "mod_n3_menu.so")
+# build_userspace.ps1 strips these five with llvm-strip (docs/AGENT_KT.md section 5).
+STRIPPED_BY_BUILD = ("s2_sdr_daemon", "n3_analog_disp", "n3_lk_load", "n3_head_rx", "mod_n3_menu.so")
 _LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
 
 
@@ -122,7 +122,7 @@ def _prebuilt_elves() -> list[Path]:
 def test_every_prebuilt_elf_is_for_the_goggles() -> None:
     """An x86 host build committed by mistake would pass the checksum check and fail only on the goggles."""
     elves = _prebuilt_elves()
-    assert {p.name for p in elves} >= {"n3_video0_rx", "s2_sdr_daemon", "n3_analog_disp", "n3_lk_load", "mod_n3_menu.so"}
+    assert {p.name for p in elves} >= {"n3_video0_rx", "s2_sdr_daemon", "n3_analog_disp", "n3_lk_load", "n3_head_rx", "mod_n3_menu.so"}
     for p in elves:
         data = p.read_bytes()
         if p.suffix == ".so":

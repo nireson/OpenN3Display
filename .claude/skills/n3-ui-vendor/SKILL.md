@@ -20,6 +20,7 @@ N3 runs SELinux **Enforcing** across three distinct contexts (`docs/AGENT_KT.md`
 **Implication:**
 - `n3_analog_launcher.sh` and `s2_rf_switch.sh` inspect `/proc/self/attr/current` (`CUR_CTX`): under `:su:` they run `/data/dji/analog/*`; under `dji_services`/`start_dji_system` they run `/vendor/odji_*` flat binaries (`mkdir` under `/vendor/` is avoided).
 - Keep all IPC (`menu_trigger`, `analog.cmd`, `analog.status`, `analog-on`, `analog-ack`, `dvr.request`, `no_menu`, `no_guard`, `disp.pid`) in `/data/local/tmp/odji/` (`shell_data_file`), never `/tmp`.
+- The head tracking reader (`/vendor/odji_n3_head_rx`) is started only by `head_tick` in `n3_menu_supervisor.sh`, which also sends the stop when a reader died: in the helper's loop, or in the cold-boot supervisor when there is no helper. The `su` supervisor never touches it. Before a step that replaces or deletes its file, `stop_head_reader()` must have said that the stream is off and the program has ended (`docs/SAFETY.md`, Head tracking).
 
 ## 2. Transactional `/vendor` Menu Install & Uninstall (`analog.py`)
 

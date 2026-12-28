@@ -37,6 +37,7 @@ When a new version is out, a bar at the top of the app says so. Click **Update a
 4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.
+   - **Head tracking** for PC games is a switch on the same page. It needs the **Settings > Analog** menu on the goggles (step 3, not **Use with this PC only**), also if you never fly analog. The [head tracking guide](HEAD_TRACKING.md) explains the rest.
 5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
 
 A phone or an emulator may stay connected: the app sends its ADB commands to the goggles only. Connect only one pair of goggles at a time.
@@ -74,6 +75,9 @@ openn3display stream --transport usb-adb --bitrate 12M --fps 60
 
 # Native sender only: cap the encode rate on 144 Hz+ desktops, and set how long to retry after a link drop
 openn3display stream --fps 60 --max-fps 60 --reconnect-sec 10
+
+# With head tracking for PC games (needs the Settings > Analog menu on the goggles, see HEAD_TRACKING.md)
+openn3display stream --headtrack --opentrack 127.0.0.1:4242
 
 # Or explicitly select legacy OMX backend
 openn3display stream --backend omx --bitrate 12M --fps 60
