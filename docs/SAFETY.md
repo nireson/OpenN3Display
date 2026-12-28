@@ -2,6 +2,8 @@
 
 > **Good news:** OpenN3Display's default **`VIDEO0 Zero-Copy` backend (`n3_video0_rx`)** runs 100% from `/data/local/tmp/odji/` and makes **ZERO writes to `/vendor`, `/system` or `/cache`**. Nothing of it starts at boot. The receiver and its log stay in that folder until you uninstall.
 
+Head tracking uses one more program on the goggles. It is a file of the optional **Settings > Analog** menu, so streaming itself still writes nothing to `/vendor` ([more](#head-tracking)).
+
 The rules below apply to everything that does write to `/vendor`: the optional **Settings > Analog** menu (part of **Install** in the app) and the legacy **`OMX` backend** (`/vendor/mod_pc_display_exp.so`, command line only). DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbox`, and `/cache`). Follow every rule strictly.
 
 ---
@@ -21,6 +23,17 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 
 **Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
 an unreleased build did, and about 1 change in 100 left the panel's link failing, which hangs the goggles after some three minutes ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)).
+
+### Head tracking
+
+**DJI's orientation stream is never left on.** `n3_head_rx` switches it on with DJI's own command, and only while the PC app is connected. Left on with nobody listening, DJI's service writes about 300 error lines a second (3 for each message) into `system.log` on `/blackbox`.
+
+- **Who switches it off:** the reader, when the app closes the connection or is silent for 3 s. If its worker process ends, the parent process does it. If both are gone, the menu's supervisor finds the marker file `head_on` and does it. `[LIVE]` on one N3, 2026-12-28: after Stop, the app killed, the cable pulled, Analog started over it, the worker, the parent and both ended, and a menu update right after a stream. Each time DJI's answer was `00`.
+- **Only DJI's answer counts.** `dji_mb_ctrl` returns exit code 0 for a refused command too `[LIVE]`. A stop counts only with `00` as the first byte of the answer. Until then it is repeated, and `head_on` stays. `[OFFLINE]` for a refused stop.
+- **If it stays on:** the app says **Restart the goggles** about a minute after the stream. A restart always ends the orientation stream `[LIVE]`. An install, update or removal of the menu doesn't begin while it is on. An Analog start waits up to 5 s for it and then goes on. `[OFFLINE]`
+- **What is written:** `/vendor/odji_n3_head_rx`, only as part of the menu's transaction described below. While it runs, small files in `/data/local/tmp/odji/` (`head_start`, `head_stop`, `head_on`, `head_rx.lock`, `head_rx.log`, the log at most about 64 KB). Nothing else is new.
+- **Uninstall** with the version that installed it, or a newer one. The app of v0.7.0 doesn't know the file and leaves it in `/vendor`.
+- **Not tested:** a linked drone, straight after an O4 link, other firmware, a second N3.
 
 ## Atomic `/vendor` Push Protocol & Built-In Safety Guards
 
@@ -59,7 +72,7 @@ openn3display uninstall-persist
 5. **Recovery if `/cache` is formatted or DJI firmware updates:** If `/cache` is wiped or a future DJI firmware update changes `upgrade_test` behavior, the goggles simply boot 100% stock (never bricking `/vendor` or `/system`). Do **not** re-install Persistent Root on an unverified firmware version until `device/compatibility.json` is updated.
 
 ### Optional Native DJI `Settings → Analog` Menu (`/vendor/mod_n3_menu.so` & `/vendor/odji_*`) Safety & Removal
-PC-tethered 5.8 GHz Analog mode runs 100% from `/data/dji/analog/` with **zero `/vendor` writes**. Only the optional standalone native DJI **`Settings → Analog`** menu writes `/vendor/mod_n3_menu.so` plus flat helper binaries (`/vendor/odji_die_probe`, `/vendor/odji_s2_usb3_ctl`, `/vendor/odji_s2_sdr_daemon`, `/vendor/odji_n3_analog_disp`, `/vendor/odji_n3_lk_load`, required so cold-boot `u:r:start_dji_system:s0` can execute them under N3 Enforcing SELinux without a PC — never touching any stock `.so`):
+PC-tethered 5.8 GHz Analog mode runs 100% from `/data/dji/analog/` with **zero `/vendor` writes**. Only the optional standalone native DJI **`Settings → Analog`** menu writes `/vendor/mod_n3_menu.so` plus flat helper binaries (`/vendor/odji_die_probe`, `/vendor/odji_s2_usb3_ctl`, `/vendor/odji_s2_sdr_daemon`, `/vendor/odji_n3_analog_disp`, `/vendor/odji_n3_lk_load`, `/vendor/odji_n3_head_rx`, required so cold-boot `u:r:start_dji_system:s0` can execute them under N3 Enforcing SELinux without a PC — never touching any stock `.so`):
 - **Pre-write checks:** `device/compatibility.json` hardware/firmware compatibility check, verified `/vendor` partition backups (`C:\n3-backup`), offline ELF64/AArch64 validation (`elf_validate.py`), battery `>= 40%`, graceful `setprop dji.glasses_service 0` → `SIGTERM` stop before install, two-phase transactional staging + rollback, guaranteed `finally: mount -o remount,ro /vendor` + `_vendor_is_ro()` verification, and SHA-256/MD5 + `0x1c00` bind verification (auto-restores stock UI on any failure).
 - **Interrupted install or removal:** the goggles own the `/vendor` write window. A guard script on the device remounts `/vendor` read-only when the PC reports it is done or after 180 s, and it ignores the hangup when the PC sleeps, adb restarts or the cable is pulled. The old files stay next to the new ones as `/vendor/.odji_prev_*` until the new state passes its SHA-256 and UI checks. If a change was cut off, click **Repair** (or **Uninstall**) in the app, or run `openn3display analog-update`: the app first finishes the old change if it had been verified, or rolls it back if not. The interrupted cases are covered by offline tests and have not been tried on hardware. If the goggles lose power during the window, `/vendor` is mounted read-only again at the next boot.
 - **No change while Analog runs:** menu changes are refused while an Analog or DVR process, its PID file or a fresh `analog.status` is present, and the app window will not close during a `/vendor` change.

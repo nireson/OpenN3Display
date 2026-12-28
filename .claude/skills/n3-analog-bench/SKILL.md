@@ -94,4 +94,5 @@ Confirm before finishing:
 - `/vendor` is `ro`
 - `glasses=running`, `prop=1`, `sock=1`
 - `gfsk=running`, `perf=running`, `media=running`
+- `/data/local/tmp/odji/head_on` is gone (DJI's orientation stream is off)
 - No leftover `.saved` pause markers in `/data/local/tmp/odji/` unless intentional.

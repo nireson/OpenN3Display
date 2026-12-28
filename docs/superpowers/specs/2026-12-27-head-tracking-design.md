@@ -1,6 +1,6 @@
 # Head tracking for PC games: design
 
-Date: 2026-12-27. Status: approved by the owner on 2026-12-27. Nothing here is built yet.
+Date: 2026-12-27. Status: approved by the owner on 2026-12-27, built and measured on one N3 on 2026-12-28. Results and what is still open: `docs/HARDWARE_AND_HEADTRACKING.md` §5.4 and `docs/AGENT_KT.md` §7, item 19.
 
 ## What and why
 
@@ -43,9 +43,9 @@ OpenTrack. `Ctrl+Alt+Home` makes the current direction straight ahead.
 | 38,032 messages in 380 s: 100.0 a second, 0 missing, longest gap 34 ms once, 0 video frames dropped | [LIVE] same |
 | One datagram is 50 bytes: a 24 byte header, then `w x y z` (float32), microseconds (u32), 0 (u32), rate 100 (u16) | [LIVE] same |
 | Yaw to the right and pitch up are positive | [LIVE] same |
-| Roll to the right ear is positive | [OFFLINE] follows from the other two axes; others report it live |
+| Roll to the right ear is positive | [LIVE] 2026-12-28: the left ear down was held at -51 degrees, and OpenTrack's preview followed the right ear down |
 | `adb shell` (`su`) can't use DJI's message bus | [LIVE] same |
-| After a cold boot the menu supervisor runs as `start_dji_system`; the saved policy lets it run `/vendor` files, use the message bus and open a TCP port | [OFFLINE] policy file only |
+| After a cold boot the menu supervisor runs as `start_dji_system`; the saved policy lets it run `/vendor` files, use the message bus and open a TCP port | [LIVE] owner's N3, 2026-12-28, after a power-on |
 
 Recordings and scripts: `C:\Development\OpenN3Display-headtracking-research-2026-12`.
 

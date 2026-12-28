@@ -103,7 +103,7 @@ assert(!head_parse(with_float(GOOD, 24, 1.0f), 50, &p)); /* not a unit quaternio
 init(0);            assert(tick(9999) == HEAD_NONE && tick(10000) == HEAD_EXIT);
 init(0); pc(5, 1);  assert(tick(5) == HEAD_START);
 /* PC silent for 3 s, e.g. asleep; it may come back within 10 s */
-running_at(1000); ping(1000); assert(tick(3999) == HEAD_NONE && tick(4000) == HEAD_STOP);
+running_at(1000); ping(1000); msg(3900); assert(tick(3999) == HEAD_NONE && tick(4000) == HEAD_STOP); /* msg: poses still come */
 done(4100, HEAD_STOP, 1); pc(9000, 1); assert(tick(9000) == HEAD_START);
 /* connection closed: stop at once, exit 10 s later */
 running_at(1000); pc(1500, 0); assert(tick(1500) == HEAD_STOP);

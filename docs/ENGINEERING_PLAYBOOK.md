@@ -353,7 +353,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 | Loss | No growth in `holes=`, `iqdrop=`, `rtdrop=` or `freezes=` after start-up |
 | Timing | `dec_us` under the 10.5 ms ceiling, `lat_us` p50/p95, `restage=` about 0, `iqpk_kb` steady |
 | Picture | SHM3 capture opened and looked at, plus a look through the goggles |
-| Exit | `STOCK_DIGITAL`: `/vendor` `ro`, `dji_glasses` running, `0x1c00` = 1, `dji_gfsk_agent`, `sys_perf_log` and `dji_media_server` running, test clips and `exp_*` files removed |
+| Exit | `STOCK_DIGITAL`: `/vendor` `ro`, `dji_glasses` running, `0x1c00` = 1, `dji_gfsk_agent`, `sys_perf_log` and `dji_media_server` running, `head_on` gone, test clips and `exp_*` files removed |
 
 - If only part of this was seen, name the part: *"live, no VTX: QUAD4R stream starts, 337 snow frames in 16 s, 0 refusals; picture lock not tested"*. That sentence is worth more than a tick.
 - State the number of runs. An intermittent fault needs enough of them: at a 25 % failure rate, 5 clean starts still happen by luck about 1 time in 4 (0.75^5 = 0.24), 10 about 1 in 18.

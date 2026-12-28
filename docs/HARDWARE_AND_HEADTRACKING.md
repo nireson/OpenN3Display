@@ -1,6 +1,8 @@
 # DJI Goggles N3 Hardware Census & Head-Tracking Research (`e3t_zv300`, fw `01.00.0900`)
 
-This document records all **read-only hardware, subsystem, and head-tracking investigations** performed live on a **DJI Goggles N3 (`e3t_zv300`, firmware `01.00.0900`)**. Every claim below was empirically verified directly on the device (`PROVEN`).
+This document records all **read-only hardware, subsystem, and head-tracking investigations** performed live on a **DJI Goggles N3 (`e3t_zv300`, firmware `01.00.0900`)**. Every claim below was empirically verified directly on the device (`PROVEN`), except where [§5.4](#54-the-working-source-orientation-stream-to-0x1e03-2026-12-28) says otherwise.
+
+**Head tracking works since 2026-12-28**, with the source in §5.4. §5.1 to §5.3 are the search that came before. For users: [HEAD_TRACKING.md](HEAD_TRACKING.md).
 
 ---
 
@@ -79,6 +81,28 @@ Although the shared DJI `e3t` firmware tree ships generic files (`hostapd`, `wpa
 
 ### 5.3 Live `dji_mb_ctrl` Probe Result & Phase 2 Next Step
 - Running `/system/bin/dji_mb_ctrl -S test -R diag -g 28 -t 6 -s 0x15 -c 0x51 010b` inside `u:r:dji_services:s0` reached `0x1c06` cleanly and returned **`Resp message, len = 1, data: 03`** (rejected when no drone / AR session is linked).
-- **Phase 2 Roadmap for Standalone PC Head-Tracking (OpenTrack UDP `4242`):**
+- **Phase 2 Roadmap for Standalone PC Head-Tracking (OpenTrack UDP `4242`)**, as written then. Solved another way, see §5.4:
   1. Reverse-engineer M7 (`0x1902` / `bsp001`) raw IMU telemetry or `15/08` condition flags to enable standalone 3-DOF (yaw/pitch/roll) output without a linked drone.
   2. Stream standard 48-byte OpenTrack UDP (`6 × float64`: `x, y, z, yaw, pitch, roll`) from the N3 over RNDIS to `192.168.60.1:4242` simultaneously with `n3_video0_rx`.
+
+### 5.4 The Working Source: Orientation Stream to `0x1e03` (2026-12-28)
+
+`[LIVE]` is one N3, fw `01.00.0900`, no drone linked. `[OFFLINE]` was only checked on a PC.
+
+```text
+motion chip -> dji_media_server -> n3_head_rx (goggles) -- TCP 5573 --> app -- UDP 127.0.0.1:4242 --> OpenTrack -> game
+```
+
+- **Start and stop** `[LIVE]`**:** `/system/bin/dji_mb_ctrl -S test -R diag -g 25 -t 2 -s 0x15 -c 0x31` with `0100000000` and `0000000000`. No drone and no AR session is needed, and it works with `dji_glasses` stopped during a PC stream. `su` can't use the message bus: it runs in `dji_services` or `start_dji_system`.
+- **The answer** `[LIVE]`**:** the exit code is 0 for a refused command too. Only the first byte after `Resp message, len = N, data:` counts, `00` done, `03` refused.
+- **Where it arrives** `[LIVE]`**:** `dji_media_server` sends to the local datagram address `@/duss/mb/0x1e03`. One datagram is 50 bytes: a 24 byte header (`21 12 ad de` at 0, counter u32 at 12, `32 00 15 00` at 16, length 26 u32 at 20), then `w x y z` (float32, at 24), microseconds (u32, at 40), 0 (u32), rate 100 (u16).
+- **Rate** `[LIVE]`**:** "Fast", 5 min: 30,042 poses, 0 missing, 100 a second; 0 video frames dropped, 7 of 16,431 skipped (without head tracking 6 of 15,504). "Plug and play", 1 min: 6,037 poses, 0 missing.
+- **Directions** `[LIVE]`**:** right, up and right ear down are positive in the app. The last one follows from the left ear, which was held at -51 degrees. The packet to OpenTrack is `0 0 0 yaw pitch -roll`, because OpenTrack counts roll the other way. OpenTrack's preview followed all three correctly `[LIVE]`.
+- **Drift** `[LIVE]`**:** about 1 degree of yaw and of roll, 0.2 of pitch, in 3.5 min lying still. There is no position, only rotation.
+- **Near straight up or down** yaw and roll can jump together `[LIVE]`. That is how these angles work. The quaternion itself is fine.
+- **Ports** `[LIVE]`**:** 5573 on the goggles. "Plug and play" uses 15573 on the PC: adb looks for emulators on the odd ports 5555 to 5585, and its connections pushed ours out.
+- **It must be switched off again.** Why, and who does it: [SAFETY.md](SAFETY.md#head-tracking). A restart of the goggles always ends it `[LIVE]`.
+- **A real game** `[LIVE]`**:** OpenTrack 2026.1.0 (freetrack 2.0 Enhanced) and the demo of Euro Truck Simulator 2, "Fast". The view followed the head, Center worked from inside the game, and left/right could be turned around while it ran.
+- **Not tested:** a linked drone, straight after an O4 link, other firmware, a second N3, other games, tilt inside a game, the buttons for up/down and tilt on goggles, the delay between head and picture.
+
+Code: `device/analog-sdr/n3_head.h` (rules), `n3_head_rx.c` (reader), `n3_menu_supervisor.sh` (`head_tick`), `src/openn3display/head_tracker.py`.
