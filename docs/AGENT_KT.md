@@ -273,7 +273,7 @@ Never copy G3 (`e3t_zv902` `01.00.1400/1600`) offsets blindly onto N3 (`za530_li
 
 ### 7.2 Open live hardware tests
 
-What is ticked was seen on goggles, on one N3, with NTSC or without a transmitter. Open boxes are in the changelog of v0.7.0 as not tested, those of item 19 (head tracking) in its Unreleased section. Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
+What is ticked was seen on goggles, on one N3, with NTSC or without a transmitter. Open boxes are in the changelog of v0.7.0 as not tested, those of items 19 (head tracking) and 20 (uninstall) in its Unreleased section. Run each inside one radio bring-up where it is an A/B (§4 measurement rule), and end in `STOCK_DIGITAL` (§1 rule 7).
 
 1. **Gone:** the clip player on the goggles (#46, `n3_play.h`, `n3_vdec.h`) and the AVI recorder were removed on 2026-12-27, the owner's decision. DJI's album plays the clips. Results in ANALOG_RESEARCH §48, §52, §54.2.
 2. **#25 recovery and boot-loop guards** (`n3_menu_supervisor.sh`, `device.py` `PERSIST_SCRIPT`, `n3_analog_launcher.sh`) — **LIVE-VERIFIED on N3 (2026-12-22)**
@@ -416,3 +416,7 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
    - [ ] A session longer than 5 min with the app (the longest counted run). The goggles' microsecond counter starting again at 0: it runs from about the power-on, also while the stream is off, so this comes every 71.6 min and a short session can meet it. Neither the reader nor the app calculates with it (`[OFFLINE]`, `test_the_counter_and_clock_may_start_over`). Dropped and skipped video frames while a game runs (the 5 min runs had a mostly quiet PC picture, about 50 frames a second); the cable pulled and back within 10 s (it was only pulled for longer, which ends the stream).
    - [ ] Whether head tracking makes the stream start later. Four starts each, in turn (2026-12-28): 6.4 to 12.9 s with it, 7.9 to 18.7 s without. No sign that it gets slower, but too much scatter to rule out a small delay.
    - [ ] A linked drone; straight after an O4 link; other firmware; a second N3.
+20. **Uninstall leaves nothing behind** (`uninstall_everything()` in `analog.py`, `PERSIST_REMOVE` and `clear_persistent_root_leftovers()` in `device.py`; not in v0.7.0). Tested on a PC only, with the app's own commands on a pretend goggles folder (`tests/test_uninstall_leftovers.py`).
+    - [ ] After an install with menu and Persistent Root: **Uninstall**, restart. `/data/local/tmp/odji`, `/data/dji/analog`, `/vendor/odji_*`, and `persist.sh`, `persist.log` and `early_boots` in `/cache/upgrade_test` are gone, and `/vendor` equals the backup file by file.
+    - [ ] A second **Uninstall** says "Nothing of OpenN3Display is left on your goggles."
+    - [ ] With our `persist.sh` there and the trigger cleared, **Uninstall** removes it (only `dji_services` can read that folder, not su).

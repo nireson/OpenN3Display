@@ -32,7 +32,7 @@ df() { echo "fs 400000 1000 399000 1% /data"; }
 
 
 class FakeGoggles:
-    """Maps /data and /vendor into ``root``. ``cut_on`` drops the cable at the first matching command."""
+    """Maps /data, /vendor and /cache into ``root``. ``cut_on`` drops the cable at the first matching command."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -61,7 +61,7 @@ class FakeGoggles:
     def _map(self, text: str) -> str:
         base = self.root.as_posix()
         text = text.replace("/proc/sys/kernel/random/boot_id", f"{base}/boot_id")
-        for d in ("/data/", "/vendor", "/blackbox/"):
+        for d in ("/data/", "/vendor", "/blackbox/", "/cache/"):
             text = re.sub(rf"(?<![\w]){d}", f"{base}{d}", text)
         return text
 

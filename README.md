@@ -262,7 +262,7 @@ What is written where, the backups and the way back to stock are in [Safety & Re
 
 ## Uninstall
 
-Click **Uninstall** on the **Device** page, or run `openn3display analog-uninstall-all`. Then restart the goggles. That removes the Analog menu, its files (also the one for head tracking) and Persistent Root. Recordings stay on the goggles. Use the version of the app that installed the menu, or a newer one: 0.7.0 doesn't know the file for head tracking and leaves it behind.
+Click **Uninstall** on the **Device** page, or run `openn3display analog-uninstall-all`. Then restart the goggles. That removes the Analog menu, its files (also the one for head tracking) and Persistent Root. Recordings stay on the goggles. It doesn't look for other mods. Use the version of the app that installed the menu, or a newer one: 0.7.0 doesn't know the file for head tracking and leaves it behind.
 
 If you only streamed your PC screen, nothing starts with the goggles. A small receiver and its log stay in `/data/local/tmp/odji` until you uninstall.
 

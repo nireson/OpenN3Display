@@ -162,6 +162,12 @@ arm() {
 # What install_persistent_root put on the goggles. su may not read /cache/upgrade_test,
 # and asking the USB helper restarts ADB, so the script's hash is kept here as well.
 PERSIST_RECORD = "/data/dji/.n3_persist.sha256"
+# Run by dji_services in PERSIST_DIR. persist.sh goes first: its re-arm loop stops when the file is gone.
+# A start command for another script stays, with its trigger.
+PERSIST_REMOVE = (
+    "S=UP_INFO_BLK_UP_TEST_SAVED_CMD; rm -f persist.sh; "
+    "grep -q upgrade_test/persist.sh $S && rm -f $S upgrade_info; rm -f persist.log early_boots; sync"
+)
 PERSIST_HASH = hashlib.sha256(PERSIST_SCRIPT.encode("utf-8")).hexdigest()
 
 PersistState = Literal["on", "older", "restart", "off"]
@@ -1388,7 +1394,7 @@ class DeviceController:
         rc, err = self.run_in_dji_services(cmd)
         if rc != 0:
             return False, "", f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
-        raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
+        raw = self.shell(f"cat {probe_out} 2>/dev/null; rm -f {probe_out}").stdout.strip()
         m = re.match(r"([0-9a-fA-F]{64})\b", raw)
         if not m and not raw.startswith("ARMED"):
             return False, "", "NOT INSTALLED"
@@ -1579,8 +1585,20 @@ class DeviceController:
             "Next step: reboot goggles once and click Refresh Status to verify untethered boot re-arm.",
         )
 
+    def clear_persistent_root_leftovers(self) -> tuple[bool, str]:
+        """Remove what a Persistent Root that is no longer armed left in /cache/upgrade_test.
+
+        DJI's program clears the trigger at every start, so persist.sh and its logs stay when the script
+        could not arm the next start. Another program's persist.sh stays (every release's script names OpenN3Display).
+        """
+        rc, err = self.run_in_dji_services(
+            f"cd {PERSIST_DIR} || exit 0; [ ! -f persist.sh ] || grep -q OpenN3Display persist.sh || exit 0; "
+            + PERSIST_REMOVE
+        )
+        return rc == 0, err
+
     def uninstall_persistent_root(self) -> tuple[bool, str]:
-        """Remove `/cache/upgrade_test/persist.sh` and trigger files so goggles boot 100% stock."""
+        """Remove `/cache/upgrade_test/persist.sh` and trigger files, so that nothing of it runs at the next start."""
         if self.cfg.auto_enable_adb:
             ok_adb, msg_adb = self.enable_adb_session()
             if not ok_adb:
@@ -1588,9 +1606,7 @@ class DeviceController:
 
         self._log("Removing /cache/upgrade_test persistence files...")
         rc, err = self.run_in_dji_services(
-            # persist.sh goes first: its re-arm loop stops when the file is gone.
-            f"cd {PERSIST_DIR} || exit 0; rm -f persist.sh; "
-            "rm -f UP_INFO_BLK_UP_TEST_SAVED_CMD upgrade_info persist.log early_boots; sync"
+            f"cd {PERSIST_DIR} || exit 0; " + PERSIST_REMOVE
         )
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
@@ -1604,5 +1620,5 @@ class DeviceController:
             return False, f"Persistence still appears armed after removal: {detail}"
         if detail.startswith(PERSIST_UNKNOWN):
             return False, f"Could not confirm that Persistent Root is gone: {detail}"
-        self._log("Persistent root uninstalled; goggles will boot 100% stock.")
-        return True, "Persistent root removed (goggles will boot 100% stock on next reboot)"
+        self._log("Persistent Root is removed.")
+        return True, "Persistent Root is removed. It no longer runs at the next start."

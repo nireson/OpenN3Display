@@ -23,7 +23,7 @@ from . import bundle as _bundle, package_check
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
-from .device import DEVICE_MENU_SUPERVISOR, PERSIST_UNKNOWN, DeviceController
+from .device import DEVICE_MENU_SUPERVISOR, DEVICE_SCRATCH, PERSIST_RECORD, PERSIST_UNKNOWN, DeviceController
 from .paths import bundled_analog_dir
 
 FPV_BANDS: dict[str, list[int]] = {
@@ -44,12 +44,13 @@ STAMP_FORMAT = 1
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
+DVR_FOLDER = "/data/local/tmp/odji/dvr"  # recordings of older versions and of our bench tests
 DVR_ROOTS = (
     "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
     "/mnt/media_rw/sdcard0/DCIM/OpenN3Display",
     "/sdcard/DCIM/OpenN3Display",
     "/mnt/media_rw/emulated/DCIM/OpenN3Display",
-    "/data/local/tmp/odji/dvr",
+    DVR_FOLDER,
     "/mnt/media_rw/sdcard0/DCIM/AnalG3N",
     "/sdcard/DCIM/AnalG3N",
 )
@@ -90,6 +91,19 @@ MENU_VERIFIED_MARK = "/data/dji/.n3_menu_verified"
 VENDOR_GUARD_SCRIPT = "/data/dji/.n3_vendor_guard.sh"
 VENDOR_TXN_LOCK = "/data/local/tmp/odji/vendor_txn"
 VENDOR_RW_MAX_SEC = 180
+
+# What Uninstall Everything looks for in /data and removes: one list for both, so that nothing is removed
+# without being looked for. DEVICE_SCRATCH is handled apart, because recordings in DVR_FOLDER stay.
+BUNDLE_LEFTOVERS = (
+    f"{DEVICE_ANALOG_HOME} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} {_bundle.BOOT_HOOK} /data/dji/glasses_menu.log "
+    "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
+    f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {PERSIST_RECORD}"
+)
+SCRATCH_LEFTOVERS = (
+    "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/run_pcd_exp.sh "
+    "/data/local/tmp/pc-display* /data/local/tmp/ui.out /data/local/tmp/v0.log "
+    "/data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_*"
+)
 
 # Analog/DVR must be idle before /vendor changes. Menu sessions run the flat
 # /vendor/odji_* names (comm is cut to 15 chars, so `pgrep -x` misses them) and
@@ -829,13 +843,12 @@ class AnalogController:
             + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
             + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
-            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
-            "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ] "
-            f"|| [ -e {_bundle.PREV_DIR} ] || [ -e {_bundle.STAGE_DIR} ]) && echo BUNDLE=1 || echo BUNDLE=0; "
-            "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
-            "|| [ -e /data/local/tmp/run_pcd_exp.sh ] "
-            "|| ls /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* /data/local/tmp/pc-display* >/dev/null 2>&1) "
-            "&& echo SCRATCH=1 || echo SCRATCH=0",
+            f'for f in {BUNDLE_LEFTOVERS}; do [ ! -e "$f" ] || echo BUNDLE=1; done; '
+            f'for f in {SCRATCH_LEFTOVERS}; do [ ! -e "$f" ] || echo SCRATCH=1; done; '
+            # The recordings alone are no leftover. An empty folder for them is.
+            f"if [ -n \"$(ls -A {DVR_FOLDER} 2>/dev/null)\" ]; then echo CLIPS=1; "
+            f"[ -z \"$(ls -A {DEVICE_SCRATCH} | grep -vx dvr)\" ] || echo SCRATCH=1; "
+            f"else [ ! -e {DEVICE_SCRATCH} ] || echo SCRATCH=1; fi",
             timeout=12.0,
         )
         if probe.returncode != 0:
@@ -850,6 +863,7 @@ class AnalogController:
         has_exp = "EXP=1" in out
         has_bundle = "BUNDLE=1" in out
         has_scratch = "SCRATCH=1" in out
+        kept = f"\n\nYour recordings in {DVR_FOLDER} are still there." if "CLIPS=1" in out else ""
         has_persist, persist_detail = self.dev.check_persistent_root()
         if persist_detail.startswith(PERSIST_UNKNOWN):
             if package_check.INCOMPLETE in persist_detail:
@@ -931,20 +945,21 @@ class AnalogController:
                 removed.append("Persistent Root (/cache/upgrade_test/)")
             else:
                 errors.append(f"Remove Persistent Root: {msg_p}")
+        else:
+            # Its files can stay behind after it has switched itself off.
+            ok_p, msg_p = self.dev.clear_persistent_root_leftovers()
+            if not ok_p:
+                errors.append(f"Remove what is left of Persistent Root: {msg_p}")
 
         if has_bundle or has_scratch or has_persist or has_menu or has_exp or has_sup:
             self.on_log("Removing /data/dji/analog/, /data/dji/on_boot.sh, and scratch files...")
             r_rm = self.dev.shell(
                 "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null || true; "
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
-                f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
-                "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
-                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
-                "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
-                "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
-                "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* || exit 1; "
+                f"rm -rf {BUNDLE_LEFTOVERS} {SCRATCH_LEFTOVERS} || exit 1; "
                 "[ ! -L /data/local/tmp/odji ] || exit 1; "
                 "[ -d /data/local/tmp/odji ] || exit 0; cd /data/local/tmp/odji || exit 1; "
+                "rmdir dvr 2>/dev/null; "  # only goes when it is empty
                 'for f in ./* ./.[!.]* ./..?*; do [ "$f" = ./dvr ] || rm -rf "$f" || exit 1; done; '
                 "cd .. && { rmdir odji 2>/dev/null || test -d odji/dvr; }",
                 timeout=15.0,
@@ -971,16 +986,16 @@ class AnalogController:
         if not removed:
             return (
                 True,
-                "Your goggles are already 100% stock — no OpenN3Display files were found.\n\n"
+                f"Nothing of OpenN3Display is left on your goggles.{kept}\n\n"
                 "You can safely disconnect USB and reboot your goggles to clear the temporary ADB session.",
             )
 
         items_txt = "\n".join(f"• {x}" for x in removed)
-        self.on_log("Uninstall Everything complete — goggles restored to 100% stock.")
+        self.on_log("Uninstall Everything complete.")
         return (
             True,
-            f"Successfully removed all OpenN3Display components:\n\n{items_txt}\n\n"
-            "Next step: Disconnect USB and reboot your goggles to complete restoration to 100% stock.",
+            f"Successfully removed all OpenN3Display components:\n\n{items_txt}{kept}\n\n"
+            "Next step: Disconnect USB and reboot your goggles.",
         )
 
     def is_installed(self) -> bool:

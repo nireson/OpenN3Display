@@ -668,6 +668,7 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
     ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev = MagicMock()
     ctl.dev.check_persistent_root.return_value = (False, "")
+    ctl.dev.clear_persistent_root_leftovers.return_value = (True, "")
     ctl.dev.stop_head_reader.return_value = (True, "")
     ctl.dev.restore_stock_ui.return_value = (True, "ok")
     ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="ODJI_V=1\n", stderr="")

@@ -18,6 +18,11 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - The OpenTrack sender, the center, the states and the settings come from Fotograf38's version of this project (commit `c9acc0e`), changed for the new source.
 - **Removed:** the head tracking harness of v0.6.3 (#18 by NatasFX). It decoded a message that nobody has captured. The research stays in [HEADTRACKING_PRELOG.md](docs/HEADTRACKING_PRELOG.md).
 - **Fixed:** the last row of a page could stay cut off, without a scroll bar to reach it, when the PC was busy or the display scaling high. Seen on the Stream page (the OpenTrack address) and on the Device page (a button). `[OFFLINE]`
+- **Fixed: Uninstall left some things behind.** `[OFFLINE]`
+  - The empty folder `/data/local/tmp/odji/dvr` stayed, seen on the goggles after an uninstall. It goes now. With recordings in it, it stays, and the result says so.
+  - A Persistent Root that had switched itself off left its script and logs in `/cache/upgrade_test`. They go too. A start command for another program's script stays; before, Uninstall could delete it.
+  - Some files were only removed if something else of the app was found as well. Everything Uninstall removes from `/data` is now also looked for.
+  - The messages no longer say "100% stock": the app doesn't look for other mods.
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
 
