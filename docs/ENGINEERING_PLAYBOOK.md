@@ -415,7 +415,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 
 **B. Tests and CI**
 - [ ] Full local suite passes.
-- [ ] `ci.yml` is green **on this commit**, all jobs: Linux C suites (ASan + UBSan), manifests, Windows Python matrix, native sender, Windows package. `release.yml` does not wait for it, so check by hand.
+- [ ] `ci.yml` is green **on this commit**, all jobs: Linux C suites (ASan + UBSan), manifests, Windows Python matrix, native sender, Windows package. `release.yml` does not wait for it, so check by hand. The tag itself starts no `ci.yml` run, and neither does a push that changes only `docs/`, `CHANGELOG.md`, `CLAUDE.md` or `CONTRIBUTING.md`: start one with **Run workflow** on the branch then.
 - [ ] No skipped test hides a changed area (`-rs` output read).
 
 **C. Package**
@@ -452,7 +452,7 @@ Checked on 2026-12-27 at `e1095ba`. Remove an entry when it is closed.
 | 8 B QUAD4R (`ce58e11`, `af97fa1`) | In v0.7.0. Live with a transmitter for 10 minutes at 59.9 shown pictures a second (ANALOG_RESEARCH §46.2). Open: a unit that boots `4,4,4,4` (AGENT_KT §7.2 item 6; only one N3 was tested) |
 | "QUAD cold start armed at 7.68 MSPS" (ANALOG_RESEARCH §39.3, changelog 0.6.2) | **Superseded** by A1: it was 15.36 MSPS × 8 B |
 | `quad_path_align()` "LIVE-VERIFIED" (AGENT_KT §7.2 item 3) | True for the alignment itself, not for the QUAD stream (A2) |
-| `release.yml` runs independently of `ci.yml` | A red sanitizer job does not stop a publish. Check by hand (§6 B) |
+| `release.yml` runs independently of `ci.yml` | It runs the Linux C suites (sanitizers) and the full pytest on Python 3.12 itself, and a red one stops the publish. Python 3.10 and 3.14 and the native sender build run only in `ci.yml`. Check those by hand (§6 B) |
 | FFmpeg in `release.yml` | Downloaded from a "latest release" URL without a pinned SHA-256. Zadig and OpenDJI are pinned |
 | Portable ZIP content check | Runs only in `release.yml`, at tag time |
 | `exp_race` | Never measured with its counters recorded. "0 ms gain" is unproven either way (G2). It works only with `no_rows_ahead` now, so it no longer matters for normal use |

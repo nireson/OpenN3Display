@@ -51,7 +51,7 @@ This compiles statically with `x86_64-w64-mingw32-clang++.exe`, updates `host/dx
 
 Note CI parity in `.github/workflows/ci.yml`:
 - `c-unit-tests` runs `device/pc-display/test_host.sh` and `test_pc_omx.sh` under ASan + UBSan (`ubuntu-latest`). It also runs `tests/test_head_rx.py`: the head tracking reader as a real program, with the tests that DJI's orientation stream always gets its stop. Windows skips that file and tests only the rules (`test_n3_head.c`), so after a change in `n3_head_rx.c` wait for this job before you call it tested.
-- `python-matrix-tests` tests Python `3.10`, `3.11`, `3.12` and `3.14`.
+- `python-matrix-tests` tests Python `3.10`, `3.12` and `3.14` (parallel via `pytest-xdist` with UI/timing-sensitive files run alone afterwards).
 - `build-native-sender` compiles `n3_dxgi_nvenc.cpp` and smoke-tests `--version`, invalid bounds (`exit 2`), and `--probe` (`exit 0 or 3` on headless VM).
 
 ## 5. Full Test & Packaging Gates
