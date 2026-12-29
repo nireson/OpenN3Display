@@ -50,10 +50,16 @@ jobs:
             exit 1
           fi
 
+  # The tests that Windows skips, and the sanitizers. Nothing is published when one fails.
+  c-unit-tests:
+    uses: ./.github/workflows/c-unit-tests.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
+
   build-and-publish:
     runs-on: windows-latest
     timeout-minutes: 90
-    needs: [verify]
+    needs: [verify, c-unit-tests]
     permissions:
       contents: write
     steps:

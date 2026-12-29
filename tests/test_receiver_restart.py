@@ -32,6 +32,8 @@ daemon_has_ready_marker() { return 0; }
 flock() { echo "flock $*" >> ./locks; [ "$1" != -n ] || [ ! -e ./lock_held ]; }
 sleep() { T=$((T + 1)); echo "$1" >> ./naps; world; command sleep 0.02; }
 world() { :; }
+# In world: the clock stands still until the receiver has ended. How long that takes depends on how busy the PC is.
+gone() { while [ -n "$RX_PID" ] && kill -0 "$RX_PID" 2>/dev/null; do command sleep 0.02; done; }
 reset_radio() { echo RESET >> ./resets; }
 # The receiver: ./plan has one line for each start: how it ends ("165", "0", ...) or "stay"; frames as it counts them.
 receiver() {
@@ -43,7 +45,7 @@ receiver() {
     : > ./sdr-shm.bin
     if [ "${how#stay}" != "$how" ]; then
         f=0
-        while [ ! -e "./end$n" ]; do f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
+        while [ ! -s "./end$n" ]; do f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
         how="$(cat "./end$n")"
     fi
     exit "${how:-0}"
@@ -75,7 +77,7 @@ def _starts(tmp: Path) -> list[tuple[int, str]]:
 
 def test_signal_37_is_logged_and_the_receiver_starts_again(tmp_path: Path) -> None:
     _, err = _session(tmp_path, "stay\nstay\n", """
-        [ $T != 40 ] || echo 165 > ./end1
+        [ $T != 40 ] || { echo 165 > ./end1; gone; }
         [ $T != 45 ] || cp ./rx_state ./state_down
         [ $T != 140 ] || { cp ./rx_state ./state_up; : > ./leave; }""")
     assert "WARN: the receiver ended by itself, rc=165 (signal 37)" in err
@@ -84,7 +86,7 @@ def test_signal_37_is_logged_and_the_receiver_starts_again(tmp_path: Path) -> No
     assert "[launcher] Receiver started again (try 1 of 3, F3 5765 MHz, bw 5)" in log
     starts = _starts(tmp_path)
     assert [how for _, how in starts] == ["first", "--resume"] and "STALE_SHM" not in _text(tmp_path, "starts")
-    assert 41 + 3 <= starts[1][0] <= 41 + 6           # after about 0.6 s, not at once
+    assert 40 + 3 <= starts[1][0] <= 41 + 6           # after about 0.6 s (3 ticks from T=40/41), not at once
     # the bandwidth the radio streams with, then the channel
     assert _text(tmp_path, "analog.cmd").splitlines() == [
         "set-mode analog band F ch 3 freq 5765", "set-bw 5", "set-mode analog band F ch 3 freq 5765"]
@@ -102,7 +104,7 @@ def test_the_channel_picked_meanwhile_is_used(tmp_path: Path) -> None:
 
 
 def test_three_restarts_with_growing_waits_then_a_clear_end(tmp_path: Path) -> None:
-    _, err = _session(tmp_path, "165\n139\n1\n165\nstay\n", "[ $T != 120 ] || { cp ./rx_state ./state_end; : > ./leave; }")
+    _, err = _session(tmp_path, "165\n139\n1\n165\nstay\n", "gone; [ $T != 120 ] || { cp ./rx_state ./state_end; : > ./leave; }")
     starts = _starts(tmp_path)
     # Without a picture so far the limit of three radio setups stays: no --resume.
     assert [how for _, how in starts] == ["first"] * 4
@@ -143,7 +145,7 @@ def test_restart_waits_for_whoever_works_on_the_radio(tmp_path: Path, case: str)
                                    "rm -rf ./rf-switch.lock"),
                   "stale_switch": ("mkdir ./rf-switch.lock; echo bootZ > ./rf-switch.lock/boot_id", ":")}[case]
     _session(tmp_path, "stay\nstay\n", f"""
-        [ $T != 10 ] || {{ {busy}; echo 165 > ./end1; }}
+        [ $T != 10 ] || {{ {busy}; echo 165 > ./end1; gone; }}
         [ $T != 30 ] || {{ {free}; }}
         [ $T != 50 ] || : > ./leave""")
     starts = _starts(tmp_path)
