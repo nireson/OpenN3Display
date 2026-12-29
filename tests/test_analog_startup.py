@@ -164,6 +164,7 @@ def _receiver() -> str:
     recover = _between(DAEMON, "} else if (cur_mode == 1 && fd < 0) {", "            sleep_ms(50);\n")[2:]
     return RADIO + run + ensure + f'''
 static int cur_mode, fd = -1, worker_ok = 1;
+static int resumed;   /* c_main: --resume */
 static u32 cur_freq = 5806u, cur_band = 4u, cur_ch = 5u, cur_ant = 5u;
 static u64 t_start;
 static struct odji_rsp rsp;
@@ -254,6 +255,24 @@ int main(void)
     return 0;
 }''')
     assert out == "1 1 1 0 [] 1 3\n"
+
+
+def test_a_receiver_started_again_in_flight_does_not_give_up(tmp_path: Path) -> None:
+    """--resume (issue 81): the session had a picture, so three failed setups don't end it. The next session has its limit."""
+    out = _run(tmp_path, _receiver() + r'''
+int main(void)
+{
+    resumed = 1; setup_rc = 1;
+    set_mode_analog();
+    run_s(600);
+    printf("%d %d %d ", cur_mode, setups > 10, stops);
+    cur_mode = 0; setups = 0;              /* set-mode digital */
+    set_mode_analog();
+    run_s(1500);
+    printf("%d %d %d\n", cur_mode, setups, stops);
+    return 0;
+}''')
+    assert out == "1 1 0 0 3 1\n"
 
 
 def test_a_tune_during_the_start_does_not_restart_the_count(tmp_path: Path) -> None:

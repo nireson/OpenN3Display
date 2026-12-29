@@ -317,6 +317,7 @@ static int probe_hook_live(int *fdp)
     g_hook_caps = caps; g_rf_hooked = 1; *fdp = 3; return 1;
 }
 static int cur_mode, fd = -1, worker_ok = 1;
+static int resumed;   /* c_main: --resume */
 static u32 cur_freq = 5806u, cur_band = 4u, cur_ch = 5u, cur_ant = ANT_QUAD;
 static u64 t_start;
 static struct odji_rsp rsp;

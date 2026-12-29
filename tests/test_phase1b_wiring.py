@@ -255,7 +255,8 @@ def test_new_settings_defaults_and_conf_version_stays() -> None:
     init = _function(DISP, "input_init")
     assert "ic->brightness = ic->contrast = ic->gamma = 0;" in init and "ic->sharpness = 0;" in init
     assert "ic->despike = MENU_DESPIKE_DEFAULT;" in init and "ic->mono_comb = MENU_MONO_COMB_DEFAULT;" in init
-    assert "send_picture_tuning(ic);" in _function(DISP, "load_and_apply_analog_conf")
+    assert "send_receiver_settings(ic);" in _function(DISP, "load_and_apply_analog_conf")
+    assert "send_picture_tuning(ic);" in _function(DISP, "send_receiver_settings")
     tuning = _function(DISP, "send_picture_tuning")
     assert "if (ic->despike != MENU_DESPIKE_DEFAULT)" in tuning
     assert "if (ic->mono_comb != MENU_MONO_COMB_DEFAULT)" in tuning
@@ -539,7 +540,7 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
     functions = "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
-        "load_and_apply_analog_conf"))
+        "send_receiver_settings", "load_and_apply_analog_conf"))
     work = tmp_path_factory.mktemp("conf")
     src = work / "conf_harness.c"
     src.write_text(HARNESS.replace("@DEFINES@", defines).replace("@FUNCTIONS@", functions), encoding="utf-8")

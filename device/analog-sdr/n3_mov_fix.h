@@ -200,18 +200,22 @@ out:
     return done;
 }
 /* Only for a clip that DJI's recorder has closed. clip_ms: its length as the recorder reported it.
- * 1 repaired (now or by an earlier run), 0 left alone, -1 cannot open. */
+ * 1 repaired (now or by an earlier run), 0 left alone, -1 no such file (errno). */
 static int mov_fix_file(const char *path, uint64_t clip_ms) {
     struct stat st;
     int fd = open(path, O_RDWR | MOV_FIX_FLAGS);
     if (fd < 0)
         return -1;
-    int done = -1;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
+    int done = -1, why = EINVAL; /* a folder or a device */
+    if (fstat(fd, &st))
+        why = errno;
+    else if (S_ISREG(st.st_mode)) {
         done = mov_retime(fd, clip_ms);
         mov_mark(fd);
     }
     close(fd);
+    if (done < 0)
+        errno = why;
     return done;
 }
 #endif

@@ -611,6 +611,7 @@ daemon=1
 disp=1
 note() { events="$events $1"; }
 daemon_running() { [ "$daemon" = 1 ]; }
+receiver_expected() { daemon_running; }   # a session whose receiver nobody starts again
 disp_running() { [ "$disp" = 1 ]; }
 sleep() {
     frames=$((frames + step))

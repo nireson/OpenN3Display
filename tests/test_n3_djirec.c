@@ -103,6 +103,13 @@ static struct {
     uint64_t foreign_every;       /* someone stops it this long after each start */
     uint64_t split_at, dies_at, appears_at;
     int reached_client;
+    int no_data;                  /* it says it records and writes nothing */
+    uint64_t frozen_at;           /* from then on no length and no bytes are added */
+    int time_late;                /* the length stays 0 until the file is closed */
+    int no_file, empty_file, folder; /* what is there instead of the current clip */
+    int only_head, locked;        /* a file without a picture; one that cannot be opened */
+    int gone;                     /* number of an older clip that is not there */
+    int errors;                   /* error callbacks right after the start */
 } srv;
 static struct {
     char path[8][80];
@@ -120,6 +127,7 @@ static void clip_name(char *out, size_t cap, int number) {
 }
 static int dr_watch(void);
 static void dr_on_status(void *user, int id, int status);
+static void dr_on_error(void *user, int id, int error);
 static void dr_on_died(void *user);
 static void srv_tell(int status) {
     srv.status = status;
@@ -143,7 +151,8 @@ static void server_step(void) {
         return;
     }
     if (srv.status == 3) {
-        srv.clip_ms = (int64_t)((mono_us - srv.began) / 1000);
+        if (!srv.no_data && (!srv.frozen_at || mono_us < srv.frozen_at))
+            srv.clip_ms = (int64_t)((mono_us - srv.began) / 1000);
         if (srv.split_at && mono_us >= srv.split_at) {
             srv.split_at = 0;
             srv.closed_ms += srv.clip_ms;
@@ -165,6 +174,10 @@ static void server_step(void) {
         } else if (now == 3) {
             srv.began = mono_us;
             srv.closed_ms = srv.clip_ms = 0;
+            for (int i = 0; i < srv.errors; i++) {
+                dr_on_error(NULL, 0, -100 - i);
+                dr_on_error(NULL, 3, -999); /* the stream's recorder never counts */
+            }
         } else if (now == 4) {
             srv.next = 1;
             srv.due = mono_us + srv.close_us;
@@ -242,9 +255,10 @@ static int srv_get(void *client, uint32_t *p) {
     if (!srv.there)
         return -1004;
     p[4] = (uint32_t)srv.status;
-    int64_t total = srv.closed_ms + srv.clip_ms;
+    const int late = srv.time_late && srv.status == 3;
+    int64_t total = late ? 0 : srv.closed_ms + srv.clip_ms, clip = late ? 0 : srv.clip_ms;
     memcpy((char *)p + 0x18, &total, 8);
-    memcpy((char *)p + 0x20, &srv.clip_ms, 8);
+    memcpy((char *)p + 0x20, &clip, 8);
     clip_name(path, sizeof path, srv.number);
     memcpy((char *)p + 0x54, path, sizeof path);
     return 0;
@@ -347,6 +361,30 @@ static int fake_ino(unsigned ino, int there, struct stat *st) {
     st->st_ino = (unsigned short)ino;
     return there ? 0 : -1;
 }
+static int is_clip(const char *path, int number) {
+    char name[0x100];
+    clip_name(name, sizeof name, number);
+    return !strcmp(path, name);
+}
+static int fake_stat(const char *path, struct stat *st) {
+    if (!strcmp(path, DJIREC_ACTIVE))
+        return fake_ino(mark.ino, mark.exists, st);
+    CHECK(!strncmp(path, SD, sizeof SD - 1));
+    memset(st, 0, sizeof *st);
+    st->st_mode = S_IFREG;
+    st->st_size = 5000000; /* an older clip */
+    const int now = is_clip(path, srv.number), gone = srv.gone && is_clip(path, srv.gone);
+    if (!now && !gone)
+        return 0;
+    if (gone || srv.no_file) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (srv.folder)
+        st->st_mode = S_IFDIR;
+    st->st_size = srv.empty_file ? 0 : srv.only_head ? 36000 : (off_t)srv.clip_ms * 1000;
+    return 0;
+}
 static int fake_unlink(const char *path) {
     CHECK(!strcmp(path, DJIREC_ACTIVE) && mark.exists && mark.locked);
     CHECK(srv.status <= 1 || !srv.there); /* only when nothing records any more */
@@ -368,6 +406,11 @@ static int fake_mov_fix(const char *path, uint64_t ms) {
     CHECK(fixed.n < 8);
     snprintf(fixed.path[fixed.n], sizeof fixed.path[0], "%s", path);
     fixed.ms[fixed.n++] = (long long)ms;
+    const int gone = srv.gone && is_clip(path, srv.gone);
+    if (gone || (is_clip(path, srv.number) && (srv.no_file || srv.folder || srv.locked))) {
+        errno = srv.folder ? EINVAL : srv.locked ? EACCES : ENOENT;
+        return -1;
+    }
     return ms ? 1 : 0;
 }
 static int fake_thread(void *(*run)(void *)) {
@@ -389,7 +432,7 @@ static unsigned alarm_s;
 #define fchmod(fd, mode) 0
 #define flock(fd, op) fake_flock(fd, op)
 #define fstat(fd, st) fake_ino(mark.fd_ino, 1, st)
-#define stat(path, st) fake_ino(mark.ino, mark.exists, st)
+#define stat(path, st) fake_stat(path, st)
 #define unlink(path) fake_unlink(path)
 #define access(path, mode) fake_access(path)
 #define getppid() (env.parent ? 1 : 4711)
@@ -442,6 +485,7 @@ static void fresh_process(void) { /* static data as at the start of a process */
     dr.starts = 0;
     dr.died = dr.error = dr.stop = dr.done = dr.recorded = 0;
     dr.limit = 0;
+    dr.n_errors = 0;
     dr.active = dr.news = 0;
     dr.segment = dr.frames = 0;
     dr.state[0] = dr.path[0] = 0;
@@ -772,6 +816,113 @@ static void test_orphan_stop_run(void) {
     mark.exists = mark.other_lock = 1;
     CHECK(run_stop() == 1 && mark.exists && !srv.stops);
 }
+/* It says "recording" as always, and nothing reaches the card (issue 81). */
+static void test_nothing_is_written(void) {
+    srv.no_data = srv.no_file = 1;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file")); /* our own recorder follows */
+    CHECK(seen.was_active && srv.starts == 1 && srv.stops == 1 && srv.status == 1 && !mark.exists);
+    CHECK(mono_us - seen.first_active >= 4 * S && mono_us - seen.first_active < 7 * S);
+    reset();
+    srv.no_data = srv.empty_file = 1;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:empty file") && !mark.exists);
+    reset();
+    srv.no_data = srv.folder = 1;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file") && !mark.exists);
+    /* the pilot stops before the 4 s are over: never "saved" */
+    reset();
+    srv.no_data = srv.no_file = 1;
+    env.stop_at = t0 + 3 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file") && srv.stops == 1 && !mark.exists);
+    CHECK(mono_us - env.stop_at < 3 * S / 2);
+    /* the same with the length DJI always counts, or with a file that stays */
+    reset();
+    srv.no_file = 1;
+    env.stop_at = t0 + 20 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file") && fixed.n == 1 && is_fixed(0, 42, 18000, 20000));
+    reset();
+    srv.empty_file = 1;
+    env.stop_at = t0 + 20 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:empty file"));
+    reset();
+    srv.no_data = srv.only_head = 1;
+    env.stop_at = t0 + 5 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no data"));
+    reset();
+    srv.locked = 1;
+    env.stop_at = t0 + 5 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:bad file"));
+    /* the file before a split is not there */
+    reset();
+    srv.split_at = t0 + 21 * S;
+    srv.gone = 42;
+    env.stop_at = t0 + 41 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file") && fixed.n == 2);
+    /* DJI does not close it: the marker stays, --djirec-stop follows */
+    reset();
+    srv.no_data = srv.no_file = 1;
+    srv.close_us = 3600 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:recorder lost") && mark.exists);
+    /* it ends by itself without a clip: no more tries with it */
+    reset();
+    srv.no_data = srv.no_file = 1;
+    srv.foreign_every = 2 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:no file") && srv.starts == 1 && !mark.exists);
+    /* the card is full or gone: ours could not write either */
+    reset();
+    srv.no_data = srv.no_file = 1;
+    env.full_at = t0 + 2 * S;
+    CHECK(run_worker() == 0 && !strcmp(seen.state, "error:storage full") && !mark.exists);
+}
+static void test_length_or_bytes_are_enough(void) {
+    srv.time_late = 1; /* the length only comes with the end */
+    env.stop_at = t0 + 31 * S;
+    CHECK(run_worker() == 0 && !strcmp(seen.state, "saved") && srv.starts == 1 && is_fixed(0, 42, 29500, 30500));
+}
+static void test_clip_stops_growing(void) {
+    srv.frozen_at = t0 + 20 * S;
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:stalled"));
+    CHECK(mono_us - srv.frozen_at >= 6 * S - S && mono_us - srv.frozen_at < 9 * S);
+    CHECK(srv.stops == 1 && srv.status == 1 && !mark.exists); /* ended before ours starts */
+    CHECK(fixed.n == 1 && is_fixed(0, 42, 18000, 20000));     /* and what is there is kept */
+    /* a pause of less than 6 s is none, and a stop within it saves what there is */
+    reset();
+    srv.frozen_at = t0 + 20 * S;
+    env.stop_at = t0 + 23 * S;
+    CHECK(run_worker() == 0 && !strcmp(seen.state, "saved") && fixed.n == 1);
+}
+static void test_only_the_newest_file_is_empty(void) {
+    srv.split_at = t0 + 21 * S; /* DJI goes on in the next file, and the stop comes in the same moment */
+    env.stop_at = t0 + 21 * S;
+    srv.frozen_at = t0 + 21 * S;
+    CHECK(run_worker() == 0 && !strcmp(seen.state, "saved") && !strcmp(seen.file, SD "DJI_0042.MOV"));
+}
+static void test_left_over_clip_that_is_none(void) {
+    srv.status = 3;
+    srv.began = t0 - 30 * S;
+    srv.number = 42;
+    srv.no_file = 1;
+    mark.exists = 1;
+    strcpy(mark.text, BOOT "\n" SD "DJI_0042.MOV\n");
+    CHECK(run_stop() == 2 && srv.status == 1 && !mark.exists);
+    /* it says nothing about the recording after it */
+    reset();
+    srv.status = 3;
+    srv.began = t0 - 30 * S;
+    srv.gone = 41;
+    mark.exists = 1;
+    strcpy(mark.text, BOOT "\n" SD "DJI_0041.MOV\n");
+    env.stop_at = t0 + 20 * S;
+    CHECK(run_worker() == 0 && !strcmp(seen.state, "saved") && !strcmp(seen.file, SD "DJI_0042.MOV"));
+}
+static void test_errors_reach_the_log(void) {
+    srv.errors = 3;
+    env.stop_at = t0 + 10 * S;
+    CHECK(run_worker() == 0 && dr.n_errors == 3 && rec.errors_said == 3 && dr.errors[2] == -102);
+    reset();
+    srv.errors = 20; /* more than there is room for: the last ones */
+    env.stop_at = t0 + 10 * S;
+    CHECK(run_worker() == 0 && dr.n_errors == 20 && rec.errors_said == 20);
+}
 
 #define RUN(test) (reset(), test(), printf("PASS " #test "\n"), count++)
 int main(void) {
@@ -795,6 +946,12 @@ int main(void) {
     RUN(test_parent_gone_and_sigterm);
     RUN(test_stop_while_it_starts);
     RUN(test_orphan_stop_run);
+    RUN(test_nothing_is_written);
+    RUN(test_length_or_bytes_are_enough);
+    RUN(test_clip_stops_growing);
+    RUN(test_only_the_newest_file_is_empty);
+    RUN(test_left_over_clip_that_is_none);
+    RUN(test_errors_reach_the_log);
     printf("n3_djirec: %d scenarios passed\n", count);
     return 0;
 }

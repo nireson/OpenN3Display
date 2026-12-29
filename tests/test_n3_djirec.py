@@ -36,6 +36,12 @@ SCENARIOS = (
     "test_parent_gone_and_sigterm",
     "test_stop_while_it_starts",
     "test_orphan_stop_run",
+    "test_nothing_is_written",
+    "test_length_or_bytes_are_enough",
+    "test_clip_stops_growing",
+    "test_only_the_newest_file_is_empty",
+    "test_left_over_clip_that_is_none",
+    "test_errors_reach_the_log",
 )
 
 

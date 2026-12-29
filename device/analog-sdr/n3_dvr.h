@@ -161,9 +161,21 @@ static void record_control(input_ctl_t *ic, int want) {
     user_stop = 1;
     unlink(AVC_REQUEST);
 }
-/* DJI's recorder is out of the way: our own takes over, unless the pilot stopped meanwhile. */
-static void dji_fall_back(input_ctl_t *ic) {
-    if (user_stop || g_stop)
+/* "REC FAILED: NO FILE" in the log, "Recording failed: no file" on screen. cause: "" if it is not known. */
+static void rec_failed(const char *cause) {
+    char msg[64], shown[80];
+    snprintf(msg, sizeof msg, "REC FAILED%s%s", *cause ? ": " : "", cause);
+    for (char *c = msg; *c; c++)
+        *c = (char)toupper((unsigned char)*c);
+    snprintf(shown, sizeof shown, "Recording failed%s%s", *cause ? ": " : "", cause);
+    dvr_notify(msg, 1, shown);
+}
+/* DJI's recorder is out of the way: our own takes over, unless the pilot stopped meanwhile. cause: it left no clip,
+ * which the pilot has to know after a stop as well; NULL: nothing is known to be wrong with it. */
+static void dji_fall_back(input_ctl_t *ic, const char *cause) {
+    if (user_stop && cause && !g_stop)
+        rec_failed(cause);
+    else if (user_stop || g_stop)
         dvr_notify("DJI REC STOPPED", 0, "Recording stopped");
     else if (!sd_card_present())
         dvr_notify("DJI REC STOPPED: NO CARD", 1, "Recording stopped: no card");
@@ -174,21 +186,21 @@ static void dji_fall_back(input_ctl_t *ic) {
     }
 }
 /* DJI's worker failed. If its recording may still run, that is ended first: never two recorders at a time. */
-static void dji_failed(input_ctl_t *ic) {
+static void dji_failed(input_ctl_t *ic, const char *cause) {
     if (access(DJIREC_ACTIVE, F_OK)) {
-        dji_fall_back(ic);
+        dji_fall_back(ic, cause ? cause : "");
         return;
     }
     svc.tool = TOOL_DJI_END;
     if (svc_post(SVC_SPAWN))
         dvr_notify("DJI REC LOST - ENDING IT", 1, user_stop ? "Closing the recording" : "Recording stopped, restarting");
 }
-/* --djirec-stop has ended, or never started. */
-static void dji_ended(input_ctl_t *ic) {
+/* --djirec-stop has ended, or never started. no_clip: DJI's recorder has left none (exit code 2). */
+static void dji_ended(input_ctl_t *ic, int no_clip) {
     if (!access(DJIREC_ACTIVE, F_OK)) { /* it may still record, so ours stays off */
         dvr_notify("DJI REC DID NOT END", 1, "Recording failed, restart the goggles");
     } else
-        dji_fall_back(ic);
+        dji_fall_back(ic, no_clip ? "" : NULL);
 }
 /* state= and segment= of the worker's avc.status; small file on /data. */
 static int avc_status_read(int *active, char *state, size_t cap, unsigned *segment, char *file, size_t fcap) {
@@ -281,12 +293,12 @@ static void dvr_collect(input_ctl_t *ic) {
         }
         if (svc.tool == TOOL_DJI_END) {
             if (!worker)
-                dji_ended(ic);
+                dji_ended(ic, 0);
         } else if (!worker || user_stop) { /* stopped while spawning: let it exit and reap it */
             unlink(AVC_REQUEST);
             if (!user_stop) {
                 if (svc.tool == TOOL_DJI)
-                    dji_failed(ic);
+                    dji_failed(ic, NULL);
                 else
                     dvr_notify("MP4 START FAILED", 1, "Recording failed");
             }
@@ -308,10 +320,10 @@ static void dvr_poll(input_ctl_t *ic) {
             const char *cause = !strncmp(state, "error:", 6) ? state + 6 : NULL;
             const int failed = !WIFEXITED(status) || WEXITSTATUS(status);
             if (svc.tool == TOOL_DJI_END) {
-                dji_ended(ic);
+                dji_ended(ic, WIFEXITED(status) && WEXITSTATUS(status) == 2);
             } else if (svc.tool == TOOL_DJI && (failed || (term_sent && !user_stop))) { /* it obeys our SIGTERM with 0 */
                 unlink(AVC_STATUS);
-                dji_failed(ic);
+                dji_failed(ic, cause);
             } else if (failed) {
                 unlink(AVC_STATUS);
                 int locked = cause && !strcmp(cause, "no access");

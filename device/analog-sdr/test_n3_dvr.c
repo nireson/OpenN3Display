@@ -1032,7 +1032,8 @@ static void test_dji_user_stop_wins_at_every_step(void) {
         worker_status(0, "", 0, code ? "error:recorder lost" : "stopped");
         worker_exits(code);
         poll_after(300);
-        CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped"));
+        CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), code ? "Recording failed: recorder lost" : "Recording stopped"));
+        CHECK(dvr_notice_bad == !!code);
     }
     /* the worker is killed after the stop: DJI's recording is still ended, and nothing follows */
     reset();
@@ -1086,6 +1087,62 @@ static void test_dji_user_stop_wins_at_every_step(void) {
         poll_after(300);
         CHECK(!worker && proc.spawns == 2);
     }
+}
+
+/* DJI's recorder said that it recorded, and there is no clip (issue 81). */
+static void test_dji_recorded_nothing(void) {
+    static const char *const causes[] = {"no file", "empty file", "no data", "bad file", "stalled"};
+    for (unsigned i = 0; i < sizeof causes / sizeof *causes; i++) {
+        char state[48], shown[64];
+        snprintf(state, sizeof state, "error:%s", causes[i]);
+        snprintf(shown, sizeof shown, "Recording failed: %s", causes[i]);
+        CHECK(strlen(shown) <= 40);
+        /* seen while it records: ours goes on */
+        reset();
+        start_dji();
+        dji_records(4);
+        worker_status(0, CLIP_DJI, 0, state);
+        worker_exits(1);
+        poll_after(300);
+        own_mp4_runs(2, "Using our own recorder");
+        /* seen when the pilot has stopped it: said in red, never "Saved", and nothing starts */
+        reset();
+        start_dji();
+        dji_records(2);
+        command("stop\n");
+        poll_after(100);
+        worker_status(0, CLIP_DJI, 0, state);
+        worker_exits(1);
+        poll_after(300);
+        CHECK(!worker && proc.spawns == 1 && !fs_exists("avc.request") && !fs_exists("avc.status"));
+        CHECK(!strcmp(notice(), shown) && dvr_notice_bad);
+        poll_after(5000);
+        CHECK(proc.spawns == 1 && !dvr_notice_text());
+    }
+    /* the worker was lost, and --djirec-stop finds no clip: exit code 2 */
+    for (int stop = 0; stop < 2; stop++) {
+        reset();
+        dji_lost(1);
+        if (stop)
+            record_control(&ic, 0);
+        (void)fake_unlink(P("djirec.active"));
+        worker_exits(2);
+        poll_after(300);
+        if (stop)
+            CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording failed") && dvr_notice_bad);
+        else
+            own_mp4_runs(3, "Using our own recorder");
+    }
+    /* the end of Analog shows nothing red */
+    reset();
+    start_dji();
+    dji_records(2);
+    record_control(&ic, 0);
+    g_stop = 1;
+    worker_status(0, CLIP_DJI, 0, "error:no file");
+    worker_exits(1);
+    poll_after(300);
+    CHECK(!worker && proc.spawns == 1 && !dvr_notice_bad);
 }
 
 static void test_dji_no_fallback_without_card_or_session(void) {
@@ -1359,6 +1416,7 @@ int main(void) {
     RUN(test_dji_failed_and_ours_does_not_start);
     RUN(test_dji_left_over_does_not_block_the_next);
     RUN(test_dji_user_stop_wins_at_every_step);
+    RUN(test_dji_recorded_nothing);
     RUN(test_dji_no_fallback_without_card_or_session);
     RUN(test_every_start_is_djis_recorder);
     RUN(test_guard_attach_refresh_and_loss);
