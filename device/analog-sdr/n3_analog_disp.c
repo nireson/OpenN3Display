@@ -54,6 +54,7 @@
 #define PATH_DISP_STOP    "/data/local/tmp/odji/disp_stop"
 #define RF_POPUP_PATH     "/data/local/tmp/odji/rf-popup.txt" /* STATE|PCT|LINE1|LINE2 */
 #define DAEMON_PID_PATH   "/data/local/tmp/odji/sdr_daemon.pid"
+#define RX_STATE_PATH     "/data/local/tmp/odji/rx_state" /* n3_analog_launcher.sh, receiver_watch() */
 #define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"
 #define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"
 #define WAIT_DAEMON_GRACE_US 3000000ULL /* the receiver may still be starting */
@@ -1294,6 +1295,16 @@ static int wait_daemon_gone(const char *pid_path)
     return pid > 0 && kill(pid, 0) != 0 && errno == ESRCH;
 }
 
+/* Whether the launcher starts a receiver again that ended: RX_NOBODY in a session of the PC. */
+typedef enum { RX_NOBODY, RX_WATCHED, RX_RESTARTING, RX_STOPPED } rx_state;
+static rx_state rx_state_read(const char *path)
+{
+    char text[16];
+    read_tail(path, text, sizeof text);
+    return !strncmp(text, "watched", 7) ? RX_WATCHED : !strncmp(text, "restarting", 10) ? RX_RESTARTING
+         : !strncmp(text, "stopped", 7) ? RX_STOPPED : RX_NOBODY;
+}
+
 #include "n3_buzzer.h"
 
 static void *ui_reader_main(void *arg)
@@ -1519,6 +1530,53 @@ static void send_picture_tuning(const input_ctl_t *ic)
     if (p != cmd) send_analog_cmd(ic->cmd_path, cmd);
 }
 
+/* The decoder preferences, always all of them, so the receiver and this renderer agree from the first frame: at the
+ * start, and to a receiver that was started again. Never set-bw here: the receiver has read rf_bw itself before its
+ * first bandwidth write. */
+static void send_receiver_settings(const input_ctl_t *ic)
+{
+    char cmd[256];
+    snprintf(cmd, sizeof cmd,
+             "set-standard %d\n%sset-preset 1\nset-auto-level %d\n"
+             "%sset-ntsc-vflip %d\n%sset-sat %d\n",
+             ic->std_mode,
+             ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
+             ic->auto_level,
+             k_ant_cmds[ic->ant_mode],
+             ic->vsign_pos,
+             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
+    send_analog_cmd(ic->cmd_path, cmd);
+    send_picture_tuning(ic);
+}
+
+/* A new receiver knows nothing of this session: what the menu has set since, and the channel, which may have changed
+ * after the launcher wrote its set-mode. On the channel it already has, set-mode does nothing. */
+static void receiver_came_back(const input_ctl_t *ic)
+{
+    send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
+    send_receiver_settings(ic);
+    if (ic->chan.n_tries) send_tune(ic, ic->chan.tried.name, ic->chan.tried.mhz);
+    else if (ic->chan.mhz) send_tune(ic, ic->chan.name, ic->chan.mhz);
+    fprintf(stderr, "n3_analog_disp: settings sent to the new receiver\n");
+}
+
+/* The receiver ended and the picture is gone: say what happens now. For as long as it lasts, one line in the log. */
+static void receiver_notice(rx_state state)
+{
+    static rx_state said;
+    if (state == RX_RESTARTING || state == RX_STOPPED) {
+        const char *shown = state == RX_STOPPED ? "Receiver stopped, hold Back to leave" : "Receiver stopped, restarting";
+        if (state != said) {
+            dvr_notify(state == RX_STOPPED ? "RECEIVER STOPPED" : "RECEIVER RESTARTING", 1, shown);
+        } else if (!dvr_notice_text()) { /* a recorder's notice has its time */
+            snprintf(dvr_notice, sizeof dvr_notice, "%s", shown);
+            dvr_notice_bad = 1;
+            dvr_notice_until = now_us() + 4000000ULL;
+        }
+    }
+    said = state;
+}
+
 static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
 {
     send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
@@ -1585,21 +1643,7 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
     /* A saved preset= is not read: the decoder is always HYBRID. The older one (set-preset 0 in analog.cmd, until the
      * next start) decodes at about 36 fps with lat_us near 40 ms (ANALOG_RESEARCH section 37). */
     /* dvr_mode= and rec_mode= of earlier versions are not read: there is no choice of recorder (n3_dvr.h). */
-    /* Always push the decoder preferences (defaults when there is no conf), so the
-     * daemon and this renderer agree from the first frame. Never set-bw here: the
-     * receiver has read rf_bw itself before its first bandwidth write. */
-    char cmd[256];
-    snprintf(cmd, sizeof cmd,
-             "set-standard %d\n%sset-preset 1\nset-auto-level %d\n"
-             "%sset-ntsc-vflip %d\n%sset-sat %d\n",
-             ic->std_mode,
-             ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
-             ic->auto_level,
-             k_ant_cmds[ic->ant_mode],
-             ic->vsign_pos,
-             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n", ic->saturation);
-    send_analog_cmd(ic->cmd_path, cmd);
-    send_picture_tuning(ic);
+    send_receiver_settings(ic); /* the defaults when there is no conf */
     fprintf(stderr, "n3_analog_disp: %s %s (std=%d fast=%d ant=%s vsign=%d)\n",
             have_conf ? "loaded" : "defaults, no", ANALOG_CONF_PATH,
             ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
@@ -2168,7 +2212,8 @@ int main(int argc, char **argv)
         uint64_t now = now_us();
         if (!last_word && now >= daemon_check) {
             daemon_check = now + 500000ULL;
-            if (wait_daemon_gone(DAEMON_PID_PATH) && access(shm_path, F_OK) != 0)
+            const rx_state rx = rx_state_read(RX_STATE_PATH);
+            if (wait_daemon_gone(DAEMON_PID_PATH) && access(shm_path, F_OK) != 0 && (rx == RX_NOBODY || rx == RX_STOPPED))
                 last_word = "Receiver stopped - returning to O4";
         }
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
@@ -2283,8 +2328,10 @@ int main(int argc, char **argv)
                         last_commit = 0;
                         staged.gen = 0; staged.done_y = 0;
                         fprintf(stderr, "n3_analog_disp: SHM3 re-created; re-mapped %s\n", shm_path);
+                        receiver_came_back(&ic);
                         continue;
                     }
+                    receiver_notice(rx_state_read(RX_STATE_PATH));
                 }
                 const uint64_t stale_after = shm->mode == 2u ? SCAN_STEP_US : STALE_FRAME_US;
                 if (now - last_frame_us >= stale_after && now - last_stale_draw_us >= 100000ULL) {

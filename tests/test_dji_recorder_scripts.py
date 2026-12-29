@@ -140,16 +140,20 @@ def test_menu_session_watches_the_service_while_it_waits(tmp_path: Path) -> None
     _goggles(tmp_path)
     out, _ = _session(tmp_path, r"""
 bg_services_pause
+RX_PID=
+receiver_watch() { [ -z "$RX_PID" ] || echo RECEIVER; }
 alive=3
 kill() { [ "$1" = -0 ] && [ "$alive" -gt 0 ] || return 1; alive=$((alive - 1)); [ "$alive" != 1 ] || rmdir ./proc/915; }
 wait() { echo "WAIT $1"; }
 wait_renderer 77
-MEDIA_KEPT=0; alive=9; wait_renderer 78
+mkdir ./proc/915   # gone from the first part
+MEDIA_KEPT=0; alive=9; RX_PID=5; wait_renderer 78
 echo "alive=$alive"
 """)
-    # A session without the kept service waits as before: no loop, no delay.
-    assert out.index("WAIT 77") < out.index("WAIT 78") and "alive=9" in out and _paused(tmp_path)
-    assert (tmp_path / "naps").read_text().split("\n").count("sleep 0.2") == 2
+    # A session without the kept service looks after the receiver in the same way (test_receiver_restart.py).
+    assert out.index("WAIT 77") < out.index("WAIT 78") and "alive=0" in out and _paused(tmp_path)
+    assert (tmp_path / "naps").read_text().split("\n").count("sleep 0.2") == 3 + 9
+    assert out.count("RECEIVER") == 9 + 1
 
 
 def test_only_the_menu_start_waits_with_the_watch() -> None:

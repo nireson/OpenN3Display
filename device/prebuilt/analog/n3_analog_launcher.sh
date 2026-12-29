@@ -194,6 +194,14 @@ daemon_running() {
     pgrep -f '[s]2_sdr_daemon' >/dev/null 2>&1
 }
 
+# The menu's session starts a receiver again that ended by itself (receiver_watch). rx_state says so to the renderer
+# and to the guard's watcher: watched, restarting, or stopped once it has given up. No file: nobody does (PC start).
+receiver_expected() {
+    daemon_running && return 0
+    case "$(cat "$RUN_DIR/rx_state" 2>/dev/null)" in watched|restarting) return 0 ;; esac
+    return 1
+}
+
 # Menu sessions run /vendor/odji_n3_analog_disp, whose 15-character process
 # name never matches n3_analog_disp: track the renderer by pid first.
 DISP_PID="$RUN_DIR/disp.pid"
@@ -366,12 +374,132 @@ media_watch() {
     flock -u 9
 } 9< "$RUN_DIR"
 
-# Wait for the renderer $1 of this session.
+# ---- The receiver ends while the renderer goes on (issue 81: signal 37 of the kernel's real-time monitor) ----
+# Only the receiver starts again. This never resets Sparrow2: DJI's UI may be bound, and the radio still has our
+# hooks. A receiver that needs a reset asks for it itself (guard_reset_watch).
+RX_PID=       # the receiver, a child of this shell; empty: none is watched
+RX_TRIES=0    # restarts since the last RX_GOOD_S seconds of picture
+RX_WAIT=0     # turns of 0.2 s until the next one; 0: none is due
+RX_TICK=0
+RX_GOOD=0
+RX_LAST=-1
+RX_SEEN=0     # 1: this session had a picture
+RX_BW=        # and its bandwidth as set-bw takes it
+RX_TRIES_MAX=3
+RX_GOOD_S=60
+
+# $1: exit status as wait gives it. 165 is signal 37.
+exit_text() {
+    if [ "$1" -gt 128 ]; then echo "rc=$1 (signal $(($1 - 128)))"; else echo "rc=$1"; fi
+}
+# Into this session's log and into the receiver's own, which is kept after the session.
+receiver_say() {
+    echo "$1" >&2
+    echo "[launcher] $1" >>"$RUN_DIR/sdr_daemon.log"
+}
+# The last set-mode in analog.cmd: the start's, the menu's or the PC app's.
+last_set_mode() {
+    grep '^set-mode ' "$RUN_DIR/analog.cmd" 2>/dev/null | tail -n 1
+}
+# Somebody ends this session: whatever happened to the receiver, it stays off.
+session_ending() {
+    [ ! -e "$RUN_DIR/disp_stop" ] || return 0
+    if [ -e "$START_LOCK/stop" ] && ! lockdir_stale "$START_LOCK"; then return 0; fi
+    case "$(last_set_mode)" in "set-mode digital"*) return 0 ;; esac
+    return 1
+}
+# Under the recovery lock, so never beside a stop or a radio reset. 1: not now, ask again at the next turn.
+receiver_restart() {
+    flock -n 9 || return 1
+    # The radio setup that the last receiver had started goes on without it.
+    if session_ending || { [ -d "$RUN_DIR/rf-switch.lock" ] && ! lockdir_stale "$RUN_DIR/rf-switch.lock"; }; then
+        flock -u 9
+        return 1
+    fi
+    # The radio keeps the bandwidth it streams with; the menu's choice may already be the one for the next start.
+    rx_frames="$(sed -n 's/^frames=//p' "$RUN_DIR/analog.status" 2>/dev/null)"
+    case "$rx_frames" in
+        ''|0|*[!0-9]*) ;;
+        *)
+            RX_SEEN=1
+            case "$(sed -n 's/^bw=//p' "$RUN_DIR/analog.status" 2>/dev/null)" in 20) RX_BW=5 ;; 10) RX_BW=4 ;; esac
+            ;;
+    esac
+    # shellcheck disable=SC2046  # set-mode analog band R ch 5 freq 5806
+    set -- $(last_set_mode)
+    [ "${3:-}" = band ] && [ "${5:-}" = ch ] && [ "${7:-}" = freq ] && [ -n "${8:-}" ] ||
+        set -- set-mode analog band "$BAND" ch "$CH" freq "$FREQ"
+    rm -f "$RUN_DIR/sdr-shm.bin"
+    RX_TICK=0
+    RX_GOOD=0
+    RX_LAST=-1
+    # A session without a picture so far keeps the limit of three radio setups.
+    rx_how=resume
+    [ "$RX_SEEN" = 1 ] || rx_how=again
+    start_daemon_and_tune "$rx_how" "$4" "$6" "$8" "$RX_BW"
+    receiver_say "Receiver started again (try $RX_TRIES of $RX_TRIES_MAX, $4$6 $8 MHz, bw ${RX_BW:-as configured})"
+    flock -u 9
+    return 0
+} 9< "$RUN_DIR"
+# About once a second after a restart: the first new pictures end "restarting", RX_GOOD_S of them the count.
+receiver_health() {
+    [ "$RX_TRIES" -gt 0 ] || return 0
+    RX_TICK=$((RX_TICK + 1))
+    [ "$RX_TICK" -ge 5 ] || return 0
+    RX_TICK=0
+    rx_frames="$(sed -n 's/^frames=//p' "$RUN_DIR/analog.status" 2>/dev/null)"
+    case "$rx_frames" in ''|*[!0-9]*) rx_frames=-1 ;; esac
+    if [ "$RX_LAST" -ge 0 ] && [ "$rx_frames" -gt "$RX_LAST" ]; then
+        RX_GOOD=$((RX_GOOD + 1))
+        [ "$RX_GOOD" -ne 1 ] || echo watched >"$RUN_DIR/rx_state"
+        if [ "$RX_GOOD" -ge "$RX_GOOD_S" ]; then
+            RX_TRIES=0
+            receiver_say "Receiver fine for $RX_GOOD_S s after its restart"
+        fi
+    fi
+    RX_LAST="$rx_frames"
+}
+# Every 0.2 s while the renderer runs, and once after it.
+receiver_watch() {
+    if [ -n "$RX_PID" ]; then
+        if kill -0 "$RX_PID" 2>/dev/null; then
+            receiver_health
+            return 0
+        fi
+        wait "$RX_PID"
+        rx_rc=$?
+        RX_PID=
+        if session_ending; then
+            echo "Analog: receiver ended with the session, $(exit_text "$rx_rc")"
+            return 0
+        fi
+        receiver_say "WARN: the receiver ended by itself, $(exit_text "$rx_rc")"
+        if [ "$RX_TRIES" -ge "$RX_TRIES_MAX" ]; then
+            echo stopped >"$RUN_DIR/rx_state"
+            receiver_say "ERROR: Receiver stopped: it ended again after $RX_TRIES_MAX restarts"
+            return 0
+        fi
+        RX_TRIES=$((RX_TRIES + 1))
+        # 0.6, 1.6 and 3 s
+        case "$RX_TRIES" in 1) RX_WAIT=3 ;; 2) RX_WAIT=8 ;; *) RX_WAIT=15 ;; esac
+        echo restarting >"$RUN_DIR/rx_state"
+        return 0
+    fi
+    [ "$RX_WAIT" -gt 0 ] || return 0
+    RX_WAIT=$((RX_WAIT - 1))
+    [ "$RX_WAIT" -eq 0 ] || return 0
+    receiver_restart || RX_WAIT=1
+}
+
+# Wait for the renderer $1 of this session, and look after what it needs meanwhile.
 wait_renderer() {
-    while [ "$MEDIA_KEPT" = 1 ] && kill -0 "$1" 2>/dev/null; do
+    [ -z "$RX_PID" ] || echo watched >"$RUN_DIR/rx_state"
+    while kill -0 "$1" 2>/dev/null; do
         media_watch
+        receiver_watch
         sleep 0.2   # a service that starts again takes VIDEO0 after 0.6 s
     done
+    [ -z "$RX_PID" ] || receiver_watch   # it may have ended together with the renderer
     wait "$1"
 }
 
@@ -506,7 +634,7 @@ djirec_stop() {
 }
 
 stop_daemons() {
-    rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff"
+    rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff" "$RUN_DIR/rx_state"
     j=0
     n=30
     [ ! -e "$RUN_DIR/djirec.active" ] || n=60   # DJI's recorder needs longer to close a clip
@@ -653,7 +781,7 @@ stream_healthy() {
     good=0
     last=-1
     while [ "$limit" -eq 0 ] || [ "$i" -lt "$limit" ]; do
-        daemon_running || return 1
+        receiver_expected || return 1   # also while it starts again
         [ ! -e "$RUN_DIR/disp_stop" ] || return 1
         [ "$i" -lt 3 ] || disp_running || return 1
         f="$(sed -n 's/^frames=//p' "$RUN_DIR/analog.status" 2>/dev/null)" || f=-1
@@ -679,7 +807,7 @@ stream_healthy() {
 # any failure leaves it that way. n3_analog_disp turns guarded on its own once
 # the lease and the menu guard's acknowledgement match.
 session_live() {
-    daemon_running && disp_running && [ ! -e "$RUN_DIR/disp_stop" ]
+    receiver_expected && disp_running && [ ! -e "$RUN_DIR/disp_stop" ]
 }
 
 # Called with the recovery lock held, once the stream is healthy. If the
@@ -1066,15 +1194,38 @@ start_lock_release() {
 # directly never matches and every start looked like an old daemon (bench, 2026-12-14).
 daemon_has_ready_marker() { tr '\0' '\n' <"$DAEMON_BIN" 2>/dev/null | grep -q "sdr_daemon.ready"; }
 
+# $1: bg (detached from this shell), fg, or fg once more in a running session: resume, or again if that had no
+# picture yet; then $5 is its set-bw value or empty.
+# $2..$4: band, channel, MHz.
 start_daemon_and_tune() {
     rm -f "$RUN_DIR/sdr_daemon.ready"
+    RX_PID=
     # Logs are appended to (>>): every process writes at the end, whoever opened the file, and none over the others.
     if [ "$1" = bg ]; then
-        nohup "$DAEMON_BIN" </dev/null >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        # This shell ends before the receiver, so a small one waits for it and logs how it ended. The paths go in as
+        # variables: pkill -f must find the receiver, not that shell.
+        rm -f "$RUN_DIR/sdr_daemon.pid"
+        ODJI_RX="$DAEMON_BIN" ODJI_RX_PID="$RUN_DIR/sdr_daemon.pid" nohup /system/bin/sh -c '
+            "$ODJI_RX" &
+            echo "$!" > "$ODJI_RX_PID"
+            wait "$!"
+            rc=$?
+            sig=
+            [ "$rc" -le 128 ] || sig=" (signal $((rc - 128)))"
+            echo "[launcher] The receiver ended, rc=$rc$sig"' </dev/null >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        i=0
+        while [ ! -s "$RUN_DIR/sdr_daemon.pid" ] && [ "$i" -lt 20 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
     else
-        "$DAEMON_BIN" >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        rx_resume=
+        [ "$1" != resume ] || rx_resume=--resume
+        # Without the recovery lock of a restart: the receiver would keep it for as long as it lives.
+        "$DAEMON_BIN" $rx_resume 9<&- >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        RX_PID="$!"
+        echo "$RX_PID" > "$RUN_DIR/sdr_daemon.pid"
     fi
-    echo "$!" > "$RUN_DIR/sdr_daemon.pid"
     if daemon_has_ready_marker; then
         # The marker goes down right after the daemon snapshots analog.cmd, before
         # any USB work, so this normally ends within a few hundred ms.
@@ -1093,6 +1244,7 @@ start_daemon_and_tune() {
         echo "WARN: $DAEMON_BIN predates sdr_daemon.ready; reinstall the native menu so /vendor matches this launcher" >&2
         sleep 0.8
     fi
+    [ -z "${5:-}" ] || echo "set-bw $5" >> "$RUN_DIR/analog.cmd"
     echo "set-mode analog band $2 ch $3 freq $4" >> "$RUN_DIR/analog.cmd"
 }
 
@@ -1310,7 +1462,7 @@ case "$cmd" in
             do_stop --revert
             exit 1
         fi
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
         echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune bg "$BAND" "$CH" "$FREQ"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
@@ -1378,13 +1530,14 @@ case "$cmd" in
         FREQ="${3:-5806}"
         sync_runtime
         keep_old_logs
-        trap 'trap "" INT TERM HUP; do_recover --no-ui; exit 130' INT TERM HUP
+        # The signal can come while media_watch or receiver_restart holds the recovery lock, which do_recover needs.
+        trap 'trap "" INT TERM HUP; flock -u 9 2>/dev/null; do_recover --no-ui; exit 130' INT TERM HUP
         if ! prepare_live; then
             echo "ERROR: Analog preparation failed"
             do_recover --no-ui
             exit 1
         fi
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
         echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune fg "$BAND" "$CH" "$FREQ"
         attach_guard_async

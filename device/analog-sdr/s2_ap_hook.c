@@ -413,6 +413,11 @@ static __attribute__((noinline)) int rxdfe_arm_dma_wait(
     return 0;
 }
 
+#ifdef ODJI_QUAD_POWER_WEIGHTS
+#define HOOK_CAP_LSCMA 0u                 /* the weights of v0.7.0 */
+#else
+#define HOOK_CAP_LSCMA ODJI_CAP_LSCMA
+#endif
 /* PING status word: features the host must see before it uses them (older hooks return 0). */
 static uint32_t hook_caps(void)
 {
@@ -422,7 +427,7 @@ static uint32_t hook_caps(void)
                   ? ODJI_CAP_QUAD : 0u;
     if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC)
 #ifndef ODJI_QUAD_OLD_WEIGHTS
-        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP;   /* ops 8 and 9 */
+        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP | HOOK_CAP_LSCMA;   /* ops 8 and 9 */
 #else
         quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR;
 #endif
@@ -703,23 +708,31 @@ static __attribute__((noinline)) void g3_rfic_apply_live_spi(uint32_t r21, uint3
     }
 }
 
-static void g3_rfic_save_lut_once(void)
+/* Puts r25 into every step of the gain row in use, or DJI's own values back with RFIC_ROW_STOCK. No row yet: nothing. */
+#define RFIC_ROW_STOCK 0xffu
+static __attribute__((noinline)) void g3_rfic_row_write(uint32_t r25)
 {
-    if (g_rfic_lut_saved) return;
-    /* L1C DTCM pointer at 0x7126c0e0 points to DJI's 17-word 5.8 GHz RX gain LUT in SHARERAM
-     * (0x73002e34: 0x16, 0x15, 0x14, ..., 0x06). Patching this LUT makes L1C's own periodic
-     * SPI sequencer drive our exact r25 gain across CH0 (RX0/RX1) & CH1 (ANT2/ANT3) with ZERO reverts! */
+    if (!g_rfic_lut_addr) return;
+    for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) {
+        REG32(g_rfic_lut_addr + i * 4u) = r25 == RFIC_ROW_STOCK ? g_rfic_lut_orig[i] : r25;
+    }
+}
+
+/* L1C's DTCM word RFIC_LUT_PTR points to the 17-word RX gain row of the channel in SHARERAM (0x16, 0x15, ..., 0x06), and
+ * L1C's own SPI refresh takes the gain from there: with our code in the row it holds our gain. The row changes with the
+ * channel (N3: 0x73002e34 at 5865 MHz, 0x73002c0c at 5220 MHz), so this follows the pointer, and the row left behind
+ * gets DJI's values back. Returns 1 when it took a row. A row without the stock pattern is left alone. */
+static __attribute__((noinline)) int g3_rfic_follow_lut(void)
+{
     uint32_t lut = REG32(RFIC_LUT_PTR);
-    if (lut < 0x73000000u || lut > 0x73017f00u || (lut & 3u) != 0u) {
-        lut = 0x73002e34u;
-    }
-    if (REG32(lut + 0u) == 0x16u && REG32(lut + 4u) == 0x15u && REG32(lut + 8u) == 0x14u) {
-        g_rfic_lut_addr = lut;
-        for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) {
-            g_rfic_lut_orig[i] = REG32(lut + i * 4u);
-        }
-        g_rfic_lut_saved = 1;
-    }
+    if (lut < 0x73000000u || lut > 0x73017f00u || (lut & 3u) != 0u) lut = 0x73002e34u;
+    if (lut == g_rfic_lut_addr ||
+        REG32(lut + 0u) != 0x16u || REG32(lut + 4u) != 0x15u || REG32(lut + 8u) != 0x14u) return 0;
+    g3_rfic_row_write(RFIC_ROW_STOCK);                /* the row left behind */
+    g_rfic_lut_addr = lut;
+    for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) g_rfic_lut_orig[i] = REG32(lut + i * 4u);
+    g_rfic_lut_saved = 1;
+    return 1;
 }
 
 #ifndef TARGET_G3_1400
@@ -731,7 +744,7 @@ static uint32_t g_gain_steps __attribute__((used));   /* gain changes that came 
 
 static HOOK_SLOW uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint32_t out_res[4])
 {
-    g3_rfic_save_lut_once();
+    (void)g3_rfic_follow_lut();
     g3_rfic_scan_templates_once();
     int restore = (arg == 0xffu) ? 1 : 0;
     uint32_t r21, r25;
@@ -760,11 +773,7 @@ static HOOK_SLOW uint32_t g3_set_rx_gain(uint32_t arg, uint32_t rfic_mask, uint3
     g_rfic_cur_r25 = r25;
 
     /* 1. Update DJI's SHARERAM 5.8 GHz RX gain LUT so L1C never reverts r25/r2d! */
-    if (g_rfic_lut_saved && g_rfic_lut_addr != 0u) {
-        for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) {
-            REG32(g_rfic_lut_addr + i * 4u) = restore ? g_rfic_lut_orig[i] : r25;
-        }
-    }
+    g3_rfic_row_write(restore ? RFIC_ROW_STOCK : r25);
 #ifdef TARGET_G3_1400
     /* Also update L1C DTCM live current-gain shadow words if valid (G3-only) */
     if (!restore) {
@@ -837,15 +846,12 @@ static HOOK_SLOW void n3_gain_sweep(uint32_t code, uint32_t slice)
  * start, half of the starts near a VTX stayed noisy at low gain. */
 static __attribute__((noinline)) void n3_gain_inline(uint32_t code, int sweep)
 {
-    if (code != g_rfic_cur_r25 || !g_rfic_gain_custom) {
-        g3_rfic_save_lut_once();
+    if (g3_rfic_follow_lut() || code != g_rfic_cur_r25 || !g_rfic_gain_custom) {
         g3_rfic_scan_templates_once();   /* DJI's values are recorded before the first change */
         g_rfic_cur_r21 = N3_GAIN_R21;
         g_rfic_cur_r25 = code;
         g_rfic_gain_custom = 1;
-        if (g_rfic_lut_saved) {
-            for (uint32_t i = 0u; i < G3_RFIC_LUT_LEN; i++) REG32(g_rfic_lut_addr + i * 4u) = code;
-        }
+        g3_rfic_row_write(code);
         g3_rfic_apply_live_spi(N3_GAIN_R21, code, 0u);
         n3_gain_tpl_known(&g_gain_tpl, GAIN_TPL_MEM, code);
         g_warm_mean_abs  = 0u;   /* as after CMD_SET_RX_GAIN: the DC and the envelope belong to the old gain */
@@ -2132,6 +2138,8 @@ stop:
  *                               intact; the daemon blanks the run and conceals those rows (ported from djAI).
  *   bit 14 (16384): dc_fit    - CP offload: fit the DC per ~512-sample segment (s2_dcf.h) and hand the CP one
  *                               DC per segment instead of its mean tracker.
+ *   bits 20 to 23             - with bit 17 and mask 0x0f: chains left out (s2_quad_pi.h)
+ *   bits 24 to 26             - with bit 17 and mask 0x0f: the daemon's restart count for the weights (s2_quad_pi.h)
  * hdr.status packs (mean_abs << 16) | (tx_diag << 6) | (prev overruns & 0x3f); tx_diag =
  * dup2 << 9 | prev tx_full_waits << 6 | start lag behind DMA in 0.25 ms units (6 bits).
  */
@@ -2215,7 +2223,7 @@ static struct {
  * word 0 = [I0 Q0 I1 Q1] (RX0, RX1), word 1 = [I2 Q2 I3 Q3] (ANT2, ANT3). quad_pi_probe() reads it for both rates. */
 #include "s2_quad_pi.h"
 
-/* Which weights QUAD (mask 0x0f) runs with: those of s2_quad_pi.h. The comparison build (-DODJI_QUAD_OLD_WEIGHTS,
+/* Which weights QUAD (mask 0x0f) runs with: those of s2_quad_pi.h. One comparison build (-DODJI_QUAD_OLD_WEIGHTS,
  * build_hooks.ps1 -OldQuad) keeps the weights of v0.6.2 and v0.6.3 below at 10 MHz: smoothed over ~17 ms, they do not
  * follow a moving transmitter and do not turn a noisy antenna down. */
 #ifndef ODJI_QUAD_OLD_WEIGHTS
@@ -2518,7 +2526,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     if (!warm_ok || !requested) fast.quiet_samples = 0;
     if (requested && !g_rfic_tpl_scanned) {
         if (!g_rfic_cur_r21) fast.index = 12;
-        g3_rfic_save_lut_once();
+        (void)g3_rfic_follow_lut();
         g3_rfic_scan_templates_once();
     }
     if (requested && (!g_rfic_lut_saved || g_rfic_lut_addr != 0x73002e34u ||
@@ -2906,7 +2914,12 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                     uint32_t *const qdc = g_pi.w.par;   /* the DC words and, for I/Q, the weights */
                     if (QUAD_USES_PI(x2)) {
                         qma = quad_pi_probe(chunk_src, take, g_cp_need_reseed | (x2 ? QUAD_PI_X2 : 0u) |
-                                            (iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP)) : 0u));
+                                            (iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP | QUAD_PI_REQ)) : 0u));
+#ifdef QUAD_PI_LS
+                        const uint32_t pc = DWT_CYCCNT_REG - fit_c0;    /* report only */
+                        g_pi.cyc[0] = pc;
+                        if (pc > g_pi.cyc[1]) g_pi.cyc[1] = pc;
+#endif
                     }
 #ifdef ODJI_QUAD_OLD_WEIGHTS
                     else {

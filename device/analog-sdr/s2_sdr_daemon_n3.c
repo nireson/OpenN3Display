@@ -39,7 +39,9 @@ static int fast_fault, fast_active;
 #include "n3_mem_guard.h"   /* readmem/w32 never touch L1C ITCM */
 #include "video_lock.h"
 #include "n3_agc_step.h"
+#include "n3_lscma_ctrl.h"
 #include "n3_rt_budget.h"
+#include "n3_rt_sig.h"        /* signal 37 of the kernel's real-time monitor */
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
 #include "n3_lat_stats.h"   /* n3_lat_capture_us: slot.ts_us = field arrival (renderer lat_us=) */
@@ -66,6 +68,7 @@ static int fast_fault, fast_active;
 #define SYS_futex         98
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
+#define SYS_rt_sigaction  134
 #define SYS_setpriority   140
 #define SYS_sched_setscheduler 119
 #define SYS_sched_setaffinity  122
@@ -200,6 +203,8 @@ struct linux_dirent64 {
 #define ODJI_CAP_IQ_PAIR     (1u << 7)    /* ... and FM_FLG_IQ_OUT for one antenna at 20 MHz (with bit 6) */
 #define ODJI_CAP_MRC4_30M    (1u << 8)    /* ... and for mask 0x0f at 20 MHz: 2 or 4 chains combined (with bit 6) */
 #define ODJI_CAP_CHAIN_DROP  (1u << 9)    /* ... and FM_FLG_DROP_SHIFT: chains of mask 0x0f left out, for DUAL and one antenna */
+#define ODJI_CAP_LSCMA       (1u << 10)   /* ... and weights that null an interferer, started again by FM_FLG_LSCMA_SHIFT */
+#define FM_FLG_LSCMA_SHIFT   24u          /* CMD_IQ_FIELD_FM a3 bits 24..26: count of those restarts, with mask 0x0f and I/Q */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains (QUAD; 20 MHz: MRC4_30M hooks) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
@@ -266,15 +271,22 @@ static inline s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 static s64 sys_open(const char *p, int f, int m) { return sc6(SYS_openat, (u64)AT_FDCWD, (u64)p, (u64)f, (u64)m, 0, 0); }
 static s64 sys_close(int fd) { return sc6(SYS_close, (u64)fd, 0, 0, 0, 0, 0); }
 static s64 sys_lseek(int fd, s64 off, int whence) { return sc6(SYS_lseek, (u64)fd, (u64)off, (u64)whence, 0, 0, 0); }
-static s64 sys_read(int fd, void *b, size_t n) { return sc6(SYS_read, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
+/* Reads, writes and sleeps go on after a signal of the kernel's monitor (n3_rt_sig.h). */
+static s64 sys_read(int fd, void *b, size_t n) { return N3_RETRY_EINTR(sc6(SYS_read, (u64)fd, (u64)b, (u64)n, 0, 0, 0)); }
 #include "sdr_command_reader.h"
-static s64 sys_write(int fd, const void *b, size_t n) { return sc6(SYS_write, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
+static s64 sys_write(int fd, const void *b, size_t n) { return N3_RETRY_EINTR(sc6(SYS_write, (u64)fd, (u64)b, (u64)n, 0, 0, 0)); }
 static s64 sys_ioctl(int fd, u64 req, void *a) { return sc6(SYS_ioctl, (u64)fd, req, (u64)a, 0, 0, 0); }
 static s64 sys_getdents64(int fd, void *b, size_t n) { return sc6(SYS_getdents64, (u64)fd, (u64)b, (u64)n, 0, 0, 0); }
 static s64 sys_rename(const char *o, const char *n) { return sc6(SYS_renameat, (u64)AT_FDCWD, (u64)o, (u64)AT_FDCWD, (u64)n, 0, 0); }
 static s64 sys_unlink(const char *p) { return sc6(SYS_unlinkat, (u64)AT_FDCWD, (u64)p, 0, 0, 0, 0); }
 static s64 sys_mkdir(const char *p, int m) { return sc6(SYS_mkdirat, (u64)AT_FDCWD, (u64)p, (u64)m, 0, 0, 0); }
 static s64 sys_ftruncate(int fd, u64 len) { return sc6(SYS_ftruncate, (u64)fd, len, 0, 0, 0, 0); }
+/* The next finished URB; waits for it. A signal ends the wait without one (n3_rt_sig.h). */
+static s64 sys_reap_urb(int fd, void *urb) { return N3_RETRY_EINTR(sys_ioctl(fd, USBDEVFS_REAPURB, urb)); }
+static long long set_rt_action(int sig, const n3_k_sigaction *act)
+{
+    return sc6(SYS_rt_sigaction, (u64)sig, (u64)act, 0, N3_SIGSET_SIZE, 0, 0);
+}
 static void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd, u64 off)
 {
     s64 r = sc6(SYS_mmap, (u64)addr, (u64)len, (u64)prot, (u64)flags, (u64)fd, off);
@@ -287,7 +299,7 @@ static void sleep_ms(u32 ms)
     struct timespec ts;
     ts.tv_sec  = (s64)(ms / 1000u);
     ts.tv_nsec = (s64)((ms % 1000u) * 1000000u);
-    sc6(SYS_nanosleep, (u64)&ts, 0, 0, 0, 0, 0);
+    (void)N3_RETRY_EINTR(sc6(SYS_nanosleep, (u64)&ts, (u64)&ts, 0, 0, 0, 0));   /* ts: what is left */
 }
 
 static u64 now_us(void)
@@ -385,6 +397,7 @@ static u64 thread_cpu_us(void)
 static volatile u32 g_rt_drops = 0u;
 static u32 g_rt_drops_of[N3_RT_IDS];   /* the same per thread, [perf] rtd= */
 static u64 g_rt_cpu_us[N3_RT_IDS];     /* CPU time of each thread at its last check, [perf] cpu%= */
+static u64 g_usb_cpu_us;               /* the USB thread's, which has no budget: [perf] usb%= */
 static void rt_check(n3_rt_budget *b, int prio)
 {
     const u64 t = now_us();
@@ -605,11 +618,12 @@ static int spec_urb_reaped(struct usbdevfs_urb *u)
 }
 
 /* a2 is left out: it only carries the gain (0 for older hooks). A request queued with the previous gain
- * is still the next epoch, so a gain step does not break the pipelining. */
+ * is still the next epoch, so a gain step does not break the pipelining. The same goes for the count of the weights'
+ * restarts in a3: the restart then runs one epoch later. */
 static int req_eq(const struct odji_req *a, const struct odji_req *b)
 {
     return a->magic == b->magic && a->cmd == b->cmd && a->a0 == b->a0 &&
-           a->a1 == b->a1 && a->a3 == b->a3;
+           a->a1 == b->a1 && ((a->a3 ^ b->a3) & ~(7u << FM_FLG_LSCMA_SHIFT)) == 0u;
 }
 
 static int spec_consume(int fd, u32 tmo);
@@ -635,6 +649,8 @@ static void close_sparrow2_bulk10(int fd)
     sys_close(fd);
 }
 
+/* Not repeated on -EINTR: this kernel waits uninterruptibly here, and a command sent twice would put the protocol
+ * one reply out of step. */
 static s64 bulk_xfer(int fd, u32 ep, void *buf, u32 len, u32 timeout_ms)
 {
     struct usbdevfs_bulktransfer bt = { ep, len, timeout_ms, 0, buf };
@@ -720,7 +736,7 @@ static int bulk_read_exact(int fd, u8 *dst, u32 total, u32 timeout_ms)
                 for (u32 i = 0u; i < ASYNC_URB_N; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_async_urbs[i]);
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
-                    if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (sys_reap_urb(fd, &reaped) < 0) break;
                     if (spec_urb_reaped(reaped)) continue;
                     queued--;
                 }
@@ -1443,6 +1459,9 @@ static int g_iq_lift       = 0;       /* exp_iq_lift is there */
  * FM detector at 10 MHz and with the old choice of chains at 20 MHz. See ant_iq_ok(). */
 #define PATH_NO_ANT_IQ         ODJI_DIR "/no_ant_iq"
 static int g_no_ant_iq     = 0;
+/* no_lscma_restart (opt-out, read at the start): the antenna weights are never started again (n3_lscma_ctrl.h). */
+#define PATH_NO_LSCMA_RESTART  ODJI_DIR "/no_lscma_restart"
+static int g_no_lscma_restart = 0;
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
@@ -2518,6 +2537,28 @@ static void log_mem_line(void)
     g_log_max_us = 0ULL;
 }
 
+/* The monitor's signals and what the USB thread takes of Core 0's 950 ms: a short [perf] line of its own, with the
+ * first pass, once a minute, and at once when a signal has come. aux_worker_main only. */
+static void log_rt_line(u64 now)
+{
+    static u64 at_us, cpu_us;
+    static u32 said, said37;
+    const u32 sigs = __atomic_load_n(&g_rt_sigs, __ATOMIC_RELAXED), s37 = __atomic_load_n(&g_sig37, __ATOMIC_RELAXED);
+    if (at_us && sigs == said && now - at_us < 60000000ULL) return;
+    const u64 cpu = __atomic_load_n(&g_usb_cpu_us, __ATOMIC_RELAXED);
+    char m[160], *mp = m;
+    mp = buf_str(mp, "[perf] sig37="); mp = buf_u64(mp, (u64)s37);
+    mp = buf_str(mp, " rtsig=");       mp = buf_u64(mp, (u64)sigs);
+    mp = buf_str(mp, " usb%=");        mp = buf_u64(mp, at_us && now > at_us ? (cpu - cpu_us) * 100u / (now - at_us) : 0ULL);
+    if (s37 != said37) mp = buf_str(mp, " (a core reached the kernel's real-time limit)");
+    *mp++ = '\n';
+    log_write(1, m, (size_t)(mp - m));
+    at_us = now;
+    cpu_us = cpu;
+    said = sigs;
+    said37 = s37;
+}
+
 static void aux_worker_main(void)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)4, 0, 0, 0); /* background: never preempt USB3/demod */
@@ -2537,6 +2578,7 @@ static void aux_worker_main(void)
             mem_us = now_us();
             log_mem_line();
         }
+        log_rt_line(now_us());
         sc6(SYS_futex, (u64)&g_aux_seq, (u64)FUTEX_WAIT_PRIVATE, (u64)seq, 0, 0, 0);
     }
 }
@@ -2548,6 +2590,7 @@ static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX,
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static int          g_rfic_gain_unsupported = 0; /* N3: tpls=0 rb=0x0000 -> disable no-op USB AGC stalls */
 static struct n3_agc g_agc;
+static struct n3_lscma_ctrl g_lscma;   /* stream thread only, like g_agc */
 static int g_gain_v2;   /* 1 = the gain travels with every stream request (ODJI_CAP_GAIN_V2) */
 
 /* a2 of a stream request. 0 is what every hook before ODJI_CAP_GAIN_V2 has always been sent. */
@@ -2597,6 +2640,8 @@ static void reapply_rf_gain(int fd) { apply_rf_gain_idx_ex(fd, g_rf_gain_idx, 1)
 
 static int g_pol_locked    = 0;
 static u64 g_last_good_us  = 0;
+static u64 g_video_us      = 0;   /* the last locked field with sync on N3_LSCMA_ON_TIME % of its lines; for g_last_good_us
+                                   * the lock is enough, and a few false edges can hold that */
 static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
 static volatile u32 g_ant_probe_rem = 1u; /* Single 4 ms 4-chain blitz probe on fresh lock */
 /* OpenGoggles e9cc748: Frozen-scan guard against diversity probe/AGC spin loops */
@@ -3776,6 +3821,7 @@ static u32 g_bb_quad_iq;          /* USB thread publishes the actual stream rout
 static int g_par_shared;          /* snapshot for this job, published by g_par_kick */
 static int g_par_next __attribute__((aligned(64)));
 
+/* Both may come back early (a wake-up for something else, a signal): every caller looks again. */
 static void futex_wait(volatile u32 *addr, u32 expected)
 {
     sc6(SYS_futex, (u64)addr, (u64)FUTEX_WAIT_PRIVATE, (u64)expected, 0, 0, 0);
@@ -4387,6 +4433,7 @@ static void bb_signal_epoch(int reset_demod)
         u32 re = __atomic_load_n(&g_bb_reset_epoch, __ATOMIC_RELAXED) + 1u;
         __atomic_store_n(&g_bb_reset_epoch, re, __ATOMIC_RELEASE);
     }
+    n3_lscma_reset(&g_lscma);   /* also without reset_demod: every new route */
     iq_demod_flush(0);   /* the epoch starts behind every byte read so far */
     iq_tail_out();
     g_iq_restart = 1;   /* new route, channel or restart: the I/Q filter and detector start over */
@@ -4460,7 +4507,7 @@ static void spec_reap_out(int fd)
     sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_spec_urb);
     while (g_spec_urb_live) {
         struct usbdevfs_urb *u = NULL;
-        if (sys_ioctl(fd, USBDEVFS_REAPURB, &u) < 0) { g_spec_urb_live = 0; break; }
+        if (sys_reap_urb(fd, &u) < 0) { g_spec_urb_live = 0; break; }
         spec_urb_reaped(u);
     }
 }
@@ -4580,7 +4627,7 @@ static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const str
                 for (u32 i = 0u; i < ASYNC_URB_N; i++) sys_ioctl(fd, USBDEVFS_DISCARDURB, &g_async_urbs[i]);
                 while (queued > 0u) {
                     struct usbdevfs_urb *reaped = NULL;
-                    if (sys_ioctl(fd, USBDEVFS_REAPURB, &reaped) < 0) break;
+                    if (sys_reap_urb(fd, &reaped) < 0) break;
                     if (spec_urb_reaped(reaped)) continue;
                     queued--;
                 }
@@ -4935,6 +4982,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
             g_locked_ntsc = 0;
             g_pol_locked = 0;
             g_last_good_us = 0ULL;
+            __atomic_store_n(&g_video_us, 0ULL, __ATOMIC_RELAXED);
             for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
             g_ant_probe_idx = 0u;
             g_ant_probe_rem = (ant_sel == 0u) ? 1u : 0u; /* single 4 ms 4-antenna fast diversity probe! */
@@ -4954,6 +5002,21 @@ static s32 compute_rssi_dbm(u32 pk_iq)
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;
     return dbm;
+}
+
+/* One epoch of QUAD I/Q: do the weights have to start again? pk is its level, settled as in n3_lscma_ctrl.h. The count
+ * goes out with the next request that is built. */
+static void lscma_epoch(u32 pk, int settled)
+{
+    const u64 now = now_us(), seen = __atomic_load_n(&g_video_us, __ATOMIC_RELAXED);
+    const s32 dbm = compute_rssi_dbm(pk);
+    if (!n3_lscma_step(&g_lscma, now, dbm, seen != 0ULL && now < seen + N3_LSCMA_VIDEO_US, settled)) return;
+    char b[128], *p = b;
+    p = buf_str(p, "[lscma] restart n=");  p = buf_u64(p, g_lscma.count);
+    p = buf_str(p, " level=");             p = buf_s64(p, dbm);
+    p = buf_str(p, " next_ms=");           p = buf_u64(p, g_lscma.wait_us / 1000ULL);
+    *p++ = '\n';
+    log_write(1, b, (size_t)(p - b));
 }
 
 /* The decoder's view of the ring: closed holes still in reach, plus one still open at the head. wr is read
@@ -5162,6 +5225,7 @@ static void demod_worker_main(void)
             /* The fine tuning is not part of the channel the status names. */
             __atomic_store_n(&g_st_carrier_khz, cvbs_carrier_khz(g_cv) + (g_nf_override ? 0 : 1000 * g_finetune_nf), __ATOMIC_RELAXED);
             __atomic_store_n(&g_st_on_time, (u32)o.hsync_on_time, __ATOMIC_RELAXED);
+            if (o.locked && o.hsync_on_time >= N3_LSCMA_ON_TIME) __atomic_store_n(&g_video_us, t1, __ATOMIC_RELAXED);
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);
             const u32 conc = (st->rows_concealed >= conc_seen) ? (st->rows_concealed - conc_seen) : st->rows_concealed;
@@ -5378,11 +5442,14 @@ static int write_all(int fd, const void *buf, size_t len)
 /* ---- Main entry point ---- */
 int c_main(int argc, char **argv)
 {
+    /* First of all, before any thread: signal 37 would end the receiver in flight (issue 81). */
+    if (n3_rt_sig_install(set_rt_action)) err_str("[sdr] no handler for the kernel's real-time signals\n");
     sys_mkdir(ODJI_DIR, 0777);
     load_saved_scan_results();
 
     int mode_scan_once = 0;
     int scan_all = 0;
+    int resumed = 0;   /* --resume: the launcher started us again in a running session */
     const char *ppm_out = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -5397,11 +5464,13 @@ int c_main(int argc, char **argv)
             g_aspect_16_9 = (starts_with(a, "16")) ? 1 : 0;
         } else if (streq(argv[i], "--ppm") && i + 1 < argc) {
             ppm_out = argv[++i];
+        } else if (streq(argv[i], "--resume")) {
+            resumed = 1;
         } else if (streq(argv[i], "--version")) {
             out_str("AnalG3N v" ANALG3N_VERSION "\n");
             return 0;
         } else if (streq(argv[i], "--help") || streq(argv[i], "-h")) {
-            out_str("Usage: s2_sdr_daemon [--daemon | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n");
+            out_str("Usage: s2_sdr_daemon [--daemon | --resume | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n");
             return 0;
         }
     }
@@ -5434,6 +5503,9 @@ int c_main(int argc, char **argv)
     g_iq_dc = g_iq_dc_ok && !path_exists(PATH_NO_IQ_DC);
     g_no_ant_iq = path_exists(PATH_NO_ANT_IQ) ? 1 : 0;
     if (g_no_ant_iq) out_str("[sdr] " PATH_NO_ANT_IQ ": DUAL, AUTO and single antennas on the CP detector\n");
+    n3_lscma_reset(&g_lscma);
+    g_no_lscma_restart = path_exists(PATH_NO_LSCMA_RESTART) ? 1 : 0;
+    if (g_no_lscma_restart) out_str("[lscma] " PATH_NO_LSCMA_RESTART ": the weights are never started again\n");
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
     if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
                                      : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
@@ -5624,7 +5696,9 @@ int c_main(int argc, char **argv)
                             int fresh = !was_analog || fd < 0; /* radio not yet set up for this mode */
                             if (!was_analog) {
                                 g_start_tries = 0u;
-                                start_wait = 1;
+                                /* A session that had its picture is not ended after START_TRIES_MAX setups. */
+                                start_wait = !resumed;
+                                resumed = 0;
                                 if (worker_ok) frames = g_pipe_frames;
                                 start_frames = frames;
                                 sys_unlink(PATH_RF_STATUS); /* an earlier session's message */
@@ -6253,6 +6327,9 @@ int c_main(int argc, char **argv)
                 (g_hook_caps & ODJI_CAP_IQ_MRC))
                 fm_flags |= FM_FLG_IQ_OUT | (drop << FM_FLG_DROP_SHIFT);
             if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;
+            /* For every setting on QUAD's path, though only QUAD counts up: a request without the count would be a restart. */
+            if ((fm_flags & FM_FLG_IQ_OUT) && asel == 0x0fu && (g_hook_caps & ODJI_CAP_LSCMA))
+                fm_flags |= g_lscma.count << FM_FLG_LSCMA_SHIFT;
             if (!is_probe) __atomic_store_n(&g_fm_on_a55, (fm_flags & FM_FLG_IQ_OUT) ? 1u : 0u, __ATOMIC_RELAXED);
             const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;
             if (is_probe && now_us() < g_div_stale_until_us) {
@@ -6405,6 +6482,7 @@ int c_main(int argc, char **argv)
                     g_bw5_drop = 0;            /* and so does 20 MHz, after a new channel while the reset was awaited */
                     u64 usb_dt_ms = (now_us() - t_u0) / 1000ULL;
                     __atomic_store_n(&g_bb_usb_ms, (u32)usb_dt_ms, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_usb_cpu_us, thread_cpu_us(), __ATOMIC_RELAXED);
                     u32 cur_pk_iq = (rsp.status >> 16) & 0xffffu;
 
                     if (g_bw5_say && g_rf_bw == 5u) {
@@ -6444,6 +6522,12 @@ int c_main(int argc, char **argv)
                     } else {
                         dup_streak = 0u;
                     }
+
+                    /* Before the gain loop: the level goes with the gain it was measured at. */
+                    if (!g_no_lscma_restart && (g_hook_caps & ODJI_CAP_LSCMA) && sel_ant == ANT_QUAD &&
+                        (fm_flags & FM_FLG_IQ_OUT))
+                        lscma_epoch(cur_pk_iq, g_rf_gain_mode != 0 ||
+                                    (!g_agc.stale && (cur_pk_iq < N3_AGC_PK_HOT || g_rf_gain_idx <= 0)));
 
                     /* LNA-aware closed-loop hardware RFIC AGC, one decision per epoch of 4 fields
                      * (~82 ms PAL / ~68 ms NTSC). Quick steps down while there is no

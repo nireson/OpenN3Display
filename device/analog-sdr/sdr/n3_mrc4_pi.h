@@ -3,8 +3,10 @@
  * n3_mrc4_pi.h - coherent 4-antenna weights that follow fading: one step of the power method per job, on
  * differences of nearby samples, and one common scale that fills the int8 I/Q the CP sends.
  *
- * The weights of every coherent I/Q stream, through s2_quad_pi.h: 10 MHz QUAD (CP_OP_MRC4_IQ_15M), and 20 MHz on 2 or 4
- * antennas (CP_OP_MRC4_IQ_30M). Only the comparison build (build_hooks.ps1 -OldQuad) uses n3_mrc4_iq.h at 10 MHz.
+ * n3_mrc4_pi_update() made the weights of every coherent I/Q stream in v0.7.0, through s2_quad_pi.h: 10 MHz QUAD
+ * (CP_OP_MRC4_IQ_15M), and 20 MHz on 2 or 4 antennas (CP_OP_MRC4_IQ_30M). The shipped hook has those of n3_mrc4_ls.h now
+ * and takes only the state, the scale and the CP words from here (N3_PI_SHARED_ONLY). The comparison builds still run it:
+ * build_hooks.ps1 -PowerQuad at both bandwidths, -OldQuad at 20 MHz (at 10 MHz that one has n3_mrc4_iq.h).
  *
  *   d_k,c = z_c(probe 2k) - z_c(probe 2k + 1)     5 or 8 samples apart: the DC offset of the chain cancels
  *   y_k   = sum_c u_c d_k,c                       the combiner output for that difference
@@ -126,6 +128,16 @@ static inline void n3_mrc4_dc30(volatile uint32_t *k, const uint32_t p[8])
     k[1] = (uint32_t)(kq * 2);
 }
 
+/* The scale for a held peak pk: see the head of this file. */
+static inline int32_t n3_pi_scale(int32_t gain, int32_t pk)
+{
+    const int32_t out = (pk * gain) >> 11;            /* codes the peak comes out at with the scale in use */
+    if (gain == 0 || out > N3_PI_HIGH) gain = (N3_PI_PEAK << 11) / (pk + 1);
+    else if (out < N3_PI_LOW) gain += (gain >> 3) + 1;
+    return gain > N3_PI_GMAX ? N3_PI_GMAX : gain;
+}
+
+#ifndef N3_PI_SHARED_ONLY
 /* z[c][k]: the probes of chain c, int16 I | Q << 16 at 16x the ring's int8. Probes 2k and 2k + 1 are a pair.
  * noise[c]: noise power of chain c, any common scale from 256 up to 2^30, or N3_PI_OUT.
  * st->par[0..3] and st->dc[] hold the DC of this job. */
@@ -187,12 +199,9 @@ N3_PI_FN void n3_mrc4_pi_update(n3_mrc4_pi_t *st, const uint32_t z[4][N3_PI_PROB
         if (yi > pk) pk = yi;
     }
     st->peak = pk;
-    const int32_t out = (pk * gain) >> 11;            /* codes the peak comes out at with the scale in use */
-    if (gain == 0 || out > N3_PI_HIGH) gain = (N3_PI_PEAK << 11) / (pk + 1);
-    else if (out < N3_PI_LOW) gain += (gain >> 3) + 1;
-    if (gain > N3_PI_GMAX) gain = N3_PI_GMAX;
-    st->gain = gain;
+    st->gain = gain = n3_pi_scale(gain, pk);
     n3_pi_put(&st->par[4], u, gain);
 }
+#endif /* N3_PI_SHARED_ONLY */
 
 #endif /* N3_MRC4_PI_H */

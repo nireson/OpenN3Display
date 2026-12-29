@@ -442,7 +442,11 @@ static void test_mark(void) {
 
 int main(int argc, char **argv) {
     if (argc == 3) {
-        printf("%d\n", mov_fix_file(argv[1], strtoull(argv[2], NULL, 10)));
+        errno = 0;
+        const int done = mov_fix_file(argv[1], strtoull(argv[2], NULL, 10));
+        const int why = errno; /* only means something with -1 */
+        printf("%d\n", done);
+        fprintf(stderr, "%s\n", done < 0 && why == ENOENT ? "ENOENT" : done < 0 && why ? "other" : "");
         return 0;
     }
     test_repair();

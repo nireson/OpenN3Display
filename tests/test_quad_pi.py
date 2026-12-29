@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The fast antenna weights of the AP hook (s2_quad_pi.h, sdr/n3_mrc4_pi.h), in the shipped hook at 10 and 20 MHz. The
-comparison build (-DODJI_QUAD_OLD_WEIGHTS) has those of v0.6.3 at 10 MHz.
+"""Probe, DC, scale and antenna weights of the AP hook (s2_quad_pi.h) at 10 and 20 MHz. The shipped hook has the weights of
+sdr/n3_mrc4_ls.h; what they do against interference is in test_quad_lscma.py. What has to hold for any weights runs here
+on both: the shipped ones and those of v0.7.0 (sdr/n3_mrc4_pi.h), which the comparison build -DODJI_QUAD_POWER_WEIGHTS
+still has. Tests of the power method alone run on that build. -DODJI_QUAD_OLD_WEIGHTS has those of v0.6.3 at 10 MHz.
 
 Host tests of the real headers on synthetic i8x4 rings, all OFFLINE. The host build
 traps on signed overflow, bad shifts and array bounds, so every scenario is also an overflow check. The source must
@@ -25,6 +27,9 @@ HOOK = (SRC / "s2_ap_hook.c").read_text(encoding="utf-8")
 PROBE_H = (SRC / "s2_quad_pi.h").read_text(encoding="utf-8")
 AP_ITCM = 24 * 1024
 JOBS = (256, 512, 1024, 2048)
+POWER = "-DODJI_QUAD_POWER_WEIGHTS"
+# (build flags, jobs until the weights have settled after a start or a jump): the shipped ones take 8 jobs, 1 ms
+both = pytest.mark.parametrize("flags,settle", [((), 8), ((POWER,), 0)], ids=["shipped", "power"])
 
 HARNESS = r"""
 #include <stdint.h>
@@ -187,7 +192,7 @@ def _run(tmp_path: Path, body: str, *flags: str) -> list[dict]:
 @pytest.mark.parametrize("n", JOBS)
 def test_weights_match_the_channel_from_the_first_job(tmp_path: Path, n: int) -> None:
     out = _run(tmp_path, "int main(void) { amp[0] = 12; amp[1] = 40; amp[2] = 25; amp[3] = 6; sigma = 1.0;"
-                         f" stream({n}u, 12); return 0; }}")
+                         f" stream({n}u, 12); return 0; }}", POWER)
     assert min(j["eff"] for j in out) > 0.98, [j["eff"] for j in out]
     assert out[0]["id"] == 0x31495051
 
@@ -196,21 +201,22 @@ def test_weights_match_the_channel_from_the_first_job(tmp_path: Path, n: int) ->
 def test_weights_follow_a_rotating_phase(tmp_path: Path, n: int) -> None:
     """Chains turning against each other by up to 500 Hz: a fast flight with reflections."""
     out = _run(tmp_path, "int main(void) { hz[0] = 300; hz[1] = -200; hz[3] = 150; sigma = 3.0;"
-                         f" stream({n}u, {204800 // n}); return 0; }}")
+                         f" stream({n}u, {204800 // n}); return 0; }}", POWER)
     assert min(j["eff"] for j in out) > 0.93
     assert sum(j["eff"] for j in out) / len(out) > 0.98
 
 
-def test_a_fading_strongest_chain_loses_weight(tmp_path: Path) -> None:
+@both
+def test_a_fading_strongest_chain_loses_weight(tmp_path: Path, flags: tuple, settle: int) -> None:
     out = _run(tmp_path, r"""
 static double fade(int c, double t) { return c != 2 ? 1.0 : t < 0.004 ? 1.0 : t < 0.014 ? 1.0 - 0.098 * (t - 0.004) * 1000 : 0.02; }
-int main(void) { amp[0] = amp[1] = amp[3] = 25; amp[2] = 60; env = fade; sigma = 2.0; stream(1024u, 260); return 0; }""")
+int main(void) { amp[0] = amp[1] = amp[3] = 25; amp[2] = 60; env = fade; sigma = 2.0; stream(1024u, 260); return 0; }""", *flags)
     share = [j["share"][2] for j in out]
     assert share[20] > 0.38
     assert share[-1] < 0.06
     mid = share[60:210]                                     # the fade itself: down all the way, no bump up
     assert all(b < a + 0.03 for a, b in zip(mid, mid[5:]))
-    assert min(j["eff"] for j in out) > 0.96
+    assert min(j["eff"] for j in out[settle:]) > 0.96
 
 
 def _snr(job: dict, amp: list[float], nz: list[float]) -> float:
@@ -227,7 +233,7 @@ def _snr(job: dict, amp: list[float], nz: list[float]) -> float:
 @pytest.mark.parametrize("bad", range(4))
 def test_a_loud_chain_with_nothing_but_noise_is_turned_down(tmp_path: Path, bad: int) -> None:
     """Noise of 40 codes a component, twice the power of the three 40-code carriers."""
-    out = _run(tmp_path, f"int main(void) {{ sigma = 4.0; amp[{bad}] = 0; nz[{bad}] = 10; stream(2048u, 150); return 0; }}")
+    out = _run(tmp_path, f"int main(void) {{ sigma = 4.0; amp[{bad}] = 0; nz[{bad}] = 10; stream(2048u, 150); return 0; }}", POWER)
     assert max(j["share"][bad] for j in out[50:]) < 0.08
     amp, nz = [40.0] * 4, [1.0] * 4
     amp[bad], nz[bad] = 0.0, 10.0
@@ -237,7 +243,7 @@ def test_a_loud_chain_with_nothing_but_noise_is_turned_down(tmp_path: Path, bad:
 
 @pytest.mark.parametrize("n", [512, 2048])
 def test_a_noisy_chain_with_the_strongest_carrier_does_not_lead(tmp_path: Path, n: int) -> None:
-    out = _run(tmp_path, f"int main(void) {{ sigma = 3.0; amp[1] = 60; nz[1] = 7; stream({n}u, 160); return 0; }}")
+    out = _run(tmp_path, f"int main(void) {{ sigma = 3.0; amp[1] = 60; nz[1] = 7; stream({n}u, 160); return 0; }}", POWER)
     tail = [_snr(j, [40, 60, 40, 40], [1, 7, 1, 1]) for j in out[60:]]
     assert sum(tail) / len(tail) > 0.85, sum(tail) / len(tail)
 
@@ -248,28 +254,29 @@ def test_a_chain_without_any_noise_does_not_silence_the_others(tmp_path: Path, k
     """It has the lowest noise of all. The factor of the live chains must not reach 0: that lost the whole signal."""
     nz = 1 / sigma if kind == "quiet" else 0.0
     dc = "dci[3] = dcq[3] = 127;" if kind == "stuck" else ""
-    out = _run(tmp_path, f"int main(void) {{ sigma = {sigma}; amp[3] = 0; nz[3] = {nz}; {dc} stream(2048u, 380); return 0; }}")
+    out = _run(tmp_path, f"int main(void) {{ sigma = {sigma}; amp[3] = 0; nz[3] = {nz}; {dc} stream(2048u, 380); return 0; }}", POWER)
     snr = [_snr(j, [40, 40, 40, 0], [1, 1, 1, nz or 0.01]) for j in out[1:]]
     assert min(snr) > 0.85 and sum(snr) / len(snr) > 0.98, (min(snr), sum(snr) / len(snr))
 
 
 def test_chains_alike_keep_the_full_gain_of_all_four(tmp_path: Path) -> None:
     """The noise estimate itself is noisy: 2x between chains is taken as alike."""
-    out = _run(tmp_path, "int main(void) { sigma = 5.0; stream(2048u, 200); return 0; }")
+    out = _run(tmp_path, "int main(void) { sigma = 5.0; stream(2048u, 200); return 0; }", POWER)
     eff = [j["eff"] for j in out]
     assert min(eff) > 0.95 and sum(eff) / len(eff) > 0.985
 
 
-def test_eight_to_one_paths_keep_their_ratio(tmp_path: Path) -> None:
-    out = _run(tmp_path, "int main(void) { amp[0] = 80; amp[1] = 10; amp[2] = amp[3] = 0; stream(2048u, 12); return 0; }")
-    for j in out[1:]:
+@both
+def test_eight_to_one_paths_keep_their_ratio(tmp_path: Path, flags: tuple, settle: int) -> None:
+    out = _run(tmp_path, "int main(void) { amp[0] = 80; amp[1] = 10; amp[2] = amp[3] = 0; stream(2048u, 20); return 0; }", *flags)
+    for j in out[max(settle, 1):]:
         assert 6.5 < j["share"][0] / j["share"][1] < 9.5, j["share"]
 
 
 def test_the_strongest_of_two_rising_chains_wins(tmp_path: Path) -> None:
     out = _run(tmp_path, r"""
 static double up(int c, double t) { return c == 0 ? 0.25 : c == 3 ? 0.0 : t < 0.004 ? 0.0 : c == 1 ? 1.6 : 1.8; }
-int main(void) { env = up; sigma = 1.0; stream(2048u, 60); return 0; }""")
+int main(void) { env = up; sigma = 1.0; stream(2048u, 60); return 0; }""", POWER)
     assert out[20]["share"][0] > 0.6
     for j in out[34:]:
         assert j["share"][2] == max(j["share"]) and j["eff"] > 0.97
@@ -282,7 +289,7 @@ int main(void) { static uint32_t old[2 * 20 * 2048];
     ph0[1] += PI2 / 4; rs = 1u; make(2048l * 40); memcpy(ring, old, sizeof old);
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     for (int j = 0; j < 40; j++) job(2048l * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD));
-    return 0; }""")
+    return 0; }""", POWER)
     # From the first job after it. Not 1: a dead chain reads 2.6x less noisy than one with a carrier, just past the 2x
     # dead zone, so the live chains are turned down a little, unevenly. It costs 0.1 dB.
     assert min(j["eff"] for j in out[21:]) > 0.96
@@ -303,41 +310,44 @@ static double gap(int c, double t) { (void)c; return t > 0.004 && t < 0.010 ? 0.
 int main(void) { sigma = 5.0; env = gap; stream(2048u, 120);
                  sigma = 0.0; env = 0; for (int c = 0; c < 4; c++) amp[c] = 0;
                  memset(&g_pi, 0, sizeof g_pi); memset(&g_qdc, 0, sizeof g_qdc);
-                 stream(2048u, 40); return 0; }""")
+                 stream(2048u, 40); return 0; }""", POWER)
     assert all(0 < j["gain"] <= 1024 and max(map(abs, j["w"])) <= 1024 for j in out)
     assert min(j["eff"] for j in out[78:120]) > 0.95        # second job after the gap onwards
     assert all(j["peak"] == 0 for j in out[120:])
 
 
+@both
 @pytest.mark.parametrize("mode", ["QUAD_PI_IQ", "0u"])
 @pytest.mark.parametrize("dc", [-73, 95])
 @pytest.mark.parametrize("a", [10, 20])
-def test_a_static_dc_larger_than_the_carrier_is_found_at_once(tmp_path: Path, mode: str, dc: int, a: int) -> None:
+def test_a_static_dc_larger_than_the_carrier_is_found_at_once(tmp_path: Path, flags: tuple, settle: int, mode: str, dc: int, a: int) -> None:
     """One chain with a DC of 3.6 to 9.5 carrier radii: the first job has it, in coherent I/Q and in mode 7."""
     out = _run(tmp_path, f"""
-int main(void) {{ for (int c = 0; c < 4; c++) amp[c] = {a}; dcq[1] = {dc}; dci[1] = 11; sigma = 0.6; make(2048 * 8);
+int main(void) {{ for (int c = 0; c < 4; c++) amp[c] = {a}; dcq[1] = {dc}; dci[1] = 11; sigma = 0.6; make(2048 * 16);
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
-    for (int j = 0; j < 8; j++) job(2048 * j, 2048u, ({mode}) | (j ? 0u : QUAD_PI_COLD));
-    return 0; }}""")
+    for (int j = 0; j < 16; j++) job(2048 * j, 2048u, ({mode}) | (j ? 0u : QUAD_PI_COLD));
+    return 0; }}""", *flags)
     for j in out:
         assert abs(j["dc"][5] - dc) <= 3 and abs(j["dc"][1] - 11) <= 3, j["dc"]
         assert abs(j["ma"] - 10.19 * a) < 0.15 * 10.19 * a    # 16 x (2 / pi) x radius, as the gain loop reads it
     if mode == "QUAD_PI_IQ":
-        assert min(j["eff"] for j in out) > 0.98
+        assert min(j["eff"] for j in out[settle:]) > 0.98
 
 
+@both
 @pytest.mark.parametrize("db,least,most", [(6, 10, 25), (10, 25, 40), (12, 30, 45)])
-def test_the_scale_recovers_from_a_drop_as_slowly_as_the_header_says(tmp_path: Path, db: int, least: int, most: int) -> None:
+def test_the_scale_recovers_from_a_drop_as_slowly_as_the_header_says(tmp_path: Path, flags: tuple, settle: int, db: int, least: int, most: int) -> None:
     """The held peak falls 0.27 dB a job and sets the pace, not the 1 dB step of the scale."""
     out = _run(tmp_path, f"""
 static double drop(int c, double t) {{ (void)c; return t < 0.008 ? 1.0 : {10 ** (-db / 20):.5f}; }}
-int main(void) {{ for (int c = 0; c < 4; c++) amp[c] = 80; env = drop; sigma = 0.5; stream(2048u, 160); return 0; }}""")
+int main(void) {{ for (int c = 0; c < 4; c++) amp[c] = 80; env = drop; sigma = 0.5; stream(2048u, 160); return 0; }}""", *flags)
     refill = next(i for i in range(62, 160) if out[i]["peak"] >= 84 or out[i]["gain"] == 1024) - 60
     assert least <= refill <= most, refill
 
 
+@both
 @pytest.mark.parametrize("n", [512, 972, 1200, 1600])
-def test_a_reseed_on_a_standing_carrier_keeps_the_dc(tmp_path: Path, n: int) -> None:
+def test_a_reseed_on_a_standing_carrier_keeps_the_dc(tmp_path: Path, flags: tuple, settle: int, n: int) -> None:
     """A gain change inside a flat line at the receive centre: all probes are one point of the circle, and their mean is
     that point, not the DC. Taken as the DC it would remove the carrier from the I/Q of this job."""
     out = _run(tmp_path, f"""
@@ -351,14 +361,14 @@ int main(void) {{
     }}
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     for (int j = 0; j < 46; j++) job({n}l * j, {n}u, QUAD_PI_IQ | (j == 0 || j == 40 ? QUAD_PI_COLD : 0u));
-    return 0; }}""")
+    return 0; }}""", *flags)
     want = [0, 24, 0, 0, 0, 0, 0, -15]
     for j in out[36:]:
         assert max(abs(a - b) for a, b in zip(j["dc"], want)) <= 5, j["dc"]
         assert j["peak"] > 60 and j["eff"] > 0.95
 
 
-def _gain_step(tmp_path: Path, n: int, before: int, after: int, dc0: int, dc1: int, fast: int) -> list[dict]:
+def _gain_step(tmp_path: Path, n: int, before: int, after: int, dc0: int, dc1: int, fast: int, *flags: str) -> list[dict]:
     """20 jobs at one level and DC of ANT2, then a reseed on the other: 60 jobs, the step at job 20."""
     return _run(tmp_path, f"""
 int main(void) {{
@@ -371,32 +381,35 @@ int main(void) {{
     fastdc = {fast};
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     for (int j = 0; j < 60; j++) job({n}l * j, {n}u, QUAD_PI_IQ | (j == 0 || j == 20 ? QUAD_PI_COLD : 0u));
-    return 0; }}""")
+    return 0; }}""", *flags)
 
 
+@both
 @pytest.mark.parametrize("n", [512, 1024, 2048])
 @pytest.mark.parametrize("before,after", [(40, 28), (28, 40), (40, 20), (20, 40)])
-def test_a_gain_step_gives_the_new_level_at_once_and_the_dc_soon(tmp_path: Path, n: int, before: int, after: int) -> None:
+def test_a_gain_step_gives_the_new_level_at_once_and_the_dc_soon(tmp_path: Path, flags: tuple, settle: int, n: int, before: int, after: int) -> None:
     """3 and 6 dB, with a static DC of one radius that scales along."""
-    out = _gain_step(tmp_path, n, before, after, before, after, 0)
+    out = _gain_step(tmp_path, n, before, after, before, after, 0, *flags)
     assert abs(out[20]["ma"] - 10.19 * after) < 0.12 * 10.19 * after
     assert all(abs(j["dc"][6] - after) <= 4 for j in out[45:]), [j["dc"][6] for j in out[20:]]
-    assert all(j["clip"] < 0.002 and j["eff"] > 0.97 for j in out[20:])
+    assert all(j["clip"] < 0.002 and j["eff"] > (0.95 if settle else 0.97) for j in out[20:])
 
 
+@both
 @pytest.mark.parametrize("n", [512, 1024, 2048])
 @pytest.mark.parametrize("before,after,dc0,dc1", [(20, 20, -40, 50), (20, 20, -80, 80), (40, 14, -42, 42), (40, 14, -56, 56)])
-def test_a_reseed_finds_a_dc_far_from_the_one_in_use(tmp_path: Path, n: int, before: int, after: int, dc0: int,
+def test_a_reseed_finds_a_dc_far_from_the_one_in_use(tmp_path: Path, flags: tuple, settle: int, n: int, before: int, after: int, dc0: int,
                                                      dc1: int) -> None:
     """4.5 to 8 radii: from the mean at once, or after 4 jobs in which the fit found nothing (gain step down, where the
     old envelope says that the DC in use is still near)."""
-    out = _gain_step(tmp_path, n, before, after, dc0, dc1, 1)
+    out = _gain_step(tmp_path, n, before, after, dc0, dc1, 1, *flags)
     assert all(abs(j["dc"][6] - dc1) <= 4 for j in out[26:]), [j["dc"][6] for j in out[20:]]
     if before == after:
         assert abs(out[20]["dc"][6] - dc1) <= 4
 
 
-def test_mixed_job_lengths(tmp_path: Path) -> None:
+@both
+def test_mixed_job_lengths(tmp_path: Path, flags: tuple, settle: int) -> None:
     """The read loop takes any backlog over 512 samples once the CP is free, so jobs come in every length up to 2048
     (tails and ring ends are shorter still). Fading, turning chains, DC steps and noise with random lengths."""
     out = _run(tmp_path, r"""
@@ -413,9 +426,9 @@ int main(void) {
         if (n) job(pos, n, QUAD_PI_IQ | (j == 0));
         pos += n; left -= n; if (left < 4u) left = 4096u;
     }
-    return 0; }""")
+    return 0; }""", *flags)
     assert len(out) > 500
-    eff = [j["eff"] for j in out]
+    eff = [j["eff"] for j in out[settle:]]
     assert min(eff) > 0.85 and sum(eff) / len(eff) > 0.98
     assert sum(j["clip"] for j in out) / len(out) < 0.002
     assert max(abs(j["dc"][1] - 40) for j in out) <= 5
@@ -436,23 +449,25 @@ int main(void) { for (int c = 0; c < 4; c++) amp[c] = 20; dcq[1] = -73; make(409
     assert abs(out[1]["dc"] + 73) <= 3 and 160 < out[1]["ma"] < 250
 
 
-def test_level_steps_up_and_down(tmp_path: Path) -> None:
+@both
+def test_level_steps_up_and_down(tmp_path: Path, flags: tuple, settle: int) -> None:
     out = _run(tmp_path, r"""
 static double steps(int c, double t) { (void)c; return t < 0.008 ? 0.25 : t < 0.016 ? 1.0 : 0.25; }
-int main(void) { for (int c = 0; c < 4; c++) amp[c] = 60; env = steps; sigma = 0.5; stream(2048u, 180); return 0; }""")
+int main(void) { for (int c = 0; c < 4; c++) amp[c] = 60; env = steps; sigma = 0.5; stream(2048u, 180); return 0; }""", *flags)
     up, down = 60, 120                                      # both steps fall on a job edge
     assert all(j["clip"] < 0.002 for j in out)
     assert 50 <= out[up - 1]["peak"] <= 80 and 85 <= out[up]["peak"] <= 127 and out[up]["gain"] < out[up - 1]["gain"]
     # after the drop the scale climbs in steps of 1 dB as the held peak fades
     assert out[down]["gain"] == out[down - 1]["gain"] and out[-1]["gain"] == out[up - 1]["gain"] == 1024
     assert all(b["gain"] <= a["gain"] * 1.13 + 1 for a, b in zip(out[down:], out[down + 1:]))
-    assert min(j["eff"] for j in out) > 0.98
+    assert min(j["eff"] for j in out[settle:]) > (0.88 if settle else 0.98)     # 0.89 in the job with the step up
 
 
+@both
 @pytest.mark.parametrize("a,noise", [(40, 0.0), (40, 7.0), (90, 0.0), (90, 10.0), (8, 1.0)])
-def test_a_still_scene_keeps_one_scale_and_fills_int8(tmp_path: Path, a: int, noise: float) -> None:
+def test_a_still_scene_keeps_one_scale_and_fills_int8(tmp_path: Path, flags: tuple, settle: int, a: int, noise: float) -> None:
     out = _run(tmp_path, f"int main(void) {{ for (int c = 0; c < 4; c++) amp[c] = {a}; dci[0] = 9; sigma = {noise};"
-                         " stream(2048u, 300); return 0; }")
+                         " stream(2048u, 300); return 0; }", *flags)
     gains = [j["gain"] for j in out[8:]]
     assert sum(x != y for x, y in zip(gains, gains[1:])) <= 4
     assert sum(j["clip"] for j in out) / len(out) < 0.002    # at most 0.2 % of the int8 values at the rail
@@ -460,7 +475,8 @@ def test_a_still_scene_keeps_one_scale_and_fills_int8(tmp_path: Path, a: int, no
         assert min(j["peak"] for j in out) >= 85
 
 
-def test_full_scale_input_stays_inside_the_integers(tmp_path: Path) -> None:
+@both
+def test_full_scale_input_stays_inside_the_integers(tmp_path: Path, flags: tuple, settle: int) -> None:
     """Rails, alternating rails (the longest chords), all chains in phase, random bytes: traps on overflow."""
     out = _run(tmp_path, r"""
 int main(void) {
@@ -478,11 +494,15 @@ int main(void) {
             for (int j = 0; j < 8; j++) job((long)n * j, n, QUAD_PI_IQ | (j == 0 || j == 5 ? QUAD_PI_COLD : 0u));
             /* a DC word as far off as dcf_pack() allows */
             for (int c = 0; c < 4; c++) g_pi.w.dc[c] = 0xf000f000u;
-            for (int j = 0; j < 3; j++) { uint32_t z[4][24]; for (int i = 0; i < 96; i++) z[i / 24][i % 24] = 0x07f007f0u;
+            for (int j = 0; j < 3; j++) { uint32_t z[QUAD_PI_ROWS][24]; for (int i = 0; i < 96; i++) z[i / 24][i % 24] = 0x07f007f0u;
+#ifdef QUAD_PI_LS
+                                          n3_mrc4_ls_update(&g_pi.w, &g_pi.ls, z, 0u); }
+#else
                                           n3_mrc4_pi_update(&g_pi.w, z, g_pi.noise); }
+#endif
         }
     }
-    return 0; }""")
+    return 0; }""", *flags)
     assert len(out) == 4 * 5 * 8
     for j in out:
         assert max(map(abs, j["w"])) <= 1024
@@ -490,7 +510,8 @@ int main(void) {
         assert sum(map(abs, j["w"])) * 384 < 2**31 and max(map(abs, j["dc"])) <= 256
 
 
-def test_short_jobs_keep_the_state_and_pass_the_cold_seed_on(tmp_path: Path) -> None:
+@both
+def test_short_jobs_keep_the_state_and_pass_the_cold_seed_on(tmp_path: Path, flags: tuple, settle: int) -> None:
     out = _run(tmp_path, r"""
 int main(void) { for (int c = 0; c < 4; c++) amp[c] = 15;
     dcq[3] = 60; make(16384); stream(2048u, 2);
@@ -498,7 +519,7 @@ int main(void) { for (int c = 0; c < 4; c++) amp[c] = 15;
     dcq[3] = -60; make(16384);
     for (uint32_t n = 4u; n <= 104u; n += 20u) job(4096, n, QUAD_PI_IQ | QUAD_PI_COLD);
     job(4200, 108u, QUAD_PI_IQ);                             /* first job long enough: cold without being told */
-    return 0; }""")
+    return 0; }""", *flags)
     ref = out[1]
     for j in out[2:14]:
         assert (j["w"], j["dc"], j["gain"], j["ma"]) == (ref["w"], ref["dc"], ref["gain"], ref["ma"])
@@ -565,7 +586,7 @@ int main(void) { amp[0] = amp[1] = 0; amp[2] = 9; amp[3] = 6; sigma = 1.6; nz[0]
     for (int j = 0; j < 80; j++) job(2048l * j, 2048u, QUAD_PI_X2 | QUAD_PI_IQ | (j == 0 || j == 30 ? QUAD_PI_COLD : 0u));
     return 0; }"""
     for lsb in "01":
-        out = _run(tmp_path, body.replace("@LSB@", lsb))
+        out = _run(tmp_path, body.replace("@LSB@", lsb), POWER)
         tail = out[10:30] + out[45:]
         assert sum(j["share"][0] + j["share"][1] for j in tail) / len(tail) < 0.01, lsb      # 0.000; 0.06 without the rule
         assert sum(j["eff"] for j in tail) / len(tail) > 0.9, lsb
@@ -574,7 +595,7 @@ int main(void) { amp[0] = amp[1] = 0; amp[2] = 9; amp[3] = 6; sigma = 1.6; nz[0]
 def test_faint_chains_are_still_rated_by_their_noise(tmp_path: Path) -> None:
     """All four under 1.5 codes: none of them is empty, and the noisy one is turned down as at any other level."""
     out = _run(tmp_path, """int main(void) { amp[0] = amp[1] = amp[2] = 1.3; amp[3] = 0.3; sigma = 0.3; nz[3] = 5;
-        stream(2048u, 200); return 0; }""")
+        stream(2048u, 200); return 0; }""", POWER)
     tail = out[60:]
     assert max(j["ma"] for j in tail) < 24
     assert sum(j["share"][3] for j in tail) / len(tail) < 0.2      # 0.11; 0.35 with every faint chain taken as empty
@@ -590,7 +611,7 @@ def test_live_chains_are_not_empty_beside_a_loud_noisy_one(tmp_path: Path, carri
     got = []
     for seed in (1, 7, 99):
         out = _run(tmp_path, f"""int main(void) {{ rs = {seed}; amp[0] = {carrier}; amp[1] = amp[2] = amp[3] = {faint};
-            sigma = 0.4; nz[0] = {noise / 0.4}; stream(2048u, 200); return 0; }}""")
+            sigma = 0.4; nz[0] = {noise / 0.4}; stream(2048u, 200); return 0; }}""", POWER)
         got += [_snr(j, [carrier, faint, faint, faint], [noise / 0.4, 1, 1, 1]) for j in out[80:]]
     assert sum(got) / len(got) > floor, sum(got) / len(got)
 
@@ -607,7 +628,7 @@ def test_a_new_stream_starts_from_equal_weights(tmp_path: Path) -> None:
                    "#ifdef ODJI_QUAD_OLD_WEIGHTS\n")
     arm = arm[arm.index("TARGET_G3_1400)\n") + len("TARGET_G3_1400)\n"):arm.rindex("#ifdef")]
     out = _run(tmp_path, """int main(void) { sigma = 1.0; stream(2048u, 40); ph0[0] += 3.1; ph0[2] += 1.7;
-""" + arm + """        stream(2048u, 4); return 0; }""")
+""" + arm + """        stream(2048u, 4); return 0; }""", POWER)
     assert out[40]["eff"] > 0.995, out[40]                          # 0.983 from the old weights
 
 
@@ -677,13 +698,18 @@ def test_default_build_is_the_shipped_hook(tmp_path: Path) -> None:
     assert "odji_omc_hook" in syms and not [s for s in syms if s.startswith(("quad_dc_probe", "g_mrc4"))]
     # the address the header gives for the PC
     assert f"readmem {syms['g_pi']:x} 54 " in PROBE_H
-    assert f"readmem {syms['g_pi'] + 0x78:x} 10 " in PROBE_H
+    assert f"readmem {syms['g_pi'] + 0x78:x} 10 " in PROBE_H and f"w32 {syms['g_pi'] + 0x7c:x} 0 " in PROBE_H
+    # what the bench reads there: the cycles of this one call, only in the build that has no noise estimate
+    assert ("#ifdef QUAD_PI_LS\n                        const uint32_t pc = DWT_CYCCNT_REG - fit_c0;    /* report only */\n"
+            "                        g_pi.cyc[0] = pc;\n                        if (pc > g_pi.cyc[1]) g_pi.cyc[1] = pc;\n"
+            "#endif\n") in HOOK
+    assert f"readmem {syms['g_pi'] + 0x8c:x} a4 " in PROBE_H
     assert syms["g_path_align"] == 0x61180420 and syms["g_diag"] == 0x61180000
 
 
 def test_the_package_has_the_hook_with_the_new_weights() -> None:
     """Without the ARM compiler, as in CI. test_default_build_is_the_shipped_hook ties this file to the source."""
-    assert hashlib.sha256(PREBUILT.read_bytes()).hexdigest() == "418c1975036715dfcc347d254bd0094d446881ce2d3359bbf930c5641a13f1a8"
+    assert hashlib.sha256(PREBUILT.read_bytes()).hexdigest() == "d6735267cd3be4216e509ffef67c7a290a30073c71c1863a0910d8a216417ad6"
 
 
 def test_the_package_has_the_daemon_with_the_new_detector() -> None:
@@ -692,10 +718,13 @@ def test_the_package_has_the_daemon_with_the_new_detector() -> None:
     assert b"/no_iq_dc" in daemon and b"exp_iq_dc" not in daemon
 
 
-def test_the_comparison_build_still_links(tmp_path: Path) -> None:
-    _needs_14_2()                                               # 7 bytes are free: another compiler may need more
+def test_the_comparison_builds_still_link(tmp_path: Path) -> None:
+    _needs_14_2()                                               # 3 bytes are free with the first: another compiler may need more
     blob, syms = _link(tmp_path, "-DODJI_QUAD_OLD_WEIGHTS")
-    assert len(blob) <= AP_ITCM and "g_mrc4" in syms and "g_pi" in syms
+    assert len(blob) <= AP_ITCM and "g_mrc4" in syms and "n3_mrc4_pi_update" in syms
+    blob, syms = _link(tmp_path, POWER)
+    assert len(blob) <= AP_ITCM and "g_mrc4" not in syms and "n3_mrc4_pi_update" in syms
+    assert not [x for x in syms if x.startswith("n3_ls_")] and syms["g_pi"] == 0x61180970
 
 
 def test_20_mhz_slots_give_the_same_words(tmp_path: Path) -> None:
@@ -768,26 +797,28 @@ int main(void) {
     assert out["same"] == out["zero"] == out["used"] == 1 and out["ma"] > 200
 
 
-def test_another_antenna_setting_starts_clean_in_the_running_stream(tmp_path: Path) -> None:
+@both
+def test_another_antenna_setting_starts_clean_in_the_running_stream(tmp_path: Path, flags: tuple, settle: int) -> None:
     """QUAD -> DUAL -> one antenna -> QUAD with no new DMA start: the first job after each change has the full weights of
     its own chains, 0 on the others, and QUAD comes back as good as at a cold start."""
     body = r"""
-int main(void) { sigma = 2.0; amp[1] = 20; dci[1] = 30; make(2048L * 40);
+int main(void) { sigma = 2.0; amp[1] = 20; dci[1] = 30; make(2048L * 80);
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     const uint32_t m[4] = { 0u, 0x30u, 0xb0u, 0u };
-    for (int j = 0; j < 40; j++) job(2048L * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD) | m[j / 10]);
+    for (int j = 0; j < 80; j++) job(2048L * j, 2048u, QUAD_PI_IQ | (j ? 0u : QUAD_PI_COLD) | m[j / 20]);
     return 0; }"""
-    out = _run(tmp_path, body)
-    assert all(j["eff"] > 0.97 for j in out[:10] + out[30:])
-    for j in out[10:20]:
+    out = _run(tmp_path, body, *flags)
+    assert all(j["eff"] > 0.97 for j in out[settle:20] + out[60 + settle:])
+    for j in out[20 + settle:40]:
         assert j["share"][:2] == [0, 0] and 0.4 < j["share"][2] < 0.6
-    for j in out[20:30]:
+    for j in out[40:60]:
         assert j["share"] == [0, 0, 1, 0]
     assert all(j["peak"] >= 60 and j["clip"] < 0.01 for j in out)      # the scale is found again in the same job
 
 
+@both
 @pytest.mark.parametrize("change", ["dci[2] = 30; dcq[2] = -30;", "nz[2] = 1;"])
-def test_a_chain_that_comes_back_does_not_use_what_was_known_before(tmp_path: Path, change: str) -> None:
+def test_a_chain_that_comes_back_does_not_use_what_was_known_before(tmp_path: Path, flags: tuple, settle: int, change: str) -> None:
     """ANT2 is left out while its DC (weak carrier, DC far outside the circle) or its noise changes. The first job with it
     again must have its DC right and its full weight."""
     body = r"""
@@ -795,14 +826,14 @@ int main(void) { for (int c = 0; c < 4; c++) amp[c] = 8; sigma = 0.7; nz[2] = @N
     (void)quad_pi_probe(ring, 256u, QUAD_PI_COLD);
     for (int j = 0; j < 220; j++) (void)quad_pi_probe(ring + 4096L * j, 2048u,
         QUAD_PI_IQ | QUAD_PI_SLOW | (j ? 0u : QUAD_PI_COLD) | (j < 20 ? 0u : 0x40u));
-    @CHANGE@ make(2048L * 6);
-    for (int j = 0; j < 6; j++) job(2048L * j, 2048u, QUAD_PI_IQ);
+    @CHANGE@ make(2048L * 16);
+    for (int j = 0; j < 16; j++) job(2048L * j, 2048u, QUAD_PI_IQ);
     return 0; }"""
     dc = 30 if "dci" in change else 0
-    out = _run(tmp_path, body.replace("@NOISE@", "1" if dc else "8").replace("@CHANGE@", change))
-    for j in out:
+    out = _run(tmp_path, body.replace("@NOISE@", "1" if dc else "8").replace("@CHANGE@", change), *flags)
+    for k, j in enumerate(out):
         assert abs(j["dc"][2] - dc) <= 1 and abs(j["dc"][6] + dc) <= 1, j
-        assert j["eff"] > 0.95, j
+        assert k < settle or j["eff"] > 0.95, j
 
 
 def test_nothing_received_gives_no_weight_to_a_chain_left_out(tmp_path: Path) -> None:
@@ -842,7 +873,7 @@ def test_daemon_and_hook_mean_the_same_flag_bit() -> None:
     bit = re.search(r"#define FM_FLG_A55_DC\s+\(1u << (\d+)\)", daemon)
     slow = re.search(r"#define QUAD_PI_SLOW (\d+)u", PROBE_H)
     assert bit and slow and (1 << int(bit[1])) >> 16 == int(slow[1])
-    assert "(iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP)) : 0u)" in HOOK
+    assert "(iq_out ? QUAD_PI_IQ | ((flags >> 16) & (QUAD_PI_SLOW | QUAD_PI_DROP | QUAD_PI_REQ)) : 0u)" in HOOK
     assert "(iq_out ? (flags >> 16) & QUAD_PI_DROP : 0u)" in HOOK       # the seed: level of the chains in use
     # request and detector follow the same condition, and only for I/Q
     assert "if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;" in daemon
@@ -864,6 +895,16 @@ def test_build_script_cannot_install_the_old_weights() -> None:
     assert "if ($OldQuad -and $Install) { throw" in ps
     assert "[ValidateSet('s2_ap_hook', 's2_cp_hook_n3')]" in ps
     tail = ps[ps.index("if ($OldQuad) {\n        Write-Host"):]
+    assert tail.index("return") < tail.index("Copy-Item")
+
+
+def test_the_power_method_build_cannot_be_installed_either() -> None:
+    ps = (SRC / "build_hooks.ps1").read_text(encoding="utf-8")
+    assert "[switch]$PowerQuad" in ps and ps.count("ODJI_QUAD_POWER_WEIGHTS'") == 1
+    assert re.findall(r"Name = '(s2_ap_hook_powerquad\w*)'.*Extra = @\(([^)]*)\)", ps) == [
+        ("s2_ap_hook_powerquad", "'-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_POWER_WEIGHTS'")]
+    assert "if ($PowerQuad -and ($Install -or $OldQuad)) { throw" in ps
+    tail = ps[ps.index("if ($PowerQuad) {\n        Write-Host"):]
     assert tail.index("return") < tail.index("Copy-Item")
 
 

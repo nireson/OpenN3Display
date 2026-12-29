@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * s2_quad_pi.h - QUAD (mask 0x0f) probe, per-chain DC and weights of s2_ap_hook.c. Also built by tests/test_quad_pi.py.
- *   Shipped hook: all of it, at 10 and 20 MHz.
- *   Comparison build (-DODJI_QUAD_OLD_WEIGHTS, build_hooks.ps1 -OldQuad): at 10 MHz only the probe, in mode 0, for the DC
- *     and the level; the weights there are those of sdr/n3_mrc4_iq.h.
+ *   Shipped hook (QUAD_PI_LS): the probe, and the weights of sdr/n3_mrc4_ls.h, at 10 and 20 MHz.
+ *   Comparison builds, for the bench only:
+ *     -DODJI_QUAD_POWER_WEIGHTS (build_hooks.ps1 -PowerQuad): the weights of v0.7.0 (sdr/n3_mrc4_pi.h) at both, no
+ *       ODJI_CAP_LSCMA. The rest is the shipped hook.
+ *     -DODJI_QUAD_OLD_WEIGHTS (build_hooks.ps1 -OldQuad): at 10 MHz only the probe, in mode 0, for the DC and the level;
+ *       the weights there are those of sdr/n3_mrc4_iq.h. At 20 MHz as v0.7.0.
  *
- * One set of 24 ring reads a job serves the gain loop, the DC and the weights (n3_mrc4_pi.h).
+ * One set of 24 ring reads a job serves the gain loop, the DC and the weights.
  *   Coherent I/Q: 12 pairs over the whole job. The CP subtracts a slow DC per chain, 1/16 a job, whose words move only
  *     when they are more than 1.25 codes off. That keeps a static offset out of the int8 range. The radio's fast DC
  *     steps stay in the output for the A55, which sees every sample.
@@ -31,9 +34,12 @@
  * start from the DC in use: following the fit at once gave the A55 more steps to find and cost more lines. A job too
  * short for 12 pairs leaves the cold seed to the next one.
  *
- * All smoothing is per job, here and in n3_mrc4_pi.h, and jobs are not all 2048 samples: the read loop waits for 4096
+ * All smoothing is per job, here and in the weights, and jobs are not all 2048 samples: the read loop waits for 4096
  * only while a CP job runs and takes any backlog of 512 or more once the CP is free. On goggles the jobs came out at
  * about 2,000 samples (docs/ANALOG_RESEARCH.md 41.6), 0.13 ms each.
+ *
+ * The next two paragraphs are about the comparison builds only. The weights of n3_mrc4_ls.h have the noise in their
+ * covariance.
  *
  * Noise of each chain (g_pi.noise, for the weights): from the same probes, see quad_pi_probe(). It rises by 1/8 of the
  * difference a job and falls by 1/32, so a chain with interference that comes and goes stays marked. It starts at 2^15
@@ -52,16 +58,35 @@
  * DC and level 0, weight exactly 0. When the bits change, the job starts like a new stream (cold seed, equal weights and
  * noise for the chains that are in), so nothing of the last set stays. All bits 0 = QUAD, as before.
  *
+ * Restart of the weights (FM flag bits 24 to 26, ODJI_CAP_LSCMA): a count of the A55 (sdr/n3_lscma_ctrl.h). A job with
+ * another count than the last one starts the weights again (sdr/n3_mrc4_ls.h). The daemon sends its count in every I/Q
+ * request with mask 0x0f, also for DUAL and one antenna: a request without it would read as count 0, a restart. Hooks
+ * without the capability do not read the bits.
+ *
  * From the PC (address from the link map in build/hooks/; tests/test_quad_pi.py checks it):
  *   readmem 61180970 54    (hex, 84 bytes) N3_PI_ID 0x31495051 once QUAD has run, then the rest of n3_mrc4_pi_t; the
  *                          last word is fast_dc (1 = fast DC in the last job). With -OldQuad the weights there are
  *                          live only at 20 MHz. Hooks up to v0.6.2 keep the power of chain 0 (g_mrc4) at that
  *                          address, which never gets that large.
- *   readmem 611809e8 10    (16 bytes) noise of RX0, RX1, ANT2, ANT3; all alike within 2x = no chain is turned down.
+ *   readmem 611809e8 10    (16 bytes) shipped hook: cycles (624 MHz) that probe and weights took, last job and most since
+ *                          the radio was loaded, with every interrupt in between; w32 611809ec 0 clears the most. A job of
+ *                          2,048 samples may take 83,100. Comparison builds: noise of RX0, RX1, ANT2, ANT3; all alike
+ *                          within 2x = no chain is turned down.
+ *   readmem 611809fc a4    (hex, 164 bytes) n3_ls_t of the shipped hook: C and p, int32 Re and Im, row by row: the power
+ *                          of RX0, RX1, ANT2, ANT3 is at +00, +30, +60, +90. +a0 the restart count of the last request
+ *                          (0x100 a step).
  */
 #ifndef S2_QUAD_PI_H
 #define S2_QUAD_PI_H
+#if !defined(ODJI_QUAD_OLD_WEIGHTS) && !defined(ODJI_QUAD_POWER_WEIGHTS)
+#define QUAD_PI_LS 1
+#define N3_PI_SHARED_ONLY
+#include "sdr/n3_mrc4_ls.h"
+#define QUAD_PI_ROWS 5u       /* probes of the four chains, and work space of n3_mrc4_ls_update() */
+#else
 #include "sdr/n3_mrc4_pi.h"
+#define QUAD_PI_ROWS 4u
+#endif
 
 #define QUAD_PI_COLD 1u       /* mode bits of quad_pi_probe() */
 #define QUAD_PI_IQ   2u       /* coherent I/Q; clear: mode 7 */
@@ -71,6 +96,11 @@
 #define QUAD_PI_DROP 0xf0u    /* chains left out: 16 << chain (RX0, RX1, ANT2, ANT3), FM flag bits 20 to 23 >> 16 */
 #else
 #define QUAD_PI_DROP 0u       /* the comparison build has no room for it, and does not report the capability */
+#endif
+#ifdef QUAD_PI_LS
+#define QUAD_PI_REQ  0x700u   /* the A55's restart count: FM flag bits 24 to 26 >> 16 */
+#else
+#define QUAD_PI_REQ  0u
 #endif
 #define QUAD_PI_BAND 20480    /* 1.25 codes, Q14 */
 #define QUAD_PI_FAR  6144     /* 6 x mean_abs = 3.8 carrier radii, Q10: a DC further off is found from the mean */
@@ -82,9 +112,16 @@ static struct quad_pi {
     uint32_t fast_dc;         /* +0x50: the last job had fast DC words (report only) */
     uint32_t cold;            /* a cold seed waits for a job long enough */
     int32_t  slow[8];         /* smoothed DC, codes in Q14, I and Q of each chain */
-    int32_t  noise[4];        /* smoothed noise power of each chain */
+#ifdef QUAD_PI_LS
+    uint32_t cyc[4];          /* +0x78: DWT cycles of probe and weights, last job and most since the radio was loaded; 2 spare */
+#else
+    int32_t  noise[4];        /* +0x78: smoothed noise power of each chain */
+#endif
 #ifndef ODJI_QUAD_OLD_WEIGHTS
-    uint32_t drop;            /* QUAD_PI_DROP bits of the last job */
+    uint32_t drop;            /* +0x88: QUAD_PI_DROP bits of the last job */
+#endif
+#ifdef QUAD_PI_LS
+    n3_ls_t  ls;              /* +0x8c: covariance, channel vector, restart count */
 #endif
 } g_pi;
 
@@ -92,7 +129,7 @@ static struct quad_pi {
  * four chains: what the shipped quad_dc_probe() puts in *out_ma. */
 N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t mode)
 {
-    uint32_t z[4][N3_PI_PROBES];
+    uint32_t z[QUAD_PI_ROWS][N3_PI_PROBES];
     struct quad_pi *pi = &g_pi;
 #if defined(__ARM_FEATURE_DSP)
     __asm__("" : "+r"(pi));                           /* one base register: short load and store forms */
@@ -103,14 +140,16 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
     if (drop != pi->drop) {                           /* other antennas: as after a cold start of the stream */
         pi->drop = drop;
         pi->w.nb = 0;
+#ifndef QUAD_PI_LS
         for (uint32_t c = 0u; c < 4u; c++) pi->noise[c] = 0;
+#endif
         mode |= QUAD_PI_COLD;
     }
 #endif
     mode |= pi->cold;
     const uint32_t fast = !(mode & QUAD_PI_SLOW);
     pi->fast_dc = fast;
-    if (mode) {
+    if (mode) {                                       /* a restart count (QUAD_PI_REQ) only comes with QUAD_PI_IQ */
         pitch = n_samps / 12u;
         spans = 13u;                                  /* 5 and 8 samples apart, in turn */
         n = pitch > 8u ? N3_PI_PROBES : 0u;
@@ -161,6 +200,7 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         }
         const uint32_t d = dcf_fit(z[c], n, &q[0], &q[1], &g_qdc.ma[c], &g_qdc.idle[c]);
         if (g_qdc.ma[c] > max_ma) max_ma = g_qdc.ma[c];
+#ifndef QUAD_PI_LS
         /* How noisy the chain is, whatever its level: a carrier's envelope is flat, so the difference of the two
          * probes of a pair is noise. (sum |p0 - p1|)^2 / sum p, p = power, is ~7,900 x the noise power in codes^2. */
         uint32_t m = 256u, v = 512u, last = 0u;
@@ -174,6 +214,7 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         if (!nz) nz = 1 << 15;                        /* first job: all alike, 24 probes say little */
         const int32_t e = (int32_t)((v >> 8) * (v / (m >> 8))) - nz;
         pi->noise[c] = nz + 16 + (e >> (e > 0 ? 3 : 5));
+#endif
         for (uint32_t i = 0u; i < 2u; i++) {
             const int32_t f = (i ? (int32_t)d >> 16 : (int16_t)d) * 1024;
             int32_t *const s = &pi->slow[2u * c + i];
@@ -186,6 +227,9 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
     }
     pi->w.id = N3_PI_ID;
     n3_pi_put(pi->w.par, pi->w.dc, -16);              /* 1/16 code -> negated codes */
+#ifdef QUAD_PI_LS
+    if (n && (mode & QUAD_PI_IQ)) n3_mrc4_ls_update(&pi->w, &pi->ls, z, (mode & (QUAD_PI_DROP | QUAD_PI_REQ)) | cold);
+#else
     if (n && (mode & QUAD_PI_IQ)) {
         int32_t nz[4];
         for (uint32_t c = 0u; c < 4u; c++) {
@@ -197,6 +241,7 @@ N3_PI_FN uint32_t quad_pi_probe(const uint32_t *src, uint32_t n_samps, uint32_t 
         }
         n3_mrc4_pi_update(&pi->w, (const uint32_t (*)[N3_PI_PROBES])z, nz);
     }
+#endif
     return max_ma;
 }
 #endif /* S2_QUAD_PI_H */

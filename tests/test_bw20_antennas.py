@@ -317,6 +317,7 @@ static int probe_hook_live(int *fdp)
     g_hook_caps = caps; g_rf_hooked = 1; *fdp = 3; return 1;
 }
 static int cur_mode, fd = -1, worker_ok = 1;
+static int resumed;   /* c_main: --resume */
 static u32 cur_freq = 5806u, cur_band = 4u, cur_ch = 5u, cur_ant = ANT_QUAD;
 static u64 t_start;
 static struct odji_rsp rsp;
@@ -597,6 +598,8 @@ def _request_program(main: str) -> str:
     return (_receiver() + "\n".join(re.sub(r"/\*.*", "", d) for d in defs) + r'''
 static u32 g_last_pk_iq, g_bw5_v2, g_bigreq, g_fm_on_a55;
 static int g_locked_ntsc, g_gapfill;
+#include "n3_lscma_ctrl.h"
+static struct n3_lscma_ctrl g_lscma;
 static u32 ran;                /* index for ant_chain_name(), as analog.status gets it (ant_active=) */
 static int dcfit_on(void) { return 0; }
 ''' + _func("static int bw5_v2_on(void)") + r'''

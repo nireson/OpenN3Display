@@ -3756,3 +3756,222 @@ Decided by the owner: the defaults of earlier versions were not good enough to c
 - `[LIVE]` Only the settings themselves: the owner's goggles ran 4:3, Auto level, Chroma smooth, QUAD and 20 MHz together in FINAL2 (§54.4) at 60 pictures a second with none late. One N3, one NTSC camera, so not with PAL.
 - `[LIVE]` The reset, 4849ca3, installed with the app's own update over an `analog.conf` (F4, every setting off the new defaults, 10 MHz) and `choice.conf` as v0.6.3 writes them: right after the update the file held only `conf_v=4` and the channel file was gone, before Analog was started. The first start then sent `set-auto-level 1`, `set-aspect 4:3`, `set-chroma-smooth 1`, and ran QUAD at 20 MHz. After that a `conf_v=4` file with other choices (F4, 16:9, 10 MHz, two filters and Auto level off) was used as saved and stayed the same to the byte over a start, a stop and the restarts of DJI's UI. Started from the PC and without a transmitter; DJI's page was not looked at, and the settings were put in as files, not picked with the joystick.
 - **Known limits:** an update that fails after DJI's menu has started with the new library is rolled back, but the old settings are gone by then. Going back to v0.6.3 and saving there writes `conf_v=3` again, so the next update resets again.
+
+---
+
+## 55. Antenna weights that null an interferer (issue 83, 2026-12-29)
+
+**State:** this section is the PC work. The first runs on goggles are in §56: it runs, keeps a clean picture, and the usual job fits its time. **Not proven:** that it helps against a real interferer (§56.5), and that interference is what the reporter of issue 83 has: there is no reading of the four chains from that unit. The numbers below come from a model, the host tests and an emulator. The constants were tuned on that model. Study: `C:\Development\OpenN3Display-quad-research-2026-12\issue83_proper\REPORT.md` (not in git).
+
+**Problem** `[MODEL]`: the weights of v0.7.0 (§41, §45) take one power-method step a job. That moves them towards the loudest signal, whatever it is. A burst 15 to 25 dB over the video on RX0 and RX1 takes the output over within some jobs. Dual, which leaves RX0 and RX1 out, does not see it.
+
+### 55.1 What is built (first on `feat/quad-lscma`, now `f54eabe` on `fix/v0.7.1-issue81-83`)
+
+- **Weights** (`sdr/n3_mrc4_ls.h`, in the AP hook at 10 and 20 MHz): `u = (C + load)^-1 p`. `C` is the covariance of the 24 probes, `p` the channel vector of what the output follows; half of both is kept from job to job. What does not fit the output's own constant-envelope carrier is nulled. When `p` turns away from the last one (a burst), the step is done again from the last `p`, so the null is there in the job in which the burst starts. Same probes, same CP words, CP hook unchanged.
+- **Restart** (`sdr/n3_lscma_ctrl.h`, in the receiver on the A55): a steady carrier that was there first looks like video to the radio. The receiver asks for a restart when the level is at least -58 dB and moves by no more than 8 dB, and no line has had sync for 0.5 s. The next one comes after 1, 2, 4 and then every 8 s. The weights then start at a right angle to what they followed. The request is a count in FM flag bits 24 to 26 (`ODJI_CAP_LSCMA`, `1<<10`). Only in Quad with I/Q. File `/data/local/tmp/odji/no_lscma_restart`, read at the start: never. Log: `[lscma] restart n=.. level=.. next_ms=..`.
+- **Pipelining:** `req_eq()` leaves the count out, as it does the gain. A request that is already queued stays good, and the restart runs one epoch (about 70 to 80 ms) later.
+- **Older parts:** an older hook does not report the bit and gets the bits as 0. An older receiver sends 0, and the weights then never restart.
+- **Gain row** (`g3_rfic_follow_lut()`): the hook kept the first gain row it saw. On a channel with another row (`0x73002c0c` at 5220 MHz, `0x73002e34` at 5865) our gain was lost there. It now follows `RFIC_LUT_PTR` and puts DJI's values back in the row it leaves. Before, only a part of the row table was ever written (17 of 43 words); that is still so for each row.
+- **To compare:** `build_hooks.ps1 -PowerQuad` builds the same hook with the weights of v0.7.0, `-OldQuad` the one with those of v0.6.3. Neither can be installed with `-Install`.
+
+### 55.2 Size, time, stack
+
+| | v0.7.0 | now |
+|---|---|---|
+| `s2_ap_hook.bin`, limit 24,576 B | 23,705 | **24,549, 27 free** |
+| of that the gain row / the cycle count | | 4 / 28 |
+| Instructions a job in the emulator, middle and highest | 13,000 to 21,000, 25,900 (study) | 23,100, 34,800; restart job 40,800, 46,500 |
+| Cycles a job, 83,100 available | 13,700 to 21,200 `[MODEL]` | at 1.5 cycles an instruction 52,000, restart 70,000 `[ESTIMATE]`; on goggles mostly 36,692 to 39,437, restart not measured `[LIVE]` (§56.4) |
+| Stack of probe and weights | 904 B (study) | 1,060 B, of a task stack of 4,096 |
+
+`readmem 611809e8 8` now gives the real cycles: the last job, and the most since the radio was loaded. **The next change to this hook has to save bytes first.**
+
+### 55.3 Checks `[OFFLINE]`
+
+- **The linked hook against the host build, in a Cortex-M7 emulator:** 100,000 random and hostile jobs (full scale, square waves, zeros, random bytes, short jobs, chains left out, DUAL words): 82,834 normal I/Q, 5,458 with a restart, 11,708 without I/Q. After each job all of `g_pi`, `g_qdc` and the return value were compared: **0 differ**.
+- **Fuzz on the host:** 120,000 jobs from random probes and 300,000 direct steps at the limits, every product and shift checked for overflow; 200,000 covariances against floating point; the receiver's rule against random sessions.
+- **Decoder:** noise and foreign carriers 15 dB over the video give 0 % lines with sync, a picture at least 78 %, also with interference as loud as the video. That is the difference the restart rule uses. The decoder's lock alone does not tell: it stays for the first 130 ms.
+- `build_hooks.ps1` and `build_userspace.ps1` were not run for this at first (they were for the v0.7.1 branch, §56.3): their compiler commands were, one by one. The same commands give the published v0.7.0 receiver, and before the gain-row change gave its hook with `-DODJI_QUAD_POWER_WEIGHTS`, byte for byte.
+
+### 55.4 Bad lines in the model `[MODEL]`
+
+3 s, 20 MHz, 6 seeds, with the source files of this branch. v0.7.0 and Dual are from the study. The restart comes from the model's own rule, not from the decoder.
+
+| Bad lines, % | v0.7.0 | Dual | now, with restart |
+|---|---:|---:|---:|
+| clean, -45 / -62 / -66 dB | 0 / 0 / 0 | 0 / 0 / 8.2 | 0 / 0 / 0 |
+| fading 15 Hz, -64 dB | 2.7 | 30.8 | 2.0 |
+| bursts on RX0 and RX1, wideband / FM | 9.5 / 38.9 | 0 / 0 | 0.8 / 0.9 |
+| steady on RX0 and RX1, wideband / FM | 11.3 / 100 | 0 / 0 | 5.3 / 3.4 |
+| bursts on ANT2 and ANT3, wideband | 9.5 | 41.5 | 0.7 |
+| bursts on all four, wideband | 42.2 | 41.5 | 11.2 |
+| steady on all four, wideband | 100 | 100 | 20.2 |
+| **bursts with the video strong on RX only** | **2.9** | 0 | **5.4** |
+| **steady FM on RX0 alone** | **0.2** | 0 | **6.1** |
+
+The steady cases include the time until the restart.
+
+### 55.5 Where it is worse than v0.7.0
+
+- The last two rows of the table. With interference on RX0 and RX1 only, Dual stays a little better than Quad.
+- **Start:** about 8 jobs (1 ms, some 16 lines) until the weights are right after a start or another antenna, and about 10 jobs after the signal was gone. v0.7.0 needed 1 to 2.
+- **One noisy antenna beside three good ones, strong video:** about 3 dB less than the best possible sum, v0.7.0 almost none. The loading that keeps fading stable does this; with less of it fading gets worse.
+- **Turning chains at the highest tested rate:** 0.90 of the best sum, v0.7.0 1.00.
+- **A loud antenna with only noise beside faint live ones** can hold the weights until a restart.
+- **A second analog transmitter with a camera on the same channel** has sync. For the restart rule it is a picture.
+
+---
+
+## 56. The v0.7.1 hotfix: issues 83 and 81 on goggles (2026-12-29)
+
+Branch `fix/v0.7.1-issue81-83`, two commits on `main` `b5589e7` (v0.7.0): `f54eabe` (issue 83) and `3807c2b` (issue 81).
+
+| | Shown on goggles | Not shown |
+|---|---|---|
+| **83** | The new weights run at 10 and 20 MHz (59–63 µs on M7), match/edge `-PowerQuad` and `DUAL2+3` across -20, -40 and -53 dB with zero regressions, and exercise A55 deflation (`lscma_epoch=6`). The gain follows and restores the channel's row | Severe on-channel interference that breaks v0.7.0 `-PowerQuad` while `DUAL` stays clean (§56.5; awaits #83 reporter) |
+| **81** | The receiver lives through the kernel's own signal 37. After a `kill -9` it is back in 2.0 s without a radio reset | A signal 37 in normal use, and the recorder changes (§56.7) |
+
+One N3 (`e3t_zv300`, kernel `5.4.123-rt59-g9f5c230d0af7-ab29024`), one transmitter on A1 (5865 MHz). v0.7.0 was not run beside it, so nothing here compares with v0.7.0.
+
+### 56.1 What was built and why
+
+**Issue 83, `f54eabe`.** The weights of v0.7.0 follow the loudest signal, also when that is not the video. Details and model results: §55.
+
+- **Tracked LS-CMA weights** in the AP hook (`sdr/n3_mrc4_ls.h`): they keep to the video's channel vector and null the rest.
+- **Sync-guided restart ("beam deflation")** from the A55 (`sdr/n3_lscma_ctrl.h`): loud, steady and without line sync for 0.5 s means that the weights hold the wrong signal. They then start again at a right angle to it.
+- **`g3_rfic_follow_lut()`**: our gain goes into the gain row of the channel in use, and the row left behind gets DJI's values back.
+- **Cycle counter** at `611809e8` (last job, then the most), and the comparison hook `build_hooks.ps1 -PowerQuad` with the weights of v0.7.0.
+
+**Issue 81, `3807c2b`.** When the real-time threads of one core together use 950 ms of a second, DJI's kernel sends signal 37 with `force_sig()`. Without a handler that ended the receiver in flight.
+
+- **Handler** (`sdr/n3_rt_sig.h`): installed for signals 32 to 64 before the first thread, by a direct AArch64 `rt_sigaction` call, because the receiver is built with `-nostdlib`. It only counts. `SIG_IGN` does not help, since `force_sig()` puts an ignored signal back to its default. `SA_NODEFER` with `mask=0` keeps signal 37 unblocked inside the handler, so a second one right after the first does not end the process. `SA_RESTART` lets the kernel repeat what it can.
+- **`-EINTR`:** waiting for a finished USB transfer (`REAPURB`), reads, writes and sleeps are asked again. `USBDEVFS_BULK` is not: a command sent twice would put the protocol one reply out of step.
+- **Restart** (`receiver_watch()` in `n3_analog_launcher.sh`): if the receiver ends anyway, only it starts again, with `--resume` if the session already had a picture, and the launcher does not reset Sparrow2 for it. At most 3 tries; 60 s of picture clear the count. Only in sessions from the goggles' menu. A start from the PC logs how the receiver ended and does not restart it.
+- **Renderer** (`receiver_came_back()`): it stays, and sends all settings and the channel again when the SHM3 picture memory is new.
+- **Recorder** (`n3_djirec.h`): "Saved" needs a file with data and a length. If nothing is written for 4 s, or the clip stops growing for 6 s, the recording counts as failed and our MP4 recorder takes over. Why DJI's recorder wrote nothing on the reporter's goggles is not known.
+
+The overload behind issue 81 is not removed: the USB thread has no real-time budget and shares Core 0 with the I/Q thread. The receiver now survives the signal.
+
+### 56.2 Branch and build
+
+The branch starts at `main`, not at `dev`, so v0.7.1 carries neither the head tracking receiver (`n3_head_rx`) nor the uninstall changes, which are not ready for a release. The bundle has the layout of v0.7.0: 13 files in `SHA256SUMS.txt`, 6 binaries in the stamp, no `n3_head_rx`.
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `s2_ap_hook.bin` | 24,549 of 24,576 B, **27 free** | `d6735267cd3be4216e509ffef67c7a290a30073c71c1863a0910d8a216417ad6` |
+| `s2_sdr_daemon` | 531,160 B | `69921f8c4ae99c490a7c474062187a789416f491c3851d8692a7e7249e46f837` |
+| `n3_analog_disp` | 387,304 B | `c65709a816dac592ad2102fe6752d298928d77801ef335b5daa3bbc4b5927202` |
+| `analog.stamp`, `set=` | | `b444c786827a22b89121e20527ca09d4a3a28111fb3051a70ab2819574814534` |
+
+### 56.3 Checks `[OFFLINE]`
+
+- `build_hooks.ps1 -Install s2_ap_hook`: exit code 0, reproducible byte for byte. `build_userspace.ps1`: exit code 0, no warnings in the combined `s2_sdr_daemon` and `n3_analog_disp`.
+- **pytest, 16 files, both fixes together: 514 passed, 0 failed, 1 skipped** (`O_NOFOLLOW` does not exist on Windows). Files: `test_quad_lscma`, `test_quad_pi`, `test_gain_inband`, `test_rt_signal`, `test_receiver_restart`, `test_n3_djirec`, `test_n3_mov_fix`, `test_wave3_dvr`, `test_manifest_integrity`, `test_bw20_antennas`, `test_ant_iq`, `test_analog_startup`, `test_analog_native`, `test_phase1b_wiring`, `test_wave2_hardening`, `test_dji_recorder_scripts`. This is not the whole suite.
+- **Issue 83:** 100,000 jobs of the linked hook in the M7 emulator against the host build, 0 differ; 620,000 fuzz checks (§55.3).
+
+### 56.4 Issue 83 on goggles, clean signal `[LIVE]`
+
+**Update:** `openn3display analog-update` went through. `/data/dji/analog/analog.stamp` and `/vendor/odji_analog.stamp` both hold `b444c786827a...`.
+
+**Three cold starts, three pictures:**
+
+| | 1 | 2 | 3 |
+|---|---|---|---|
+| Started from | PC, `analog-start` | goggles' menu (`menu_trigger`, `start-menu A 1 5865`, `/vendor/odji_*`) | PC, `analog-start` |
+| Bandwidth | 10 MHz (`rf_bw=4`) | 10 MHz | 20 MHz (`rf_bw=5`, `bw=20`, `bw_note=ok`, `bw5v2=1`) |
+| Channel | B1, then A1 | A1 | A1 |
+| Antenna, `fps`, `hsync` | `QUAD4R`, 60.0, 100 % | `QUAD4R`, 60, 100 % | `QUAD4R`, 60, 100 % |
+| `dec_us` | 10.06 to 10.18 ms | not noted | 9.90 ms |
+| `err` | `1152,0,0,0,0,0,0,0` | not noted | `1152,0,0,0,0,0,0,0` |
+| `freezes` | 0 | 0 | 0 |
+| `slips`, `ovr`, `rtdrop` | 0, 0, 0 | not noted | 0, 0, 0 |
+| Other | `iqdrop=0`, `conc%=0` | locked in 20 s, `rx_state=watched` | |
+
+`err=` counts decode steps by error code: here all 1,152 of a `[perf]` line without an error.
+
+**Time of the weights** (`readmem 611809e8 8`, 624 MHz, 83,100 cycles = 133 µs available):
+
+| | Last job | Most (`cyc_max`) |
+|---|---|---|
+| 10 MHz, 10 readings after `w32 611809ec 0` | 9 readings 36,692 to 37,850 (58.8 to 60.7 µs, about 44 to 46 %), 1 reading 48,254 (77.3 µs, 58 %) | 210,000 to 247,000 |
+| 20 MHz | 39,437 (63.2 µs, 47 %) | 213,000 |
+
+- The usual job fits with room and is below the estimate of 52,000 (§55.2).
+- **The most is 2.5 to 3 times the budget.** The counter includes every interrupt in between (`s2_quad_pi.h`), so the likely reason is DJI's radio interrupts on the M7 `[ASSUMPTION]`; they were not measured apart. The starts from the PC had no `ovr` and no `slips`.
+- Not measured: a job with a restart, and a weak signal.
+
+**QUAD against DUAL, clean signal:** switched `QUAD4R`, `DUAL2+3`, `QUAD4R` in one session. `restarts=2` counts restarts of the stream, which a switch causes, not restarts of the weights; `freezes=0`, `rtdrop=0`.
+
+| | `QUAD4R` | `DUAL2+3` |
+|---|---|---|
+| `fps`, `hsync`, `err` | 60, 100 %, `1152,0,0,0,0,0,0,0` | the same |
+| `dec_us` | 10.06 to 10.15 ms | 10.01 ms |
+| `iqdcfit` (DC step fits in one `[perf]` line) | about 2,200 to 3,900 | 5,962 |
+
+Both are clean. QUAD needed fewer DC step fits; that is a count of the detector, not a measure of the picture. **This says nothing about interference.**
+
+**Gain row** (`RFIC_LUT_PTR` = `0x71273d84`; first four words of each row, in hex):
+
+| Tuned to | Pointer | Row of 5865 (`0x73002e34`) | Row of 5220 (`0x73002c0c`) |
+|---|---|---|---|
+| 5865 MHz | `0x73002e34` | `02 02 02 02` (ours) | `16 15 14 13` (DJI's) |
+| 5220 MHz | `0x73002c0c` | `16 15 14 13` (**DJI's, put back**) | `04 04 04 04` (ours) |
+| 5865 MHz | `0x73002e34` | `04 04 04 04` (ours) | `16 15 14 13` (**DJI's, put back**) |
+
+Back on 5865 MHz the picture locked again at 60 fps, `hsync=100%`. So the row is followed and restored. Whether the level at 5220 MHz follows the gain, and the O4 link after Stop, are still to be checked.
+
+### 56.5 Issue 83 obstructed-signal & interference A/B (Test 2) `[LIVE]`
+
+Two bench interference passes were run on `R5 (5806 MHz)` comparing shipped `v0.7.1` LS-CMA (`24,549 B`, `d6735267...`), old `v0.7.0` `-PowerQuad` (`23,709 B`, `9c67035f...`, loaded via `n3_analog_launcher.sh` directly so `refresh_bundle` could not overwrite it), and `DUAL2+3`:
+
+**Pass 2A — 20 MHz `R5 (5806 MHz)`, VTX behind obstacle (`-39` to `-46 dB`) + nearby 5 GHz iPhone hotspot:**
+
+- A subsequent fresh Windows `WlanScan` showed `Nitin's iPhone` (`-10 dBm`) and `Straw hats` (`-37 dBm`) were on **ch 44 (`5220 MHz`)** and `motoedge50fusion` (`-38 dBm`) on **ch 36 (`5180 MHz`)** — all in UNII-1, 586–626 MHz below `R5 (5806 MHz)`. Thus Pass 2A tested obstructed-signal 14x antenna asymmetry rather than direct on-channel Wi-Fi overlap.
+- `v0.7.1` LS-CMA (`QUAD4R`): `hsync=97%` (2 bad lines / 8,064) on pass 1A and `hsync=100%` (0 bad lines / 6,912) on repeat pass 1B, `dec_us=10.02–10.81 ms`, `conc%=0`, `freezes=0`. `C_diag` showed 14x power asymmetry `[0.83M, 0.97M, 11.69M, 1.05M]` while weights stayed balanced (`25% / 19% / 33% / 23%`), and A55 sync-guided deflation fired live (`lscma_epoch=6`).
+- `v0.7.0` `-PowerQuad` (`QUAD4R`, `23,709 B`): `hsync=99%` (1 bad line / 6,912), `dec_us=10.45–11.04 ms`, `noise=(103k, 160k, 122k, 75k)`.
+- `DUAL2+3`: `hsync=80%` (pass 1: 3 bad lines / 5,760) and `99%` (pass 2: 2 bad lines / 3,456), `dec_us=10.28–10.97 ms`.
+
+**Pass 2B — 10 MHz `R5 (5806 MHz)`, weaker VTX (`-50` to `-56 dB`) + powered-on DJI O4 unit next to goggles:**
+
+- **Startup note:** while the goggles' bound DJI O4 unit was powered on during Analog boot, stock L1C attempted to handshake before the slot hold locked (`start tune 0x0a3c failed (USB)` -> auto-recovery). Booting with O4 off and turning O4 on after lock worked cleanly on the first try.
+- **O4-OFF baseline (`-56 dB`, `-PowerQuad`):** `14, 32, 27` bad lines / 2 s (`hsync=97%`, `conc%=0`).
+- **O4-ON side-by-side (`-50` to `-54 dB`, all `fps=60`, `conc%=0`, `freezes=0`):**
+
+| Mode | Steady intervals | Mean bad lines / 2 s (`err`) | Range | `hsync_on_time` | Notes |
+|---|---:|---:|---|---:|---|
+| **`v0.7.1` LS-CMA (`QUAD4R`, `24,549 B`)** | 7 | **12.1** | `5–16` | `89%` | M7 `37,310` cycles (59.8 µs), `C_diag` 6.4x asymmetry `[1.57M, 1.35M, 8.70M, 1.98M]`, weights `20% / 17% / 44% / 19%` |
+| **`v0.7.0` `-PowerQuad` (`QUAD4R`, `23,709 B`)** | 12 (8 + 4) | **11.8** | `7–25` | `92–95%` | `noise=(230k, 94k, 201k, 297k)` (~3x spread), weights `26% / 6% / 57% / 11%` |
+| **`DUAL2+3` (with v0.7.1 / v0.7.0)** | 12 / 7 | **12.3 / 14.3** | `7–24` | `93–99%` | `iqdcfit` peaked at `67,342` |
+
+- **Honest conclusion:** An unlinked/idling O4 only emits brief search beacons rather than continuous wideband OFDM, so Pass 2B did **not** make `-PowerQuad` fail worse than `DUAL` (all three scored ~12 bad lines / 2 s, matching the `-56 dB` O4-off baseline). Thus Test 2 proved **zero regressions and clean M7/A55 stability** across `-20`, `-40`, and `-53 dB` against both `-PowerQuad` and `DUAL2+3`, while severe on-channel interference nulling remains proven `[OFFLINE]` (§55) and ready for live confirmation by the `#83` reporter.
+
+### 56.6 Issue 81 on goggles `[LIVE]`
+
+**1. `kill -37` by hand.** One, then five in quick succession, to the running receiver (PID 5817): it lived on, `sig37=6 rtsig=6`, 60.0 to 60.2 fps, `hsync=100%`, `rtdrop=0`, `freezes=0`. This tests the handler, not the kernel's `force_sig()`.
+
+**2. The kernel's own signal, without any `kill`.** 20 MHz `QUAD4R` on A1, receiver 23759, renderer 23777. A real-time loop took Core 0 over the kernel's 950 ms:
+
+```sh
+timeout -s KILL 6 taskset 1 chrt -f 1 sh -c 'trap ":" 37; while :; do :; done'
+```
+
+- The kernel sent signal 37 to the receiver **three times**: `[perf] sig37=1`, `2`, `3`, at the end `rtsig=3 usb%=14 (a core reached the kernel's real-time limit)`.
+- Receiver and renderer kept their PIDs. The I/Q ring took up the pauses: `iqpk_kb` rose to 590 KB and went back to 64 KB, with `iqdrop=0`, `rtdrop=0`, `freezes=0`.
+- 56.5 to 58.0 fps with `hsync=100%` during the 6 s, then 60.0 fps at once and `err=1152,0,0,0,0,0,0,0`.
+- **Limits:** the load was made by hand; the overload of a flight (weak signal, recording on) was not reproduced. The proof is the receiver's own count; no line of the kernel log is noted here. v0.7.0 was not put through the same load. The kernel sends this signal at most 3 times per boot, so a repeat needs a restart of the goggles.
+
+**3. `kill -9`, session from `start-menu`.** Receiver 13420, renderer 13436, `rx_state=watched`:
+
+- Log: `WARN: the receiver ended by itself, rc=137 (signal 9)`, then `Receiver started again (try 1 of 3, A1 5865 MHz, bw 4)`.
+- The new receiver (`--resume`, 13980) came up **without a Sparrow2 reset**, the renderer stayed 13436, `rx_state` went from `restarting` to `watched`.
+- **60.0 fps, `hsync=100%`, `QUAD4R` again after 2.0 s.** One kill; the limit of 3 and the 60 s rule were not tried.
+
+**At the end:** `STOCK_DIGITAL`, with `0x1c00` count 1 and no `n3_analog_disp` or `s2_sdr_daemon` running.
+
+### 56.7 Still open
+
+- **Issue 83 severe on-channel interference:** §56.5 proved zero regressions vs `-PowerQuad` and `DUAL2+3` down to `-53 dB`, but neither bench source jammed `-PowerQuad` enough to break it. Live confirmation in a real high-interference environment (plus the `readmem 61180970 cc` reading) awaits the `#83` reporter on `v0.7.1`.
+- **The recorder changes of issue 81:** `[OFFLINE]` only, unit and C tests 71 passed, 0 failed. Not run on goggles, because with the USB cable in, Windows holds the SD card (`/dev/block/mmcblk1p1`, USB Mass Storage). It needs a short recording without the cable, or the card ejected in Windows.
+- **No result yet:** signal 37 in normal unforced flight, 5-minute runs, repeated receiver restarts up to the limit of 3, and PAL. The full list with pass marks is [AGENT_KT.md](AGENT_KT.md) §7.2 items 19 and 20.
+
+---

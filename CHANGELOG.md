@@ -26,6 +26,20 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
 
+## [0.7.1] — (2026-12-29)
+
+Hotfix release on `main` (`v0.7.0` + fixes for `#81` and `#83`). Measured on one DJI Goggles N3 (`01.00.0900`, kernel `5.4.123-rt59`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).
+
+- **Fixed: Analog's receiver could end in flight, and the picture froze** (#81). When a processor core reached the kernel's 950 ms/s limit for real-time work, DJI's kernel sent our receiver signal 37 (`force_sig`), which ended it immediately. It now catches RT signals 32–64 (`SA_RESTART | SA_NODEFER`, `mask=0`) and retries `-EINTR` USB waits cleanly. `[LIVE]`: survived `kill -37` bursts (`sig37=6`, 60 fps, 0 drops) AND 3 consecutive real kernel `force_sig(37)` hits during Core 0 RT saturation (`sig37=3`, 56.5–60 fps continuous, 0 freezes). (§56.6)
+- **New: if the receiver ends anyway, it starts again** (#81), up to three times (`--resume`, same channel, bandwidth and settings, **zero Sparrow2 radio reset**; counter resets after 60 s of picture). After 3 failures, the screen says `"Receiver stopped, hold Back to leave"`. Only in sessions started from the goggles' menu; every exit reason is logged. `[LIVE]`: after `kill -9` in a menu session, back at 60 fps / `hsync=100%` in 2.0 s with zero Sparrow2 reset and the same display process. (§56.6)
+- **Fixed: "Saved" for a recording that has no file** (#81). DJI's recorder must now actually write and grow the clip; if nothing is written for 4 s or growth stalls for 6 s, our MP4 recorder takes over automatically or the screen reports `"Recording failed"`. `[OFFLINE]` (71 passed, 0 failed; not yet run untethered on goggles because Windows holds the SD card over USB Mass Storage). (§56.7)
+- **Analog: Quad interference-canceling weights (Tracked LS-CMA + sync-guided restart)** (#83).
+  - Replaces v0.7.0's power-weighted combiner with Tracked LS-CMA (`sdr/n3_mrc4_ls.h`) so Quad prefers constant-envelope FM video and nulls wideband/non-FM interference (`[OFFLINE]` 28-scenario + 100k-job M7 emulator: wideband bursts on all 4 antennas cut from 42% → 5.9–11% bad lines, FM interference 39% → 5.1%; §55).
+  - If a loud steady signal has no video line sync for 0.5 s, the A55 triggers an orthogonal weight restart (`lscma_epoch`; opt-out file `no_lscma_restart`).
+  - `[LIVE]`: 3/3 clean cold starts (10 and 20 MHz), M7 weight cost 36.7k–39.4k cycles (**59–63 µs**, ~44–47% of the 133 µs budget), zero regressions across `-20 dB`, `-40 dB`, and `-53 dB` vs v0.7.0 `-PowerQuad` and `DUAL2+3`, and live A55 deflation (`lscma_epoch=6`). Severe on-channel interference that breaks v0.7.0 Quad was not reproduced on the bench and awaits confirmation on the reporter's goggles in #83. (§56.4–§56.5)
+- **Fixed: RF gain on alternate channel LUT rows (`g3_rfic_follow_lut`)** (#83). The radio uses different gain-table rows by frequency (`0x73002e34` at 5865 MHz, `0x73002c0c` at 5220 MHz); the hook now follows `RFIC_LUT_PTR` and restores DJI's stock row when leaving a channel. `[LIVE]`: verified both ways across `5865 ↔ 5220 MHz`. (§56.4)
+- **Not tested on goggles:** untethered SD-card recording / MP4 fallback (#81), signal 37 in normal unforced flight, severe on-channel interference breaking v0.7.0 Quad (#83), PAL, and 5+ minute runs. (§56.7)
+
 ## [0.7.0] — (2026-12-27)
 
 Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).

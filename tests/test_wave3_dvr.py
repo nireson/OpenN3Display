@@ -197,6 +197,7 @@ DVR_SCENARIOS = (
     "test_dji_lost_worker_is_ended_before_ours_starts", "test_dji_stalled_worker_that_obeys_is_replaced", "test_dji_failed_and_ours_does_not_start",
     "test_dji_left_over_does_not_block_the_next",
     "test_dji_user_stop_wins_at_every_step",
+    "test_dji_recorded_nothing",
     "test_dji_no_fallback_without_card_or_session",
     "test_every_start_is_djis_recorder",
     "test_guard_attach_refresh_and_loss",

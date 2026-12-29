@@ -46,6 +46,13 @@ def test_real_files(tool: Path, tmp_path: Path) -> None:
         assert other.read_bytes() == data
 
 
+def test_it_says_why_there_is_no_clip(tool: Path, tmp_path: Path) -> None:
+    """n3_djirec.h logs errno; closing the file must not wipe it."""
+    for path, why in ((tmp_path / "missing.mov", "ENOENT"), (tmp_path, "other")):
+        run = subprocess.run([str(tool), str(path), "1000"], check=True, capture_output=True, text=True, timeout=30)
+        assert (run.stdout.strip(), run.stderr.strip()) == ("-1", why)
+
+
 def test_a_link_is_not_followed(tool: Path, tmp_path: Path) -> None:
     (tmp_path / "clip.mov").write_bytes(b"x" * 200)
     try:

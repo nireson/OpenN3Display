@@ -27,7 +27,7 @@ static int g_sharpness = 2, g_weak_adapt = 1, g_chroma_smooth, g_locked_ntsc, g_
 static int g_sideband, g_ant_scores[4];
 static u32 g_cp_ready = 1, g_bb_mono, g_bb_iq_pref, g_fix_off, g_fm_on_a55, g_rf_bw = 4, g_cv_fs = 15360000u, g_nolock_streak,
            g_poor_streak, g_ant_probe_idx, g_ant_probe_rem, g_tail_overlap = 1;
-static u64 g_last_good_us;
+static u64 g_last_good_us, g_video_us;
 static cvbs_t *g_cv;
 static cvbs_cfg_t got;
 static int cpu_has_fp16(void) { return 0; }
