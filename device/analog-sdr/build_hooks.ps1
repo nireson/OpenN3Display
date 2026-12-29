@@ -16,15 +16,21 @@
 # build/hooks/s2_ap_hook_oldquad.bin and nothing else, for comparisons on the bench: with it, no_iq_dc gives the old
 # QUAD. -Install refuses to go with it.
 #
+# -PowerQuad builds it with the antenna weights of v0.7.0 at both bandwidths (-DODJI_QUAD_POWER_WEIGHTS) to
+# build/hooks/s2_ap_hook_powerquad.bin and nothing else: the shipped hook in all but the weights, which then do not null
+# an interferer. No file on the goggles is needed: the daemon sees that ODJI_CAP_LSCMA is missing. -Install refuses it too.
+#
 # Flags follow the AnalG3N/analog-n3 sdr/build.sh hook recipe. The N3 AP hook needs
 # -DENABLE_CP_OFFLOAD (CP offload + RFIC gain path) and -I sdr (s2_cp_offload.h).
 param(
     [ValidateSet('s2_ap_hook', 's2_cp_hook_n3')]
     [string[]]$Install = @(),
-    [switch]$OldQuad
+    [switch]$OldQuad,
+    [switch]$PowerQuad
 )
 $ErrorActionPreference = 'Stop'
 if ($OldQuad -and $Install) { throw '-OldQuad is a bench build and cannot be installed over the shipped hooks.' }
+if ($PowerQuad -and ($Install -or $OldQuad)) { throw '-PowerQuad is a bench build of its own: no -Install, no -OldQuad.' }
 
 $gcc = Get-Command 'arm-none-eabi-gcc.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $gcc) {
@@ -54,6 +60,11 @@ try {
             @{ Name = 's2_ap_hook_oldquad'; Src = "$d/s2_ap_hook.c"; Ld = "$d/s2_ap_hook.ld"; Extra = @('-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_OLD_WEIGHTS'); Entry = 'odji_omc_hook' }
         )
     }
+    if ($PowerQuad) {
+        $hooks = @(
+            @{ Name = 's2_ap_hook_powerquad'; Src = "$d/s2_ap_hook.c"; Ld = "$d/s2_ap_hook.ld"; Extra = @('-DENABLE_CP_OFFLOAD', '-DODJI_QUAD_POWER_WEIGHTS'); Entry = 'odji_omc_hook' }
+        )
+    }
     foreach ($h in $hooks) {
         $elf = "$out/$($h.Name).elf"
         $binf = "$out/$($h.Name).bin"
@@ -71,6 +82,10 @@ try {
     if ($OldQuad) {
         Write-Host 'Comparison hook built into build/hooks/ only. device/prebuilt/analog/ unchanged.'
         Write-Host 'The old QUAD needs /data/local/tmp/odji/no_iq_dc too, made before the daemon starts.'
+        return
+    }
+    if ($PowerQuad) {
+        Write-Host 'Comparison hook built into build/hooks/ only. device/prebuilt/analog/ unchanged.'
         return
     }
     if (-not $Install) {

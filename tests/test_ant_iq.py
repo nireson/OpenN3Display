@@ -11,6 +11,7 @@ from pathlib import Path
 from test_bw20_antennas import DAEMON, NEW_RADIO, _func, _receiver, _request_program, _run, _set_antenna
 
 OLD, NEW = "0x1ffu", "0x3ffu"           # hooks without and with ODJI_CAP_CHAIN_DROP
+LSCMA = "0x7ffu"                        # and with ODJI_CAP_LSCMA
 
 REQUESTS = r'''
 static const u32 all[] = { 0u, 1u, 2u, 3u, 4u, ANT_DUAL, ANT_QUAD };
@@ -69,6 +70,31 @@ int main(void)
     assert out[3].split("|")[:6] == old[:6] and "f:20000:" in out[3].split("|")[6]
     assert all(int(r.split()[1], 16) >> 17 == 0 for r in out[6].split("|")[:-1])       # no I/Q at all
     assert out[7] == out[8] and out[9] == out[10] and out[11] == out[12]
+
+
+def test_the_restart_count_goes_only_to_a_hook_that_knows_it(tmp_path: Path) -> None:
+    """ODJI_CAP_LSCMA: bits 24..26 of the flags carry the count for every setting on the common ring, and nothing else
+    changes. Without the bit, or without I/Q, they stay 0: there an older hook would read them."""
+    for bw in (4, 5):
+        out = _requests(tmp_path, rf'''
+int main(void)
+{{
+    fd = 3; hook_alive = 1; for (u32 i = 0u; i < 4u; i++) set_chain(i, 2u);
+    g_rf_bw = {bw}u; g_bw5_v2 = g_gapfill = g_bigreq = 1; g_tune_quad4r = 1u; g_bw5_multi = {bw - 4}u;
+    g_hook_caps = {NEW}; show(); g_lscma.count = 5u; show();
+    g_hook_caps = {LSCMA}; show(); g_lscma.count = 0u; show();
+    g_lscma.count = 5u; g_iq_dc = 0; show(); g_iq_dc = 1;
+    g_no_ant_iq = 1; show(); g_quad_pa_fallback = g_dual_fallback = 1; show();
+    return 0;
+}}''')
+        flags = [[int(r.split()[1], 16) for r in line.split("|")[:-1]] for line in out]
+        assert flags[0] == flags[1] == flags[3], bw
+        assert all(f >> 24 == 0 for f in flags[0])
+        assert flags[2] == [f | 5 << 24 for f in flags[0]], bw
+        for line in out[4:]:
+            for r in line.split("|")[:-1]:
+                common = r.split()[0].split(":")[1] == "f" and int(r.split()[1], 16) & 0x20000
+                assert int(r.split()[1], 16) >> 24 == (5 if common else 0), (bw, r)
 
 
 def test_requests_at_20_mhz(tmp_path: Path) -> None:
@@ -228,7 +254,7 @@ def test_another_antenna_is_a_new_picture_for_the_decoder() -> None:
     its flags, so it is read with the old state first (req_eq)."""
     assert "(chain_id | asel << 8) != s_last_stream_chain" in DAEMON
     assert "s_last_stream_chain = chain_id | asel << 8;" in DAEMON
-    assert "a->a3 == b->a3" in _func("static int req_eq(")
+    assert "((a->a3 ^ b->a3) & ~(7u << FM_FLG_LSCMA_SHIFT)) == 0u" in _func("static int req_eq(")
     # AUTO still measures ANT2 and ANT3 with its own capture, and a DMA timeout of the common ring says nothing about one
     assert "if (sel_ant == 0u && !drop) {\n                            g_auto_ant_idx ^= 1u;" in DAEMON
     assert "const u32 drop = !is_probe && ant_iq_on() ? ant_drop_mask(chain_id) : 0u;" in DAEMON

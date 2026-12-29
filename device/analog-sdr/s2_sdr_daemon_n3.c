@@ -39,6 +39,7 @@ static int fast_fault, fast_active;
 #include "n3_mem_guard.h"   /* readmem/w32 never touch L1C ITCM */
 #include "video_lock.h"
 #include "n3_agc_step.h"
+#include "n3_lscma_ctrl.h"
 #include "n3_rt_budget.h"
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
@@ -200,6 +201,8 @@ struct linux_dirent64 {
 #define ODJI_CAP_IQ_PAIR     (1u << 7)    /* ... and FM_FLG_IQ_OUT for one antenna at 20 MHz (with bit 6) */
 #define ODJI_CAP_MRC4_30M    (1u << 8)    /* ... and for mask 0x0f at 20 MHz: 2 or 4 chains combined (with bit 6) */
 #define ODJI_CAP_CHAIN_DROP  (1u << 9)    /* ... and FM_FLG_DROP_SHIFT: chains of mask 0x0f left out, for DUAL and one antenna */
+#define ODJI_CAP_LSCMA       (1u << 10)   /* ... and weights that null an interferer, started again by FM_FLG_LSCMA_SHIFT */
+#define FM_FLG_LSCMA_SHIFT   24u          /* CMD_IQ_FIELD_FM a3 bits 24..26: count of those restarts, with mask 0x0f and I/Q */
 #define ODJI_TUNE_PA_PREARM  (1u << 0)    /* CMD_TUNE_5G a1: arm the DUAL path alignment before the tune */
 #define ODJI_TUNE_QUAD4R     (1u << 1)    /* CMD_TUNE_5G a1: L1C maps all 4 RX chains (QUAD; 20 MHz: MRC4_30M hooks) */
 #define CP_READY_MAGIC       0x59445243u  /* 'CRDY' — Sparrow2 CP 624 MHz Cortex-M7 DSP active */
@@ -605,11 +608,12 @@ static int spec_urb_reaped(struct usbdevfs_urb *u)
 }
 
 /* a2 is left out: it only carries the gain (0 for older hooks). A request queued with the previous gain
- * is still the next epoch, so a gain step does not break the pipelining. */
+ * is still the next epoch, so a gain step does not break the pipelining. The same goes for the count of the weights'
+ * restarts in a3: the restart then runs one epoch later. */
 static int req_eq(const struct odji_req *a, const struct odji_req *b)
 {
     return a->magic == b->magic && a->cmd == b->cmd && a->a0 == b->a0 &&
-           a->a1 == b->a1 && a->a3 == b->a3;
+           a->a1 == b->a1 && ((a->a3 ^ b->a3) & ~(7u << FM_FLG_LSCMA_SHIFT)) == 0u;
 }
 
 static int spec_consume(int fd, u32 tmo);
@@ -1443,6 +1447,9 @@ static int g_iq_lift       = 0;       /* exp_iq_lift is there */
  * FM detector at 10 MHz and with the old choice of chains at 20 MHz. See ant_iq_ok(). */
 #define PATH_NO_ANT_IQ         ODJI_DIR "/no_ant_iq"
 static int g_no_ant_iq     = 0;
+/* no_lscma_restart (opt-out, read at the start): the antenna weights are never started again (n3_lscma_ctrl.h). */
+#define PATH_NO_LSCMA_RESTART  ODJI_DIR "/no_lscma_restart"
+static int g_no_lscma_restart = 0;
 static u32 g_dec_cpus      = N3_DEC_CPUS_DEFAULT;   /* CPU mask of the decode thread and the parfor helpers */
 /* L2 epoch pipelining on the sync N3 path: on by default (section 36, m7lag_us 1250-2000 -> 250-1000). Off for
  * this session: set-pipe-epoch 0; off for good: the file no_pipe_epoch. A failed read turns it off until the
@@ -2548,6 +2555,7 @@ static volatile s32 g_rf_gain_mode = 0;  /* 0=AUTO, 1=LOW, 2=MED, 3=HIGH, 4=MAX,
 static volatile s32 g_rf_gain_idx  = 12; /* 0..13 (12 = stock 0 dB: r21=0x7c, r25=0x16) */
 static int          g_rfic_gain_unsupported = 0; /* N3: tpls=0 rb=0x0000 -> disable no-op USB AGC stalls */
 static struct n3_agc g_agc;
+static struct n3_lscma_ctrl g_lscma;   /* stream thread only, like g_agc */
 static int g_gain_v2;   /* 1 = the gain travels with every stream request (ODJI_CAP_GAIN_V2) */
 
 /* a2 of a stream request. 0 is what every hook before ODJI_CAP_GAIN_V2 has always been sent. */
@@ -2597,6 +2605,8 @@ static void reapply_rf_gain(int fd) { apply_rf_gain_idx_ex(fd, g_rf_gain_idx, 1)
 
 static int g_pol_locked    = 0;
 static u64 g_last_good_us  = 0;
+static u64 g_video_us      = 0;   /* the last locked field with sync on N3_LSCMA_ON_TIME % of its lines; for g_last_good_us
+                                   * the lock is enough, and a few false edges can hold that */
 static s32 g_ant_scores[4] = { -1000, -1000, -1000, -1000 };
 static volatile u32 g_ant_probe_rem = 1u; /* Single 4 ms 4-chain blitz probe on fresh lock */
 /* OpenGoggles e9cc748: Frozen-scan guard against diversity probe/AGC spin loops */
@@ -4387,6 +4397,7 @@ static void bb_signal_epoch(int reset_demod)
         u32 re = __atomic_load_n(&g_bb_reset_epoch, __ATOMIC_RELAXED) + 1u;
         __atomic_store_n(&g_bb_reset_epoch, re, __ATOMIC_RELEASE);
     }
+    n3_lscma_reset(&g_lscma);   /* also without reset_demod: every new route */
     iq_demod_flush(0);   /* the epoch starts behind every byte read so far */
     iq_tail_out();
     g_iq_restart = 1;   /* new route, channel or restart: the I/Q filter and detector start over */
@@ -4935,6 +4946,7 @@ static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)
             g_locked_ntsc = 0;
             g_pol_locked = 0;
             g_last_good_us = 0ULL;
+            __atomic_store_n(&g_video_us, 0ULL, __ATOMIC_RELAXED);
             for (u32 i = 0u; i < 4u; i++) g_ant_scores[i] = -1000;
             g_ant_probe_idx = 0u;
             g_ant_probe_rem = (ant_sel == 0u) ? 1u : 0u; /* single 4 ms 4-antenna fast diversity probe! */
@@ -4954,6 +4966,21 @@ static s32 compute_rssi_dbm(u32 pk_iq)
     if (dbm < -115) dbm = -115;
     if (dbm > -20)  dbm = -20;
     return dbm;
+}
+
+/* One epoch of QUAD I/Q: do the weights have to start again? pk is its level, settled as in n3_lscma_ctrl.h. The count
+ * goes out with the next request that is built. */
+static void lscma_epoch(u32 pk, int settled)
+{
+    const u64 now = now_us(), seen = __atomic_load_n(&g_video_us, __ATOMIC_RELAXED);
+    const s32 dbm = compute_rssi_dbm(pk);
+    if (!n3_lscma_step(&g_lscma, now, dbm, seen != 0ULL && now < seen + N3_LSCMA_VIDEO_US, settled)) return;
+    char b[128], *p = b;
+    p = buf_str(p, "[lscma] restart n=");  p = buf_u64(p, g_lscma.count);
+    p = buf_str(p, " level=");             p = buf_s64(p, dbm);
+    p = buf_str(p, " next_ms=");           p = buf_u64(p, g_lscma.wait_us / 1000ULL);
+    *p++ = '\n';
+    log_write(1, b, (size_t)(p - b));
 }
 
 /* The decoder's view of the ring: closed holes still in reach, plus one still open at the head. wr is read
@@ -5162,6 +5189,7 @@ static void demod_worker_main(void)
             /* The fine tuning is not part of the channel the status names. */
             __atomic_store_n(&g_st_carrier_khz, cvbs_carrier_khz(g_cv) + (g_nf_override ? 0 : 1000 * g_finetune_nf), __ATOMIC_RELAXED);
             __atomic_store_n(&g_st_on_time, (u32)o.hsync_on_time, __ATOMIC_RELAXED);
+            if (o.locked && o.hsync_on_time >= N3_LSCMA_ON_TIME) __atomic_store_n(&g_video_us, t1, __ATOMIC_RELAXED);
             int rows = 0;
             cvbs_field(g_cv, &rows, NULL);
             const u32 conc = (st->rows_concealed >= conc_seen) ? (st->rows_concealed - conc_seen) : st->rows_concealed;
@@ -5434,6 +5462,9 @@ int c_main(int argc, char **argv)
     g_iq_dc = g_iq_dc_ok && !path_exists(PATH_NO_IQ_DC);
     g_no_ant_iq = path_exists(PATH_NO_ANT_IQ) ? 1 : 0;
     if (g_no_ant_iq) out_str("[sdr] " PATH_NO_ANT_IQ ": DUAL, AUTO and single antennas on the CP detector\n");
+    n3_lscma_reset(&g_lscma);
+    g_no_lscma_restart = path_exists(PATH_NO_LSCMA_RESTART) ? 1 : 0;
+    if (g_no_lscma_restart) out_str("[lscma] " PATH_NO_LSCMA_RESTART ": the weights are never started again\n");
     if (g_strips8) out_str("[sdr] " PATH_EXP_STRIPS8 ": 8 decoder strips per field\n");
     if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
                                      : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
@@ -6253,6 +6284,9 @@ int c_main(int argc, char **argv)
                 (g_hook_caps & ODJI_CAP_IQ_MRC))
                 fm_flags |= FM_FLG_IQ_OUT | (drop << FM_FLG_DROP_SHIFT);
             if ((fm_flags & FM_FLG_IQ_OUT) && IQ_DC_ACTIVE()) fm_flags |= FM_FLG_A55_DC;
+            /* For every setting on QUAD's path, though only QUAD counts up: a request without the count would be a restart. */
+            if ((fm_flags & FM_FLG_IQ_OUT) && asel == 0x0fu && (g_hook_caps & ODJI_CAP_LSCMA))
+                fm_flags |= g_lscma.count << FM_FLG_LSCMA_SHIFT;
             if (!is_probe) __atomic_store_n(&g_fm_on_a55, (fm_flags & FM_FLG_IQ_OUT) ? 1u : 0u, __ATOMIC_RELAXED);
             const u32 req_bytes = (fm_flags & FM_FLG_IQ_OUT) ? (epoch_bytes << 1) : epoch_bytes;
             if (is_probe && now_us() < g_div_stale_until_us) {
@@ -6444,6 +6478,12 @@ int c_main(int argc, char **argv)
                     } else {
                         dup_streak = 0u;
                     }
+
+                    /* Before the gain loop: the level goes with the gain it was measured at. */
+                    if (!g_no_lscma_restart && (g_hook_caps & ODJI_CAP_LSCMA) && sel_ant == ANT_QUAD &&
+                        (fm_flags & FM_FLG_IQ_OUT))
+                        lscma_epoch(cur_pk_iq, g_rf_gain_mode != 0 ||
+                                    (!g_agc.stale && (cur_pk_iq < N3_AGC_PK_HOT || g_rf_gain_idx <= 0)));
 
                     /* LNA-aware closed-loop hardware RFIC AGC, one decision per epoch of 4 fields
                      * (~82 ms PAL / ~68 ms NTSC). Quick steps down while there is no

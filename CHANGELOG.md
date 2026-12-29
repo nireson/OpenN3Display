@@ -2,6 +2,14 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- **Analog: Quad turns an interferer down** (issue 83). `[OFFLINE]`: checked on a PC only, never on goggles.
+  - The antenna weights of v0.7.0 follow the loudest signal, also when that is not the video. The new ones keep to the video and null the rest. In the model, bursts of a loud wideband signal on two antennas spoil 0.8 % of the lines instead of 9.5 %, on all four 11 % instead of 42 %. (§55)
+  - If a loud signal has no picture in it for half a second, the receiver starts the weights again. File `no_lscma_restart` switches only this off.
+  - It is not known whether this is what the reporter of #83 sees. Two cases are worse than before in the model, and one noisy antenna beside three good ones costs more. (§55.5)
+- **Fixed: gain on some channels.** The radio keeps its gain values in more than one place, and which one it uses depends on the channel. The app always changed the first one it had seen, so on 5220 MHz our gain had no effect. `[OFFLINE]`
+
 ## [0.7.0] — (2026-12-27)
 
 Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).

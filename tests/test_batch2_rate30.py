@@ -1598,7 +1598,7 @@ def test_ap_hook_caps_and_itcm_trade() -> None:
     hook = _read("s2_ap_hook.c")
     caps = _c_func(hook, "static uint32_t hook_caps(void)")
     assert ("if (quad && cp->bench[CP_CAPS3_WORD] == CP_CAPS_IQ_MRC)\n#ifndef ODJI_QUAD_OLD_WEIGHTS\n"
-            "        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP;") in caps
+            "        quad |= ODJI_CAP_IQ_MRC | ODJI_CAP_IQ_PAIR | ODJI_CAP_CHAIN_DROP | HOOK_CAP_LSCMA;") in caps
     # CMD_IQ_STREAM_I8 (no shipped caller) is out of the N3 CP build: the ITCM it used now holds the I/Q path
     # and so is CMD_IQ_STREAM_RAW, for 20 MHz with 2 or 4 antennas
     assert "#if !defined(ENABLE_CP_OFFLOAD) || defined(TARGET_G3_1400)\n#define ODJI_IQ_STREAM_I8    1\n" in hook

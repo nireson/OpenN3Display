@@ -3756,3 +3756,68 @@ Decided by the owner: the defaults of earlier versions were not good enough to c
 - `[LIVE]` Only the settings themselves: the owner's goggles ran 4:3, Auto level, Chroma smooth, QUAD and 20 MHz together in FINAL2 (§54.4) at 60 pictures a second with none late. One N3, one NTSC camera, so not with PAL.
 - `[LIVE]` The reset, 4849ca3, installed with the app's own update over an `analog.conf` (F4, every setting off the new defaults, 10 MHz) and `choice.conf` as v0.6.3 writes them: right after the update the file held only `conf_v=4` and the channel file was gone, before Analog was started. The first start then sent `set-auto-level 1`, `set-aspect 4:3`, `set-chroma-smooth 1`, and ran QUAD at 20 MHz. After that a `conf_v=4` file with other choices (F4, 16:9, 10 MHz, two filters and Auto level off) was used as saved and stayed the same to the byte over a start, a stop and the restarts of DJI's UI. Started from the PC and without a transmitter; DJI's page was not looked at, and the settings were put in as files, not picked with the joystick.
 - **Known limits:** an update that fails after DJI's menu has started with the new library is rolled back, but the old settings are gone by then. Going back to v0.6.3 and saving there writes `conf_v=3` again, so the next update resets again.
+
+---
+
+## 55. Antenna weights that null an interferer (issue 83, 2026-12-29, PC only)
+
+**Not proven:** anything on goggles. That interference is what the reporter of issue 83 has: there is no reading of the four chains from that unit. The numbers below come from a model, the host tests and an emulator. The constants were tuned on that model. Study: `C:\Development\OpenN3Display-quad-research-2026-12\issue83_proper\REPORT.md` (not in git).
+
+**Problem** `[MODEL]`: the weights of v0.7.0 (§41, §45) take one power-method step a job. That moves them towards the loudest signal, whatever it is. A burst 15 to 25 dB over the video on RX0 and RX1 takes the output over within some jobs. Dual, which leaves RX0 and RX1 out, does not see it.
+
+### 55.1 What is built (branch `feat/quad-lscma`)
+
+- **Weights** (`sdr/n3_mrc4_ls.h`, in the AP hook at 10 and 20 MHz): `u = (C + load)^-1 p`. `C` is the covariance of the 24 probes, `p` the channel vector of what the output follows; half of both is kept from job to job. What does not fit the output's own constant-envelope carrier is nulled. When `p` turns away from the last one (a burst), the step is done again from the last `p`, so the null is there in the job in which the burst starts. Same probes, same CP words, CP hook unchanged.
+- **Restart** (`sdr/n3_lscma_ctrl.h`, in the receiver on the A55): a steady carrier that was there first looks like video to the radio. The receiver asks for a restart when the level is at least -58 dB and moves by no more than 8 dB, and no line has had sync for 0.5 s. The next one comes after 1, 2, 4 and then every 8 s. The weights then start at a right angle to what they followed. The request is a count in FM flag bits 24 to 26 (`ODJI_CAP_LSCMA`, `1<<10`). Only in Quad with I/Q. File `/data/local/tmp/odji/no_lscma_restart`, read at the start: never. Log: `[lscma] restart n=.. level=.. next_ms=..`.
+- **Pipelining:** `req_eq()` leaves the count out, as it does the gain. A request that is already queued stays good, and the restart runs one epoch (about 70 to 80 ms) later.
+- **Older parts:** an older hook does not report the bit and gets the bits as 0. An older receiver sends 0, and the weights then never restart.
+- **Gain row** (`g3_rfic_follow_lut()`): the hook kept the first gain row it saw. On a channel with another row (`0x73002c0c` at 5220 MHz, `0x73002e34` at 5865) our gain was lost there. It now follows `RFIC_LUT_PTR` and puts DJI's values back in the row it leaves. Before, only a part of the row table was ever written (17 of 43 words); that is still so for each row.
+- **To compare:** `build_hooks.ps1 -PowerQuad` builds the same hook with the weights of v0.7.0, `-OldQuad` the one with those of v0.6.3. Neither can be installed with `-Install`.
+
+### 55.2 Size, time, stack
+
+| | v0.7.0 | now |
+|---|---|---|
+| `s2_ap_hook.bin`, limit 24,576 B | 23,705 | **24,549, 27 free** |
+| of that the gain row / the cycle count | | 4 / 28 |
+| Instructions a job in the emulator, middle and highest | 13,000 to 21,000, 25,900 (study) | 23,100, 34,800; restart job 40,800, 46,500 |
+| Cycles a job, 83,100 available | 13,700 to 21,200 `[MODEL]` | not measured; at 1.5 cycles an instruction 52,000, restart 70,000 `[ESTIMATE]` |
+| Stack of probe and weights | 904 B (study) | 1,060 B, of a task stack of 4,096 |
+
+`readmem 611809e8 8` now gives the real cycles: the last job, and the most since the radio was loaded. **The next change to this hook has to save bytes first.**
+
+### 55.3 Checks `[OFFLINE]`
+
+- **The linked hook against the host build, in a Cortex-M7 emulator:** 100,000 random and hostile jobs (full scale, square waves, zeros, random bytes, short jobs, chains left out, DUAL words): 82,834 normal I/Q, 5,458 with a restart, 11,708 without I/Q. After each job all of `g_pi`, `g_qdc` and the return value were compared: **0 differ**.
+- **Fuzz on the host:** 120,000 jobs from random probes and 300,000 direct steps at the limits, every product and shift checked for overflow; 200,000 covariances against floating point; the receiver's rule against random sessions.
+- **Decoder:** noise and foreign carriers 15 dB over the video give 0 % lines with sync, a picture at least 78 %, also with interference as loud as the video. That is the difference the restart rule uses. The decoder's lock alone does not tell: it stays for the first 130 ms.
+- `build_hooks.ps1` and `build_userspace.ps1` were not run for this: their compiler commands were, one by one. The same commands give the published v0.7.0 receiver, and before the gain-row change gave its hook with `-DODJI_QUAD_POWER_WEIGHTS`, byte for byte.
+
+### 55.4 Bad lines in the model `[MODEL]`
+
+3 s, 20 MHz, 6 seeds, with the source files of this branch. v0.7.0 and Dual are from the study. The restart comes from the model's own rule, not from the decoder.
+
+| Bad lines, % | v0.7.0 | Dual | now, with restart |
+|---|---:|---:|---:|
+| clean, -45 / -62 / -66 dB | 0 / 0 / 0 | 0 / 0 / 8.2 | 0 / 0 / 0 |
+| fading 15 Hz, -64 dB | 2.7 | 30.8 | 2.0 |
+| bursts on RX0 and RX1, wideband / FM | 9.5 / 38.9 | 0 / 0 | 0.8 / 0.9 |
+| steady on RX0 and RX1, wideband / FM | 11.3 / 100 | 0 / 0 | 5.3 / 3.4 |
+| bursts on ANT2 and ANT3, wideband | 9.5 | 41.5 | 0.7 |
+| bursts on all four, wideband | 42.2 | 41.5 | 11.2 |
+| steady on all four, wideband | 100 | 100 | 20.2 |
+| **bursts with the video strong on RX only** | **2.9** | 0 | **5.4** |
+| **steady FM on RX0 alone** | **0.2** | 0 | **6.1** |
+
+The steady cases include the time until the restart.
+
+### 55.5 Where it is worse than v0.7.0
+
+- The last two rows of the table. With interference on RX0 and RX1 only, Dual stays a little better than Quad.
+- **Start:** about 8 jobs (1 ms, some 16 lines) until the weights are right after a start or another antenna, and about 10 jobs after the signal was gone. v0.7.0 needed 1 to 2.
+- **One noisy antenna beside three good ones, strong video:** about 3 dB less than the best possible sum, v0.7.0 almost none. The loading that keeps fading stable does this; with less of it fading gets worse.
+- **Turning chains at the highest tested rate:** 0.90 of the best sum, v0.7.0 1.00.
+- **A loud antenna with only noise beside faint live ones** can hold the weights until a restart.
+- **A second analog transmitter with a camera on the same channel** has sync. For the restart rule it is a picture.
+
+---
