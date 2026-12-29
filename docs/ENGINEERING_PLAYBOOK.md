@@ -370,7 +370,7 @@ Write "offline only" and mean it. If a command could not be run, say which one a
 8. **No outside help:** no real adb, network, sibling checkout or PATH tool. `tests/conftest.py` blocks adb and permission prompts.
 
 ### 5.4 Prebuilt binaries and radio hooks
-- **Budgets:** AP hook 24,576 B (23,705 used in v0.7.0, 24,549 on `feat/quad-lscma`), CP hook 6,912 B (6,828 used). Know the size before you design; assume there is no room.
+- **Budgets:** AP hook 24,576 B (23,705 used in v0.7.0, 24,549 in v0.7.1), CP hook 6,912 B (6,828 used). Know the size before you design; assume there is no room.
 - **AP and CP hooks are one unit.** When the ring format, a CP op or a capability changes, build, install and ship both, and rebuild the daemon with them. From PowerShell: `./device/analog-sdr/build_hooks.ps1 -Install s2_ap_hook, s2_cp_hook_n3` (`powershell -File` cannot pass the list).
 - **Negotiate, never assume.** New behaviour needs an `ODJI_CAP_*` bit or CP caps word, and a tested fallback for a hook without it. An old hook that receives the DC-fit flag damages V-sync.
 - **Manifests:** rebuild through `build_userspace.ps1`. `SHA256SUMS.txt` and every device `.sh` are LF only. `analog.stamp` changes together with the binaries.
