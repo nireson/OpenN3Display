@@ -30,6 +30,7 @@
    - **No symptom patches:** Before proposing or coding any fix, list every producer, every consumer (goggles binaries/scripts *and* the PC app), and the exact invariant that must never be violated.
    - **Mandatory self-red-team before showing a plan or patch:** Actively try to break your own design with hostile inputs (stale/failed status writes, missing filenames, truncated or trackless containers, double splits, repeated `EIO`/`EACCES` errors, every enum/state value, abnormal test exits).
    - **Never ship a paper-only check:** Execute every proposed rule against hostile C/Python/shell fixtures (verified to fail before the fix and pass after) before claiming it works.
+   - **Mechanical Harness (`.claude/settings.json` + `.agents/hooks.json`):** Production edits (`src/`, `device/`, `host/`) require a valid Pre-Code Gate (`python tools/agent_harness/harness.py init-gate`), commits/handoffs require a matching-SHA `PASS` from `python tools/agent_harness/blind_review.py`, and 2 review strikes on the same subsystem trigger a hard stop requiring user-approved redesign (`harness.py strike approve-redesign`). Never bypass or disable these hooks.
 
 ---
 
