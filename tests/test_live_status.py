@@ -14,7 +14,7 @@ from openn3display.analog import ANALOG_LIVE_CHECK, AnalogController
 from openn3display.config import StreamConfig
 from openn3display.device import DeviceController
 
-STATUS = "tuned_band=4\ntuned_ch=5\nrssi=-52\nrecording=1\ndvr_frames=522\ndvr_file=/data/local/tmp/odji/dvr/N3_0003.MP4\n"
+STATUS = "tuned_band=4\ntuned_ch=5\nrssi=-52\nrecording=1\ndvr_frames=522\ndvr_file=/data/local/tmp/odji/dvr/N3_0003.MP4\nsegment=0\nstate=recording\n"
 
 
 def answer(out: str, rc: int = 0) -> subprocess.CompletedProcess[str]:

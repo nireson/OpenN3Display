@@ -817,7 +817,8 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_analog_record(self) -> None:
         action = "stop" if self.m.live.recording else "start"
-        self._analog_op("record", "Recording", lambda c: c.set_dvr(action), f"Recording didn't {action}")
+        self._analog_op("record", "Recording", lambda c: c.set_dvr(action),
+                        "Recording didn't start" if action == "start" else "Recording didn't stop cleanly")
 
     def _on_analog_scan(self) -> None:
         found: list[dict[str, object]] = []

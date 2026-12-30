@@ -55,6 +55,7 @@
 #define RF_POPUP_PATH     "/data/local/tmp/odji/rf-popup.txt" /* STATE|PCT|LINE1|LINE2 */
 #define DAEMON_PID_PATH   "/data/local/tmp/odji/sdr_daemon.pid"
 #define RX_STATE_PATH     "/data/local/tmp/odji/rx_state" /* n3_analog_launcher.sh, receiver_watch() */
+#define DAEMON_READY_PATH "/data/local/tmp/odji/sdr_daemon.ready" /* made anew by each receiver: from then on it reads analog.cmd */
 #define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"
 #define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"
 #define WAIT_DAEMON_GRACE_US 3000000ULL /* the receiver may still be starting */
@@ -1305,6 +1306,33 @@ static rx_state rx_state_read(const char *path)
          : !strncmp(text, "stopped", 7) ? RX_STOPPED : RX_NOBODY;
 }
 
+/* Which receiver runs, by the file each one makes when it begins to read analog.cmd. */
+typedef struct {
+    int exists;
+    uint64_t ino;
+    int64_t sec;
+    long nsec;
+} ready_mark;
+static ready_mark ready_mark_read(const char *path)
+{
+    struct stat st;
+    ready_mark m = {0};
+    if (stat(path, &st)) return m;
+    m.exists = 1;
+    m.ino = (uint64_t)st.st_ino;
+    m.sec = (int64_t)st.st_mtime;
+    m.nsec = N3_ST_MTIME_NSEC(&st);
+    return m;
+}
+/* Before the first picture the receiver may have been started again after we sent our settings (then). The new one
+ * reads analog.cmd from its end on, so it has never seen them. Only in a session where the launcher does that. */
+static int settings_lost(const ready_mark *then, const ready_mark *now, rx_state state)
+{
+    if (state != RX_WATCHED && state != RX_RESTARTING) return 0;
+    if (!now->exists) return 0;
+    return !then->exists || now->ino != then->ino || now->sec != then->sec || now->nsec != then->nsec;
+}
+
 #include "n3_buzzer.h"
 
 static void *ui_reader_main(void *arg)
@@ -1549,12 +1577,19 @@ static void send_receiver_settings(const input_ctl_t *ic)
     send_picture_tuning(ic);
 }
 
+/* Everything a new receiver has to know but the channel: never a set-mode here. Before the first picture the channel is
+ * the launcher's business: it gives each receiver its set-mode. */
+static void send_picture_settings(const input_ctl_t *ic)
+{
+    send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
+    send_receiver_settings(ic);
+}
+
 /* A new receiver knows nothing of this session: what the menu has set since, and the channel, which may have changed
  * after the launcher wrote its set-mode. On the channel it already has, set-mode does nothing. */
 static void receiver_came_back(const input_ctl_t *ic)
 {
-    send_analog_cmd(ic->cmd_path, "renderer-yuv 1\n");
-    send_receiver_settings(ic);
+    send_picture_settings(ic);
     if (ic->chan.n_tries) send_tune(ic, ic->chan.tried.name, ic->chan.tried.mhz);
     else if (ic->chan.mhz) send_tune(ic, ic->chan.name, ic->chan.mhz);
     fprintf(stderr, "n3_analog_disp: settings sent to the new receiver\n");
@@ -2136,7 +2171,9 @@ int main(int argc, char **argv)
     ic.read.goggles_pct = -1; /* no battery reading yet: none drawn, not "0 %" */
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
     menu_init(&ic.menu, ic.band_idx, ic.ch_idx, now_us());
+    ready_mark first_rx = {0}; /* the receiver that gets the settings below; looked at before they are sent */
     if (!synth_test) {
+        first_rx = ready_mark_read(DAEMON_READY_PATH);
         load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);
         ui_reader_start();
     }
@@ -2268,6 +2305,11 @@ int main(int argc, char **argv)
     race_held = rows_ahead;
     if (rows_ahead) scan_thread_start();
     scan_rest scan_whole = {0}; /* until then whole pictures: too many rows came too late */
+    const ready_mark this_rx = ready_mark_read(DAEMON_READY_PATH);
+    if (settings_lost(&first_rx, &this_rx, rx_state_read(RX_STATE_PATH))) {
+        send_picture_settings(&ic);
+        fprintf(stderr, "n3_analog_disp: receiver replaced before the first picture: settings sent again\n");
+    }
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
     exp_disp_latest_update();

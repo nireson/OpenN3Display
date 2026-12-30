@@ -201,6 +201,17 @@ receiver_expected() {
     case "$(cat "$RUN_DIR/rx_state" 2>/dev/null)" in watched|restarting) return 0 ;; esac
     return 1
 }
+# In one step: a reader never finds half a word or an empty file. Only a menu session calls this.
+rx_state_set() {
+    tmp="$RUN_DIR/rx_state.tmp"
+    if printf '%s\n' "$1" >"$tmp" 2>/dev/null && mv -f "$tmp" "$RUN_DIR/rx_state" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null
+    # "stopped" that cannot be written (a full /data): without the file nobody waits for a restart that never comes.
+    [ "$1" != "stopped" ] || rm -f "$RUN_DIR/rx_state" 2>/dev/null
+    return 1
+}
 
 # Menu sessions run /vendor/odji_n3_analog_disp, whose 15-character process
 # name never matches n3_analog_disp: track the renderer by pid first.
@@ -385,6 +396,9 @@ RX_GOOD=0
 RX_LAST=-1
 RX_SEEN=0     # 1: this session had a picture
 RX_BW=        # and its bandwidth as set-bw takes it
+RX_WATCHED_SET=1   # 0: rx_state has to say "watched" (at the start or after a restart), and that is not written yet
+RX_RESTARTING_SET=1   # 0: a restart is due, and rx_state does not say "restarting" yet
+RX_STOPPED_SET=1   # 0: no restart is left, and rx_state does not say "stopped" yet
 RX_TRIES_MAX=3
 RX_GOOD_S=60
 
@@ -441,9 +455,11 @@ receiver_restart() {
     flock -u 9
     return 0
 } 9< "$RUN_DIR"
-# About once a second after a restart: the first new pictures end "restarting", RX_GOOD_S of them the count.
+# About once a second after a restart: the first new pictures end "restarting", RX_GOOD_S of them in a row the count.
+# frames counts what the receiver puts out, snow included, and is written at least twice a second. So it says that the
+# receiver lives, not that a drone is on air, and one look without progress starts the row again.
 receiver_health() {
-    [ "$RX_TRIES" -gt 0 ] || return 0
+    [ "$RX_TRIES" -gt 0 ] || [ "$RX_WATCHED_SET" -eq 0 ] || return 0
     RX_TICK=$((RX_TICK + 1))
     [ "$RX_TICK" -ge 5 ] || return 0
     RX_TICK=0
@@ -451,16 +467,27 @@ receiver_health() {
     case "$rx_frames" in ''|*[!0-9]*) rx_frames=-1 ;; esac
     if [ "$RX_LAST" -ge 0 ] && [ "$rx_frames" -gt "$RX_LAST" ]; then
         RX_GOOD=$((RX_GOOD + 1))
-        [ "$RX_GOOD" -ne 1 ] || echo watched >"$RUN_DIR/rx_state"
-        if [ "$RX_GOOD" -ge "$RX_GOOD_S" ]; then
+        # A write that fails (a full /data) is tried again with the next new pictures, until it is there.
+        if [ "$RX_GOOD" -ge 1 ] && [ "$RX_WATCHED_SET" -eq 0 ]; then
+            rx_state_set watched && RX_WATCHED_SET=1
+        fi
+        if [ "$RX_TRIES" -gt 0 ] && [ "$RX_GOOD" -ge "$RX_GOOD_S" ]; then
             RX_TRIES=0
             receiver_say "Receiver fine for $RX_GOOD_S s after its restart"
         fi
+    elif [ "$RX_LAST" -ge 0 ]; then   # it stood still, went back, or cannot be read any more
+        RX_GOOD=0
     fi
     RX_LAST="$rx_frames"
 }
 # Every 0.2 s while the renderer runs, and once after it.
 receiver_watch() {
+    # Given up, but the write failed (a full /data). It is tried again until it is there, and nothing starts any more.
+    if [ "$RX_STOPPED_SET" -eq 0 ]; then
+        session_ending && return 0
+        rx_state_set stopped && RX_STOPPED_SET=1
+        return 0
+    fi
     if [ -n "$RX_PID" ]; then
         if kill -0 "$RX_PID" 2>/dev/null; then
             receiver_health
@@ -475,17 +502,21 @@ receiver_watch() {
         fi
         receiver_say "WARN: the receiver ended by itself, $(exit_text "$rx_rc")"
         if [ "$RX_TRIES" -ge "$RX_TRIES_MAX" ]; then
-            echo stopped >"$RUN_DIR/rx_state"
+            RX_STOPPED_SET=0
+            rx_state_set stopped && RX_STOPPED_SET=1
             receiver_say "ERROR: Receiver stopped: it ended again after $RX_TRIES_MAX restarts"
             return 0
         fi
         RX_TRIES=$((RX_TRIES + 1))
         # 0.6, 1.6 and 3 s
         case "$RX_TRIES" in 1) RX_WAIT=3 ;; 2) RX_WAIT=8 ;; *) RX_WAIT=15 ;; esac
-        echo restarting >"$RUN_DIR/rx_state"
+        RX_WATCHED_SET=0
+        RX_RESTARTING_SET=0
+        rx_state_set restarting && RX_RESTARTING_SET=1
         return 0
     fi
     [ "$RX_WAIT" -gt 0 ] || return 0
+    [ "$RX_RESTARTING_SET" -eq 1 ] || session_ending || { rx_state_set restarting && RX_RESTARTING_SET=1; }
     RX_WAIT=$((RX_WAIT - 1))
     [ "$RX_WAIT" -eq 0 ] || return 0
     receiver_restart || RX_WAIT=1
@@ -493,7 +524,6 @@ receiver_watch() {
 
 # Wait for the renderer $1 of this session, and look after what it needs meanwhile.
 wait_renderer() {
-    [ -z "$RX_PID" ] || echo watched >"$RUN_DIR/rx_state"
     while kill -0 "$1" 2>/dev/null; do
         media_watch
         receiver_watch
@@ -634,7 +664,7 @@ djirec_stop() {
 }
 
 stop_daemons() {
-    rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff" "$RUN_DIR/rx_state"
+    rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff" "$RUN_DIR/rx_state" "$RUN_DIR/rx_state.tmp"
     j=0
     n=30
     [ ! -e "$RUN_DIR/djirec.active" ] || n=60   # DJI's recorder needs longer to close a clip
@@ -1440,7 +1470,7 @@ case "$cmd" in
             do_stop --revert
             exit 1
         fi
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/rx_state.tmp" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
         echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune bg "$BAND" "$CH" "$FREQ"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
@@ -1515,9 +1545,12 @@ case "$cmd" in
             do_recover --no-ui
             exit 1
         fi
-        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status" "$RUN_DIR/rx_state.tmp" "$RUN_DIR/disp_stop" "$RUN_DIR/rx_state"
         echo "$$" > "$RUN_DIR/session.gen"
         start_daemon_and_tune fg "$BAND" "$CH" "$FREQ"
+        # Before anybody asks: the guard's watcher and the renderer take no file for "nobody starts it again".
+        # A write that fails is tried again by receiver_health.
+        [ -z "$RX_PID" ] || rx_state_set watched || RX_WATCHED_SET=0
         attach_guard_async
         start_lock_release
         "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >>"$RUN_DIR/analog_disp.log" 2>&1 &

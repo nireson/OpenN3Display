@@ -8,10 +8,12 @@ import re
 import pytest
 
 # The goggles mount the card under /mnt/media_rw. Without one the folder is missing, or is
-# a plain folder on the parent file system. The renderer answers a request by removing it.
+# a plain folder on the parent file system. The renderer answers a request by removing it, and the recorder's last word is
+# "saved": without it a stop is not confirmed.
 STUBS = """
 pgrep() {{ return 0; }}
-sleep() {{ [ ! -e dvr.request ] || {{ cat dvr.request > asked; rm -f dvr.request; echo recording={after} > avc.status; }}; }}
+said() {{ if [ "$1" = 1 ]; then echo recording; else echo saved; fi; }}
+sleep() {{ [ ! -e dvr.request ] || {{ cat dvr.request > asked; rm -f dvr.request; printf 'recording={after}\\ndvr_file=/x/DJI_0042.MOV\\nstate=%s\\n' "$(said {after})" > avc.status; }}; }}
 stat() {{ case "$3" in */sdcard0) {card} ;; */media_rw) echo 7 ;; esac; }}
 """
 CARD, NO_CARD, PLAIN_FOLDER = "echo 12", "return 1", "echo 7"

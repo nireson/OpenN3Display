@@ -15,11 +15,14 @@ from .usb_state import UsbState
 # Shown above "Update now": what the goggles get, newest version first. Every release needs an entry
 # (tests/test_flow.py checks it); () means there is nothing new on the goggles.
 WHATS_NEW: dict[str, tuple[str, ...]] = {
+    "0.7.2": (
+        "Checks recording data and reports when a save cannot be confirmed",
+        "Checks file identity before repairing a recording after an interruption",
+    ),
     "0.7.1": (
         "Fixes mid-flight analog freezes when a core hits the kernel's real-time limit",
-        "Auto-restarts the receiver without resetting the radio if it ever exits",
+        "Menu sessions retry an unexpected receiver exit up to 3 times, reusing the running radio when possible",
         "Four-antenna Quad now uses interference-canceling weights and tracks per-channel gain rows",
-        "Recorder checks that clip data is really written before showing Saved",
     ),
     "0.7.0": (
         "Lower latency: under 30 ms on average in our test",

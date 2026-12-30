@@ -105,7 +105,7 @@ def test_analog_dvr_controls_and_clip_listing(tmp_path, monkeypatch: pytest.Monk
         "shell",
         lambda *_a, **_kw: SimpleNamespace(
             returncode=0,
-            stdout="recording=1\ndvr_frames=120\ndvr_file=/data/local/tmp/odji/dvr/N3_0001.avi\n",
+            stdout="recording=1\ndvr_frames=120\ndvr_file=/data/local/tmp/odji/dvr/N3_0001.avi\nsegment=0\nstate=recording\n",
             stderr="",
         ),
     )
@@ -178,11 +178,13 @@ def test_mixed_dvr_media_and_safe_pull(tmp_path):
     original.write_bytes(b"keep")
     ok, dest, _ = ctl.pull_dvr_clip(local_dir=tmp_path)
     assert ok and dest != original and original.read_bytes() == b"keep"
-    result.stdout = f"DISP=1\nrecording=1\ndvr_frames=522\ndvr_file={first}\nrecording=0\n"
+    status = f"__STATUS_BEGIN__\nrecording=1\ndvr_frames=522\ndvr_file={first}\nsegment=0\nstate=recording\n__STATUS_END__\n"
+    result.stdout = status
     assert ctl.set_dvr("start")[0]
     assert "echo 'start' >" in ctl.dev.shell.call_args.args[0]
     assert not ctl.set_dvr("stop")[0]
     assert not ctl.set_dvr("bad;exit")[0]
+    result.stdout = "DISP=1\n" + status
     st = ctl.query_analog_status(persist_armed=False)
     assert st["recording"] and st["dvr_file"] == first and st["dvr_frames"] == 522
     result.stdout = result.stdout.replace("DISP=1", "DISP=0")

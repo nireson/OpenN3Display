@@ -42,8 +42,46 @@ def test_real_files(tool: Path, tmp_path: Path) -> None:
     other = tmp_path / "other.mov"
     for data in (b"", b"x" * 50, b"\0\0\0\x08free" * 100):
         other.write_bytes(data)
-        assert _fix(tool, other) == "0"
+        assert _fix(tool, other) == "-2"  # no index: not finished, and certainly not saved
         assert other.read_bytes() == data
+
+
+def test_filler_without_a_picture_is_never_saved(tool: Path, tmp_path: Path) -> None:
+    """Independently decode a real MOV before and after replacing only its coded slice."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg unavailable")
+    encoders = subprocess.run([ffmpeg, "-v", "error", "-encoders"], check=True, capture_output=True, timeout=30)
+    if b" libx264 " not in encoders.stdout:
+        pytest.skip("FFmpeg lacks libx264")
+    path = tmp_path / "one.mov"
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30",
+                    "-frames:v", "1", "-an", "-c:v", "libx264", "-movflags", "+faststart", str(path)],
+                   check=True, timeout=30)
+
+    def frames() -> int:
+        run = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-map", "0:v:0",
+                              "-f", "framemd5", "-"], capture_output=True, timeout=30)
+        return sum(bool(row and not row.startswith(b"#")) for row in run.stdout.splitlines())
+
+    assert frames() == 1 and _fix(tool, path) in {"0", "1"}
+    data = bytearray(path.read_bytes())
+    pos = data.index(b"mdat") + 4
+    assert int.from_bytes(data[pos - 8:pos - 4], "big") == len(data) - pos + 8
+    replaced = False
+    while pos < len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        assert 1 < length <= len(data) - pos
+        if data[pos] & 31 in (1, 5):
+            data[pos:pos + length] = b"\x0c" + b"\xff" * (length - 2) + b"\x80"
+            replaced = True
+        pos += length
+    assert replaced
+    path.write_bytes(data)
+    assert frames() == 0
+    assert _fix(tool, path) == "-3"
+    assert path.read_bytes() == data
 
 
 def test_it_says_why_there_is_no_clip(tool: Path, tmp_path: Path) -> None:

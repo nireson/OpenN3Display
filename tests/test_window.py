@@ -486,7 +486,19 @@ def test_the_download_line_can_be_seen(window: Any) -> None:
     window.update()
     track, line, card = banner.track, banner.line, banner.card
     x, y = track.winfo_rootx() + 2, track.winfo_rooty() + track.winfo_height() // 2
-    assert window.winfo_containing(x, y) is line  # what is really on the screen there
+    hit = window.winfo_containing(x, y)
+    if hit is None:  # Windows can report no desktop window in a background session.
+        # Test the same point against clipping and stacking within our Tk window.
+        hit = window
+        while True:
+            top = next((child for child in reversed(hit.winfo_children())
+                        if child.winfo_viewable()
+                        and 0 <= x - child.winfo_rootx() < child.winfo_width()
+                        and 0 <= y - child.winfo_rooty() < child.winfo_height()), None)
+            if top is None:
+                break
+            hit = top
+    assert hit is line
     assert abs(line.winfo_width() - track.winfo_width() / 2) <= 1
     assert track.winfo_rooty() + track.winfo_height() <= card.winfo_rooty() + card.winfo_height()
     window._set(app_update="ready")
