@@ -2,13 +2,15 @@
 """A receiver that ends in the middle of a session (issue 81): the launcher logs how, and starts it again.
 
 The launcher's own functions run in a real POSIX shell. The receiver and the renderer are background processes of that
-shell; only the clock is short. No hardware."""
+shell and end with it; only the clock is short. No hardware."""
 
 from __future__ import annotations
 
 import re
 import shutil
 import subprocess
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -22,10 +24,47 @@ FUNCS = (SRC[SRC.index("receiver_expected() {"):SRC.index("# Menu sessions run /
          + BLOCK + _func(SRC, "lockdir_stale") + _func(SRC, "start_daemon_and_tune")).replace(
     "/proc/sys/kernel/random/boot_id", "./boot_id").replace("/system/bin/sh", "sh")
 
+# Every process that still works in the test's folder, except this shell. "kill" ends them as well.
+LEFT = r"""
+for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    [ "$p" != "$$" ] && [ "$d/cwd" -ef . ] || continue
+    echo "$p"
+    [ "${1:-}" != kill ] || kill -9 "$p"
+done
+"""
+
+
+def _left(tmp: Path, *args: str) -> list[str]:
+    return _run_sh(LEFT, tmp, *args).stdout.decode().split()
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_running(tmp_path: Path) -> Iterator[None]:
+    """A process that a test leaves behind slows down every later test on this PC."""
+    yield
+    until = time.monotonic() + 10
+    while _left(tmp_path):
+        if time.monotonic() > until:
+            pytest.fail(f"still running after the test: {_left(tmp_path, 'kill')}")
+        time.sleep(0.2)
+
+
 WORLD = r"""
 set -u
 RUN_DIR=.; START_LOCK=./start.lock; BAND=R; CH=5; FREQ=5806; DAEMON_BIN=receiver; T=0
 echo bootA > ./boot_id
+# $$ is this shell, in its background processes too: they end when it does, however that happens. It has a limit of its own:
+# when _run_sh gives up (60 s), it ends only Git's sh.exe on Windows, not the shell which that started.
+here() { kill -0 $$ 2>/dev/null; }
+limit() {
+    end=$(($(date +%s) + $LIMIT))
+    while here; do
+        [ "$(date +%s)" -lt "$end" ] || { echo "the test's shell ran into its limit" >&2; kill -9 $$; }
+        command sleep 0.5
+    done
+}
+limit >/dev/null &
 media_watch() { :; }
 daemon_running() { p="$(cat ./sdr_daemon.pid 2>/dev/null)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 daemon_has_ready_marker() { return 0; }
@@ -45,24 +84,29 @@ receiver() {
     : > ./sdr-shm.bin
     if [ "${how#stay}" != "$how" ]; then
         f=0
-        while [ ! -s "./end$n" ]; do f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
+        while [ ! -s "./end$n" ]; do here || exit 0; f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
         how="$(cat "./end$n")"
     fi
     exit "${how:-0}"
 }
-renderer() { while [ ! -e ./leave ]; do command sleep 0.02; done; }
+renderer() { while [ ! -e ./leave ] && here; do command sleep 0.02; done; }
 """
 START = r"""
-renderer & REND=$!
+renderer >/dev/null 2>&1 & REND=$!
 start_daemon_and_tune fg F 3 5765
 wait_renderer "$REND"
 echo "END T=$T TRIES=$RX_TRIES"
 """
 
 
-def _session(tmp: Path, plan: str, world: str, extra: str = "") -> tuple[str, str]:
+def _run_session(tmp: Path, plan: str, world: str, extra: str = "", limit: int = 90) -> subprocess.CompletedProcess[bytes]:
     (tmp / "plan").write_bytes(plan.encode())
-    res = _run_sh(WORLD + FUNCS + extra + f"\nworld() {{\n{world}\n[ $T -lt 900 ] || : > ./leave\n}}\n" + START, tmp)
+    return _run_sh(f"LIMIT={limit}\n" + WORLD + FUNCS + extra
+                   + f"\nworld() {{\n{world}\n[ $T -lt 900 ] || : > ./leave\n}}\n" + START, tmp)
+
+
+def _session(tmp: Path, plan: str, world: str, extra: str = "") -> tuple[str, str]:
+    res = _run_session(tmp, plan, world, extra)
     assert res.returncode == 0, res.stderr.decode()
     return res.stdout.decode(), res.stderr.decode()
 
@@ -73,6 +117,15 @@ def _text(tmp: Path, name: str) -> str:
 
 def _starts(tmp: Path) -> list[tuple[int, str]]:
     return [(int(t), how) for t, how in re.findall(r"^T=(\d+) (\S+)$", _text(tmp, "starts"), re.M)]
+
+
+def test_a_session_that_hangs_ends_with_all_its_processes(tmp_path: Path) -> None:
+    """The receiver and the renderer never end by themselves here, and the shell waits for ever. nothing_left_running looks after it."""
+    start = time.monotonic()
+    res = _run_session(tmp_path, "stay\n", "[ $T != 5 ] || { : > ./hangs; gone; }", limit=6)
+    assert res.returncode != 0 and b"ran into its limit" in res.stderr, (res.returncode, res.stderr)
+    assert (tmp_path / "hangs").exists() and b"END T=" not in res.stdout
+    assert time.monotonic() - start < 40
 
 
 def test_signal_37_is_logged_and_the_receiver_starts_again(tmp_path: Path) -> None:
