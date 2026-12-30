@@ -131,13 +131,15 @@ def test_the_fake_goggles_have_the_goggles_grep(goggles) -> None:
 def test_a_refused_vendor_window_is_noticed_at_once(ctl, goggles, answer: str, message: str) -> None:
     # nohup starts the guard; here it only gives the guard's answer.
     goggles.tools += f'nohup() {{ echo {answer}; }}\nusleep() {{ echo nap >> "$GOGGLES/naps"; sleep 0.1; }}\n'
-    assert ctl._open_vendor_window() == (False, message)
+    opened, why = ctl._open_vendor_window()
+    assert not opened and why.startswith(message)  # after FAIL also that the PC has no /vendor to look at
     naps = goggles.root / "naps"
     assert not naps.exists() or len(naps.read_text().split()) < 25  # of 50
 
 
 def test_an_open_vendor_window_is_still_reported(ctl, goggles) -> None:
-    goggles.tools += (f'nohup() {{ mkdir -p "$GOGGLES{_lock()}"; : > "$GOGGLES{_lock()}/ready"; }}\n'
+    # nohup sh <guard> <seconds> <token>: the window is open when "ready" has the token of this caller.
+    goggles.tools += (f'nohup() {{ mkdir -p "$GOGGLES{_lock()}"; echo "$4" > "$GOGGLES{_lock()}/ready"; }}\n'
                       "usleep() { sleep 0.1; }\n")
     assert ctl._open_vendor_window() == (True, "")
 

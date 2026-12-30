@@ -438,7 +438,7 @@ def change(ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.Mo
         steps.append("open with a reader" if (goggles.root / "lock_held").exists() else "open")
         return True, ""
 
-    def commit(cmd: str, timeout: float = 45.0) -> tuple[int, str]:
+    def commit(cmd: str) -> tuple[int, str]:
         steps.append(cmd.split()[-1])
         if steps[-1] == "apply":
             put_current_menu(goggles)
@@ -448,7 +448,7 @@ def change(ready: AnalogController, goggles: FakeGoggles, monkeypatch: pytest.Mo
     monkeypatch.setattr(ready, "_open_vendor_window", opened)
     monkeypatch.setattr(ready, "_close_vendor_window", lambda: True)
     monkeypatch.setattr(ready, "_stop_glasses_clean", lambda: steps.append("stop UI"))
-    monkeypatch.setattr(ready.dev, "run_in_dji_services", commit)
+    monkeypatch.setattr(ready, "_write_vendor", commit)
     monkeypatch.setattr(ready.dev, "find_mapped_pids", lambda _p: (True, [], ""))
     monkeypatch.setattr(ready.dev, "restore_stock_ui", lambda: steps.append("stock UI") or (True, ""))
     # Git Bash puts a star before the name.
