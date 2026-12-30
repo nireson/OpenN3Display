@@ -1436,13 +1436,13 @@ static volatile u32 g_tail_overlap = 1u;
 /* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
  * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
  * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
- * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
- * splits in two, never three (§11.5, §40.1).
+ * dec_cores012: decode thread + parfor helpers on Cores 0-2 (N3_DEC_CPUS_CORES012), as until v0.7.1, instead of Cores
+ * 1-2; parfor then splits in three. Only for comparisons: it puts Core 0 near the kernel's real-time limit (n3_parfor_plan.h).
  * no_rows_ahead: the renderer's (n3_analog_disp.c), whole pictures for comparisons. Without it eight strips on NTSC, for a push
  * after the first 30 lines (n3_scan.h).
  * exp_old_rt: the decode thread's limits of before for comparison (65 % / 200 ms, no limit on its shared rows). */
 #define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"
-#define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"
+#define PATH_DEC_CORES012      ODJI_DIR "/dec_cores012"
 #define PATH_EXP_OLD_RT        ODJI_DIR "/exp_old_rt"
 #define PATH_NO_ROWS_AHEAD     ODJI_DIR "/no_rows_ahead"
 /* no_iq_dc (opt-out): 10 MHz QUAD on the FM detector of v0.6.3 (n3_iq_demod.h) instead of the one with DC tracking
@@ -4788,7 +4788,7 @@ static void par_run_rows(int total, u32 nhelp, u32 id, cvbs_slice_fn fn, void *c
 static void par_helper_loop(int id)
 {
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0);
-    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 1-2 (dec_cores012: 0-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
     n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
@@ -4824,7 +4824,7 @@ static u32 g_par_calls, g_par_disp, g_par_disp3;   /* telemetry: parfor calls, o
 static u32 g_par_balanced;
 
 /* Slices and helper count: n3_parfor_plan.h. Three threads from 24 rows on (8 rows a slice) when the decode mask
- * has three cores; two on a two-core mask (exp_dec_cores12). Before §40.2 two helpers needed >= 45 rows. */
+ * has three cores (dec_cores012); two on the default two-core mask. Before §40.2 two helpers needed >= 45 rows. */
 static void parfor_dispatch(int total_rows, cvbs_slice_fn fn, void *ctx)
 {
     g_par_calls++;
@@ -5105,7 +5105,7 @@ static void demod_worker_main(void)
 
     log_use_ring(&g_log_video);
     sc6(SYS_setpriority, 0, 0, (u64)(s64)-10, 0, 0, 0); /* high demod priority below USB3 reaper (-16) */
-    set_cpu_affinity(g_dec_cpus); /* Cores 0-2 (exp_dec_cores12: 1-2); Core 3 reserved for n3_analog_disp */
+    set_cpu_affinity(g_dec_cpus); /* Cores 1-2 (dec_cores012: 0-2); Core 3 reserved for n3_analog_disp */
     set_rt_fifo(30);
     n3_rt_budget rb;
     if (g_old_rt) n3_rt_budget_start(&rb, now_us(), thread_cpu_us());
@@ -5494,7 +5494,7 @@ int c_main(int argc, char **argv)
     g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;
     g_tail_overlap = path_exists(PATH_NO_TAIL_OVERLAP) ? 0u : 1u;
     if (!g_tail_overlap) out_str("[sdr] " PATH_NO_TAIL_OVERLAP ": last strip sent whole\n");
-    g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;
+    g_dec_cpus = path_exists(PATH_DEC_CORES012) ? N3_DEC_CPUS_CORES012 : N3_DEC_CPUS_DEFAULT;
     g_rows_ahead = path_exists(PATH_NO_ROWS_AHEAD) ? 0 : 1;
     if (g_rows_ahead) out_str("[sdr] rows ahead of the scan: 8 decoder strips per NTSC field\n");
     g_old_rt = path_exists(PATH_EXP_OLD_RT) ? 1 : 0;
@@ -5510,7 +5510,7 @@ int c_main(int argc, char **argv)
     if (!g_iq_dc) out_str(g_iq_dc_ok ? "[sdr] " PATH_NO_IQ_DC ": 10 MHz QUAD on the older FM detector\n"
                                      : "[sdr] no half-precision vectors: 10 MHz QUAD on the older FM detector\n");
     if (g_old_rt) out_str("[sdr] " PATH_EXP_OLD_RT ": decode thread with the old real-time limits\n");
-    if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_EXP_DEC_CORES12 ": decode threads on Cores 1-2, parfor in two\n");
+    if (g_dec_cpus != N3_DEC_CPUS_DEFAULT) out_str("[sdr] " PATH_DEC_CORES012 ": decode threads on Cores 0-2, parfor in three\n");
 
     /* Snapshot current analog.cmd EOF BEFORE any USB probe so commands arriving during startup are never lost */
     sdr_cmd_cursor cmd_cur = { 0, 0 };

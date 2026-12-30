@@ -3975,3 +3975,27 @@ timeout -s KILL 6 taskset 1 chrt -f 1 sh -c 'trap ":" 37; while :; do :; done'
 - **No result yet:** signal 37 in normal unforced flight, 5-minute runs, repeated receiver restarts up to the limit of 3, and PAL. The full list with pass marks is [AGENT_KT.md](AGENT_KT.md) §7.2 items 19 and 20.
 
 ---
+
+## 57. Why Core 0 reached the real-time limit, and the decode threads off it (issue 81, 2026-12-29)
+
+v0.7.1 lets the receiver live through signal 37 (§56.6). This section is about why the signal came: one core had too much real-time work.
+
+- **What happened.** In a flight on v0.7.0 the goggles showed "no signal" and a black screen while the drone still sent. The receiver's log stopped with no error. The kernel log (`/blackbox/system/kmsg.log`) showed `sched: RT throttling activated` for `odji_s2_sdr_dae`, then `rt_throttle send signal:37 to task:odji_s2_sdr_dae ... to dump user stack!`.
+- **Why Core 0.** The kernel lets the real-time threads of one core use 950 ms of each second, counted together. Core 0 runs the USB3 reader (FIFO 45), the I/Q thread (FIFO 38) and the xhci interrupt thread (FIFO 50). The decode thread and its two helpers (FIFO 30) had mask `7u` (Cores 0-2), so they also ran on Core 0 part of the time. The budget in `sdr/n3_rt_budget.h` never fired (`rtdrop=0`), because it limits each thread on its own, not each core.
+
+Bench, one N3, QUAD4R, 10 MHz, NTSC, R8. Each core's real-time time from `/proc/sched_debug` (`rt_rq[N].rt_time`) about once a second, and each thread's run time from `/proc/<pid>/task/<tid>/schedstat` over 35 to 60 s:
+
+| | Core 0 peak | Cores 1-2 peak | Core 3 peak | `dec_us` | fps, `late` |
+|---|---|---|---|---|---|
+| Decode mask `7u`, strong picture (-20 dB) | 903 ms/s | 694 | 733 | 10.0 ms | 60, 0 |
+| Decode mask `7u`, drone off | 759 | 521 | 679 | 9.2 ms | 60, 0 |
+| Decode mask `6u` (parfor in two), strong picture | 751 | 685 | 699 | 9.9 ms | 60, 0 |
+
+With a strong picture on `7u`: I/Q 46 % and the USB reader 15 % (both on Core 0 only), decode 60 %, the helpers 59 % and 27 % (Cores 0-2), the renderer 63 % (Core 3). On `6u`: decode 68 %, one helper 62 %, the second helper idle; 130 % in all against 145 %. Without a picture the helpers mostly wait, so a locked picture is the heavy case. In the flight the picture weakened and `dec_us` rose to 11.3 ms, which added the last 50 ms on Core 0.
+
+**Change.** The decode threads run on Cores 1-2 by default (`N3_DEC_CPUS_DEFAULT 0x6u`), and parfor splits in two. §11.5 still holds: three threads on two cores are slow, and `n3_parfor_helpers()` never wakes the second helper on a two-core mask. The file `dec_cores012` brings back mask `7u` for comparisons. The old opt-in file `exp_dec_cores12` no longer does anything.
+
+- `[OFFLINE]` `tests/test_parfor_plan.py`: the default mask leaves out Cores 0 and 3, and the opt-in file is read before the threads start.
+- `[LIVE]` The bench table above, on a v0.7.0-based build with the same mask change.
+- `[LIVE]` One session without the cable on the same build (2026-12-29, R1, QUAD4R, 315 s): 60 fps throughout, `late=1` twice, `rtd=0,0,0,0`. It ended when the goggles were switched off.
+- **Not yet tested:** this change on top of v0.7.1 on goggles; a long flight; DUAL and 20 MHz with mask `6u` (Core 0 is lighter there, so the three-way split may be a little faster); a weak picture on the bench.

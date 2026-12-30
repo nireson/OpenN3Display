@@ -2,9 +2,10 @@
 """Analog CPU / threading latency work of ANALOG_RESEARCH §40 (offline checks only; the dec_us / lat_us effect of
 each change is a goggles bench result, AGENT_KT §7.2):
 
-1. Decode CPU mask and I/Q hand-over: the decode thread and both parfor helpers stay on Cores 0-2 (7u) by default;
-   exp_dec_cores12 moves them to Cores 1-2 (6u) and parfor then splits in two, never three (§11.5: three FIFO
-   threads on two cores took dec_us from 7.5 to 45.5 ms). IQ_SPSC_CHUNK is 8 KiB in the unchanged 1 MiB ring.
+1. Decode CPU mask and I/Q hand-over: the decode thread and one parfor helper stay on Cores 1-2 (6u) by default and
+   parfor splits in two, never three (§11.5: three FIFO threads on two cores took dec_us from 7.5 to 45.5 ms);
+   exp_dec_cores12 was the opt-in until §57, when Core 0's real-time load ended the receiver in flight. The file
+   dec_cores012 puts them back on Cores 0-2 (7u), parfor in three, for comparisons. IQ_SPSC_CHUNK is 8 KiB in the unchanged 1 MiB ring.
 2. parfor_dispatch: three threads from 24 rows on (was 45), so the 30- and 36-row strips of an 8-strip field use
    all three; 8 strips only with the exp_strips8 file (not byte-identical to 4 strips).
 3. exp_prestage_par: try_prestage_yuv splits its chunks like render_yuv_finish (render_yuv_split); the pixels are
@@ -107,7 +108,7 @@ def test_plan_helpers_and_slices(tmp_path: Path) -> None:
 
 
 def test_plan_constants() -> None:
-    assert "#define N3_DEC_CPUS_DEFAULT 0x7u" in PLAN and "#define N3_DEC_CPUS_CORES12 0x6u" in PLAN
+    assert "#define N3_DEC_CPUS_DEFAULT  0x6u" in PLAN and "#define N3_DEC_CPUS_CORES012 0x7u" in PLAN
     assert "#define N3_PARFOR_MIN_ROWS  24" in PLAN
     assert PLAN.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
 
@@ -273,12 +274,13 @@ def test_decode_threads_follow_the_decode_mask_and_the_io_threads_stay_on_core_0
 
 def test_bench_flags_are_opt_in_and_read_before_the_threads_start() -> None:
     assert '#define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"' in DAEMON
-    assert '#define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"' in DAEMON
+    assert '#define PATH_DEC_CORES012      ODJI_DIR "/dec_cores012"' in DAEMON
+    assert "exp_dec_cores12" not in DAEMON   # the old opt-in file no longer does anything
     assert re.search(r"^static int g_strips8\s*= 0;", DAEMON, re.M)
     assert re.search(r"^static u32 g_dec_cpus\s*= N3_DEC_CPUS_DEFAULT;", DAEMON, re.M)
     main = _func(DAEMON, "int c_main(")
     a = main.index("g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;")
-    b = main.index("g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;")
+    b = main.index("g_dec_cpus = path_exists(PATH_DEC_CORES012) ? N3_DEC_CPUS_CORES012 : N3_DEC_CPUS_DEFAULT;")
     assert max(a, b) < main.index("spawn_worker_thread(par_helper_0") < main.index("spawn_worker_thread(demod_worker_main")
     cfg = _func(DAEMON, "static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)")
     assert "c.n_strips   = g_strips8 || (g_rows_ahead && fast) ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;" in cfg
@@ -319,3 +321,14 @@ def test_prestage_par_is_opt_in_and_shares_the_finish_split() -> None:
     assert main.index("prestage_par_read();") < main.index("render_helpers_start()")
     scale = (ROOT / "test_n3_scale_yuv.c").read_text(encoding="utf-8")
     assert '"prestage-par"' in scale and "render_split_like_disp(&g, &c, poison, pitch, got, done, y1);" in scale
+
+
+def test_decode_threads_stay_off_core_0_by_default() -> None:
+    """Core 0 carries the USB3 reader (FIFO 45), the I/Q thread (FIFO 38) and the xhci interrupt. With the decode threads
+    also allowed there, its real-time load reached the kernel's 950 ms a second and DJI's kernel sent signal 37 in flight
+    (ANALOG_RESEARCH §57). The default mask leaves Core 0 out, and so splits parfor in two, never three."""
+    m = re.search(r"#define N3_DEC_CPUS_DEFAULT\s+(0x[0-9a-f]+)u", PLAN)
+    mask = int(m.group(1), 16)
+    assert mask & 1 == 0, "Core 0 must not be in the default decode mask"
+    assert mask & 8 == 0, "Core 3 belongs to n3_analog_disp"
+    assert mask == 0x6
