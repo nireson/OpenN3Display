@@ -339,6 +339,23 @@ Tick each row as *tested*, *not affected because …*, or *not tested*. "Not tes
 
 ## 5. Mandatory Coding, Testing & Verification Standards
 
+### 5.0 First-principles fixes, design invariants & mandatory self-red-team (before presenting any plan or patch)
+*Why this exists (v0.7.1 lessons, 2026-12-29):*
+- **Band-aid vs. real engineering:** On #83, our first instinct was a daemon drop-guard that abandoned two antennas under interference; stepping back and asking how array signal processing actually solves constant-envelope FM vs. non-FM interference led to Tracked LS-CMA + orthogonal deflation. On #81, reading the raw kernel log (`rt_throttle send signal:37`) led straight to proper Linux `force_sig` / `SA_NODEFER` signal handling instead of masking crashes.
+- **Symptom patches on paper:** In the v0.7.2 plan review, patching single examples missed sibling states and second consumers — checking only `state == "stopped"` left stale `recording`/`rollover` statuses reporting "Saved" and missed `analog.py`; checking only for zero `moov` missed `moov`-without-video, truncated `mdat`, and double-split overwrites; checking `ENOENT` missed missing filenames and repeated `EIO`/`EACCES` loops; checking `rx_state != RX_NOBODY` included `RX_STOPPED`.
+
+Every non-trivial research, RCA, design, or bugfix task must pass all four gates **before** being presented or implemented:
+1. **Think from first principles and established engineering — never band-aid.** Before writing a workaround, step back and ask: *"What is the actual physical, OS, or mathematical root cause? We are not the first engineers to hit this — how has RF/DSP, Linux systems, or embedded engineering already solved this cleanly?"* Only fall back to a temporary mitigation when a hardware or ROM limit genuinely blocks the root fix, and label it clearly as temporary.
+2. **No symptom patches — state the system-wide invariant first.** List **all producers** and **all consumers** (both goggles C/shell code *and* the PC Python app) and write down the exact invariant that must never be violated. Never fix only one example from a bug report while leaving sibling states or another consumer broken.
+3. **Mandatory self-red-team before presenting a plan or patch.** Run a dedicated adversarial pass specifically trying to break your own proposal:
+   - Stale or failed status writes (e.g., `/data` full leaving an earlier active status on disk)
+   - Missing filenames, 0-byte files, truncated/malformed containers (missing tracks, sizes past EOF, 64-bit boxes)
+   - Overlapping or repeated transitions (double 4 GB splits, repeated `EIO`/`EACCES`, rapid stop during takeover)
+   - Every possible enum/state value (never assume `!= A` means `== B`)
+   - Abnormal exits, timeouts, and background child cleanup in tests
+   - Audit your verification plan itself so tests assert the intended invariant, not an artifact of the old code.
+4. **Never ship a paper-only check.** Run every proposed rule against hostile fixtures in real C/Python/shell tests (proven to fail on the old code and pass on the new) before claiming it works. If any check was not executed, state that explicitly and mark it `[ASSUMPTION]`.
+
 ### 5.1 What "offline-verified" means
 All of these, on the final tree:
 - [ ] `.\.venv\Scripts\python.exe -m pytest -v tests` passes in full. Quote the counts, and name any skips.

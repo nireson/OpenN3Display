@@ -25,6 +25,11 @@
    - **MIT** (`LICENSE-MIT`): only code from OpenDJI and djAI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`). Keep their notices.
    - Never include a file that descends from AnalG3N in `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_video0_rx.c` or `n3_dxgi_nvenc.cpp`: they use closed DJI or NVIDIA libraries under a linking permission that covers only our own code. The full list by path and the permission are in `THIRD_PARTY_NOTICES.md` §1.
    - **Never copy AGPL-3.0 code** (`tinkerglass`, `OpenG3`, `E420Z`, `toolya`); attribute independent concepts cleanly in [docs/REFERENCES.md](docs/REFERENCES.md).
+4. **First-principles engineering, invariants & mandatory self-red-team ([AGENTS.md](AGENTS.md), [docs/ENGINEERING_PLAYBOOK.md](docs/ENGINEERING_PLAYBOOK.md) §2 & §5.0):**
+   - **Root cause & established engineering over band-aids:** In every RCA, research, or bugfix task, step back before writing a workaround and ask how RF/DSP, Linux systems, or embedded engineering already solves the underlying problem properly (as on #83: Tracked LS-CMA instead of a 2-antenna drop guard; on #81: proper RT signal 37 handling from the kernel log instead of blind resets).
+   - **No symptom patches:** Before proposing or coding any fix, list every producer, every consumer (goggles binaries/scripts *and* the PC app), and the exact invariant that must never be violated.
+   - **Mandatory self-red-team before showing a plan or patch:** Actively try to break your own design with hostile inputs (stale/failed status writes, missing filenames, truncated or trackless containers, double splits, repeated `EIO`/`EACCES` errors, every enum/state value, abnormal test exits).
+   - **Never ship a paper-only check:** Execute every proposed rule against hostile C/Python/shell fixtures (verified to fail before the fix and pass after) before claiming it works.
 
 ---
 
