@@ -23,6 +23,9 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - A Persistent Root that had switched itself off left its script and logs in `/cache/upgrade_test`. They go too. A start command for another program's script stays; before, Uninstall could delete it.
   - Some files were only removed if something else of the app was found as well. Everything Uninstall removes from `/data` is now also looked for.
   - The messages no longer say "100% stock": the app doesn't look for other mods.
+- **Fixed: two waits on the goggles never saw what they waited for.** The goggles' `grep` finds nothing when it gets two `-e` patterns, seen on an N3 on 2026-12-30; both commands now use one `-E` pattern. `[OFFLINE]`
+  - Stopping a recording from the PC while the recorder still started didn't wait for it.
+  - When the goggles refused to open `/vendor` for the menu install, the app waited until its time was up and then named a timeout, not the reason.
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
 

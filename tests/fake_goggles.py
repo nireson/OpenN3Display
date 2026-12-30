@@ -24,11 +24,23 @@ def posix_shell() -> str:
     return shell
 
 
+# The goggles' grep (toybox 0.7.6-android) never matches when it gets two -e patterns (tried on an N3,
+# 2026-12-30). The PC's grep does, which hid that from every test.
+_TOYBOX_GREP = """grep() {
+    _n=0
+    for _a in "$@"; do
+        case "$_a" in --) break ;; --regexp*) _n=$((_n + 1)) ;; --*) ;; -*e*) _n=$((_n + 1)) ;; esac
+    done
+    [ "$_n" -lt 2 ] || return 1
+    command grep "$@"
+}
+"""
+
 _TOOLS = """getprop() { case "$1" in
 ro.product.device) echo "$MODEL" ;; ro.dji.version) echo "$FW" ;; esac; }
 pgrep() { return 1; }
 df() { echo "fs 400000 1000 399000 1% /data"; }
-"""
+""" + _TOYBOX_GREP
 
 
 class FakeGoggles:

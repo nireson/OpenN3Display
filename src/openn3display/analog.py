@@ -445,7 +445,7 @@ class AnalogController:
             f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} </dev/null >{log} 2>&1 & "
             "i=0; while [ $i -lt 50 ]; do "
             f"[ -e {VENDOR_TXN_LOCK}/ready ] && {{ echo VENDOR_RW_READY; exit 0; }}; "
-            f"grep -q -e BUSY -e FAIL {log} 2>/dev/null && {{ cat {log}; exit 1; }}; "
+            f"grep -q -E 'BUSY|FAIL' {log} 2>/dev/null && {{ cat {log}; exit 1; }}; "
             "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; echo TIMEOUT; exit 1",
             timeout=20.0,
         )
@@ -1285,7 +1285,7 @@ class AnalogController:
                 if act == "start"
                 # DJI's recorder that still starts cannot be stopped before it records.
                 else "while [ ! -f avc.request ] "
-                "&& grep -q -e '^recording=1' -e '^state=starting' avc.status 2>/dev/null "
+                "&& grep -q -E '^recording=1|^state=starting' avc.status 2>/dev/null "
                 "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
             +
