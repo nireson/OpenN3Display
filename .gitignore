@@ -25,3 +25,6 @@ fast_err.log
 Thumbs.db
 .DS_Store
 *.lnk
+
+# Transient per-branch agent harness gate/verdict/strike state
+.agents/gates/

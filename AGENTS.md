@@ -29,3 +29,15 @@ Read these three files before starting any research, bugfix, plan, or release:
 4. **Never ship a paper-only check:**
    - Every proposed rule or fix must be executed against **hostile fixtures** in real C/Python/shell tests (and confirmed to **fail before the fix and pass after**) before claiming it works.
    - If a check could not be run, explicitly label it as unexecuted (`[ASSUMPTION]` / not run) — never present a code-reading estimate as verification.
+
+## Mechanical Engineering Harness (Enforced by Hooks)
+
+Workspace hooks (`.agents/hooks.json` and `.claude/settings.json`) mechanically enforce three gates via `tools/agent_harness/harness.py` and `tools/agent_harness/blind_review.py`:
+
+1. **Pre-Code Gate (blocks edits to `src/`, `device/`, `host/`):**
+   - Run `python tools/agent_harness/harness.py init-gate` and complete all 4 sections in `.agents/gates/<branch>.md` (exact promise, boundary/tooling check, data-model/identity check, and >= 3 concrete adversarial break attempts) before editing production code.
+2. **Zero-Context Blind Adversarial Review (blocks `git commit` and triggers `Stop` check):**
+   - Before committing or claiming production changes are ready, run `python tools/agent_harness/blind_review.py`. It launches a fresh, zero-context reviewer on the promise + diff and stamps `.agents/gates/<branch>.verdict.json` with the exact diff SHA-256. Any subsequent code edit invalidates the verdict.
+3. **Two-Strike Hard Stop (blocks 3rd edit cycle on the same subsystem):**
+   - Each `FAIL` from `blind_review.py` increments `.agents/gates/strikes.json`. At 2 strikes on a file/subsystem, edits are blocked until you stop patching, present 2–3 structural redesign or scope options to the user, and obtain explicit approval for `python tools/agent_harness/harness.py strike approve-redesign <target> --note "..."`.
+4. **Never bypass, tamper with, or disable harness hooks or gate/verdict/strike state.** If a hook blocks you, satisfy the gate or escalate to the user.
