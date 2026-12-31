@@ -56,6 +56,77 @@ DVR_ROOTS = (
 )
 
 
+# The recorder's avc.status between two marks, so nothing around it can be taken for a line of it. As hex digits: the
+# answer of adb is read as text, and there a \r or \r\n becomes a \n, so a damaged status would look whole. Not more than
+# the 512 bytes that n3_dvr.h has room for.
+def _show_avc_status(path: str = "/data/local/tmp/odji/avc.status") -> str:
+    return (
+        f"printf '__STATUS_HEX_BEGIN__\\n'; if [ -f {path} ]; then "
+        f"dd if={path} bs=512 count=1 2>/dev/null | od -v -An -tx1 2>/dev/null; fi; "
+        "printf '__STATUS_HEX_END__\\n'"
+    )
+_SHOW_AVC_STATUS = _show_avc_status()
+_AVC_KEYS = ("recording", "dvr_frames", "dvr_file", "segment", "state")
+_AVC_STATUS_MAX = 511  # avc_status_read() takes a file of this size for a cut one
+
+
+def _split_status(out: str) -> tuple[str, bytes | str | None]:
+    """What a command said around avc.status, and avc.status exactly as it is. None: there are no marks.
+
+    Empty if the answer broke off or is damaged: that is no status. The marks without HEX have the text itself between
+    them; the goggles are not asked for that any more, only tests use it.
+    """
+    before, begin, rest = out.partition("__STATUS_HEX_BEGIN__\n")
+    if begin:
+        digits, end, after = rest.partition("__STATUS_HEX_END__")
+        try:
+            return before + after, bytes.fromhex(digits) if end else b""
+        except ValueError:
+            return before + after, b""
+    before, begin, rest = out.partition("__STATUS_BEGIN__\n")
+    if not begin:
+        return out, None
+    text, end, after = rest.rpartition("__STATUS_END__")
+    return before + after, text if end else ""
+
+
+def _parse_avc_status(status: bytes | str) -> dict[str, str] | None:
+    """The lines of avc.status, or None if it is not exactly what the recorder writes.
+
+    The same rules as avc_status_read() in n3_dvr.h, so the PC and the goggles never disagree about a recording:
+    the texts in test_n3_dvr.c go through both.
+    """
+    raw = status.encode("utf-8", "surrogatepass") if isinstance(status, str) else status
+    if not raw.endswith(b"\n") or len(raw) >= _AVC_STATUS_MAX:
+        return None
+    if any((byte < 0x20 and byte != 0x0A) or byte == 0x7F for byte in raw):  # also NUL and CR
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    found: dict[str, str] = {}
+    for line in text[:-1].split("\n"):
+        key, equals, value = line.partition("=")
+        if not equals or key not in _AVC_KEYS or key in found:
+            return None
+        found[key] = value
+    if found.get("recording") not in ("0", "1") or not found.get("state"):
+        return None
+    if any(not re.fullmatch(r"[0-9]+", found.get(key, "0")) for key in ("dvr_frames", "segment")):
+        return None
+    return found
+
+
+def _clip_name(path: str) -> str:
+    """The clip's name in the dvr_file of a parsed avc.status, "" if there is none.
+
+    Match avc_clip_notice() in n3_dvr.h while preserving the full filename for the PC.
+    """
+    base = path.rpartition("/")[2]
+    return base if base not in (".", "..") and base.strip() else ""
+
+
 MENU_BINARIES = {
     "die_probe": "odji_die_probe",
     "s2_usb3_ctl": "odji_s2_usb3_ctl",
@@ -1174,8 +1245,8 @@ class AnalogController:
             "&& echo BOOTMENU=1 || echo BOOTMENU=0; "
             f"{ANALOG_LIVE_CHECK} && echo DISP=1 || echo DISP=0; "
             f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
-            "&& echo HOOK=1 || echo HOOK=0; "
-            "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null",
+            f"&& echo HOOK=1 || echo HOOK=0; {_SHOW_AVC_STATUS}; "
+            "cat /data/local/tmp/odji/analog.status 2>/dev/null",
             timeout=6.0,
         )
         out = r.stdout or ""
@@ -1201,8 +1272,8 @@ class AnalogController:
             r = self.dev.shell(
                 f"{ANALOG_LIVE_CHECK} && echo DISP=1; "
                 # Not init's service state: it says "stopped" while the UI with the Analog menu runs.
-                "[ \"$(grep -c 0x1c00 /proc/net/unix)\" != 0 ] && echo UI=1; "
-                "cat /data/local/tmp/odji/avc.status /data/local/tmp/odji/analog.status 2>/dev/null; true",
+                f"[ \"$(grep -c 0x1c00 /proc/net/unix)\" != 0 ] && echo UI=1; {_SHOW_AVC_STATUS}; "
+                "cat /data/local/tmp/odji/analog.status 2>/dev/null; true",
                 timeout=5.0,
             )
         except (OSError, subprocess.SubprocessError):
@@ -1216,7 +1287,16 @@ class AnalogController:
     @staticmethod
     def _parse_live(out: str, running: bool) -> dict[str, object]:
         """Channel, signal and recording from the status files. They outlive a session."""
-        res: dict[str, object] = {}
+        out, text = _split_status(out)
+        if text is None:
+            text = "".join(re.findall(rf"^(?:{'|'.join(_AVC_KEYS)})=.*\n?", out, re.M))
+        # Without a status that makes sense nothing records, as far as anybody knows: the button offers Record.
+        status = _parse_avc_status(text) or {}
+        res: dict[str, object] = {"recording": running and status.get("recording") == "1"}
+        if "dvr_frames" in status:
+            res["dvr_frames"] = int(status["dvr_frames"])
+        if status.get("dvr_file"):
+            res["dvr_file"] = status["dvr_file"]
         m_f = re.search(r"freq[=:]\s*(\d{4})", out)
         if m_f:
             res["freq_mhz"] = int(m_f.group(1))
@@ -1229,15 +1309,6 @@ class AnalogController:
         m_r = re.search(r"(?:rssi|signal_db)[=:]\s*(-?\d+)", out)
         if m_r:
             res["rssi_db"] = int(m_r.group(1))
-        m_rec = re.search(r"^recording=([01])\b", out, re.M)
-        if m_rec:
-            res["recording"] = running and m_rec.group(1) == "1"
-        m_df = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
-        if m_df:
-            res["dvr_frames"] = int(m_df.group(1))
-        m_dp = re.search(r"^dvr_file=(/\S+)", out, re.M)
-        if m_dp:
-            res["dvr_file"] = m_dp.group(1)
         return res
 
     def start_analog(self, band: str = "R", ch: int = 5) -> tuple[bool, str]:
@@ -1391,6 +1462,13 @@ class AnalogController:
                 else "grep -q '^recording=1' avc.status 2>/dev/null || "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
+            # avc.status keeps the last recording's result: say so when there is none to stop now.
+            # djirec.active alone: DJI's recorder failed and is being ended, before our own takes over.
+            + (
+                "" if act == "start"
+                else "[ -f avc.request ] || [ -f djirec.active ] || grep -q -E '^recording=1|^state=starting' avc.status 2>/dev/null "
+                "|| echo IDLE=1; "
+            )
             + f"echo '{act}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
             "i=0; while [ -e dvr.request ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; "
             "[ ! -e dvr.request ] || { rm -f dvr.request; exit 1; }; "
@@ -1408,31 +1486,51 @@ class AnalogController:
                 "&& grep -q -E '^recording=1|^state=starting' avc.status 2>/dev/null "
                 "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
-            +
-            "if [ -f avc.status ]; then cat avc.status; else echo recording=0; fi",
+            + _show_avc_status("avc.status")
+            + ("; [ ! -f avc.request ] || echo WANTED=1" if act == "toggle" else ""),  # it still starts
             timeout=20.0 if act == "start" else 13.0,
         )
         if r.returncode:
             return False, "DVR control failed or the renderer did not acknowledge the request."
-        out = r.stdout or ""
-        if "NO_DAEMON" in out:
+        around, text = _split_status(r.stdout or "")
+        answers = around.split("\n")
+        if "NO_DAEMON" in answers:
             return False, "Analog mode is not running. Start Analog first before recording."
-        if "NO_SD_CARD" in out:
+        if "NO_SD_CARD" in answers:
             return False, "No SD card in the goggles. Put one in to record."
-        rec = re.search(r"^recording=([01])\b", out, re.M)
-        fpath = re.search(r"^dvr_file=(/\S+)", out, re.M)
-        frames = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
-        is_rec = bool(rec and rec.group(1) == "1")
-        clip = fpath.group(1) if fpath else ""
-        nfr = frames.group(1) if frames else "0"
-        if not rec or (act == "start" and not is_rec) or (act == "stop" and is_rec):
-            return False, "DVR state not confirmed. Check available storage and the renderer log."
-        if is_rec:
-            msg = f"DVR recording active ({clip or 'opening clip...'}, frames={nfr})"
+        if text is None:
+            text = re.sub(r"^(?:IDLE|WANTED)=1\n", "", around, flags=re.M)
+        status = _parse_avc_status(text) or {}  # empty: there is none, or it is damaged, and that is no answer
+        is_rec = status.get("recording") == "1"
+        state = status.get("state", "")
+        clip = status.get("dvr_file", "")
+        nfr = status.get("dvr_frames", "0")
+        was_idle = "IDLE=1" in answers
+        starting = "WANTED=1" in answers
+        unconfirmed = "DVR state not confirmed. Check available storage and the renderer log."
+        if act == "stop" and was_idle and not is_rec:
+            ok, msg = True, "No recording was running."
+        elif is_rec and (act == "start" or (act == "toggle" and was_idle)):
+            ok, msg = True, f"DVR recording active ({clip or 'opening clip...'}, frames={nfr})"
+        elif act == "toggle" and starting:
+            ok, msg = True, "Recording is starting."
+        elif state.startswith("error:"):
+            reason = state.removeprefix("error:").strip() or "unknown"
+            ok, msg = False, f"Recording ended with an error: {reason}."
+        elif act == "start" or (act == "toggle" and was_idle):
+            ok, msg = False, unconfirmed
+        elif is_rec:
+            ok, msg = False, "The recording has not ended yet, so the save is unconfirmed. Check the goggles."
+        # "Saved" is only what the recorder itself said last. A file name alone proves nothing: it is also in the
+        # status that a recorder leaves behind when it dies or when /data is full.
+        elif state == "saved" and _clip_name(clip):
+            ok, msg = True, f"Recording stopped and saved: {clip}"
+        elif state == "stopped":
+            ok, msg = True, "Recording stopped (no clip saved)."
         else:
-            msg = f"DVR stopped{f' — saved {clip} ({nfr} frames)' if clip else ''}"
+            ok, msg = False, "Recording stopped (save unconfirmed)."
         self.on_log(msg)
-        return True, msg
+        return ok, msg
 
     def list_dvr_clips(self) -> tuple[bool, list[dict[str, object]], str]:
         """List finalized clips by modification time across all supported roots."""

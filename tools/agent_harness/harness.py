@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 PROD_PREFIXES = ("src/", "device/", "host/")
+# Set by blind_review.py for its reviewer. That one is about to give the verdict, so the Stop hook must not ask it for one.
+REVIEWER_ENV = "AGENT_HARNESS_BLIND_REVIEWER"
 HARNESS_SELF_PREFIXES = (
     ".agents/hooks.json",
     ".claude/settings.json",
@@ -679,6 +681,8 @@ def evaluate_hook(payload: dict[str, Any]) -> dict[str, Any]:
 
     # Stop hook handling
     if event == "Stop":
+        if os.environ.get(REVIEWER_ENV) == "1":
+            return _emit_stop(protocol, False)
         if payload.get("continuationActive") or payload.get("stop_hook_active"):
             return _emit_stop(protocol, False)
         term = str(payload.get("terminationReason") or "")

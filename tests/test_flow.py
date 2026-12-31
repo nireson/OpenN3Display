@@ -85,6 +85,8 @@ def test_an_update_lists_only_what_the_goggles_do_not_have_yet() -> None:
         assert points("0.3rc1") == ("c1", "c2")  # a prerelease comes before its release
         assert points("0.1") == ("c1", "c2", "b1", "b2")
         assert points("0.0.9") == points("") == ("c1", "c2", "b1", "b2")  # the newest four; "" is an old install
+    with patch.object(flow, "WHATS_NEW", {v: flow.WHATS_NEW[v] for v in ("0.7.2", "0.7.1")}):
+        assert points("0.7.1") == flow.WHATS_NEW["0.7.2"] != ()
     assert points(__version__) == ()  # other files of the same version: nothing new to promise
 
 

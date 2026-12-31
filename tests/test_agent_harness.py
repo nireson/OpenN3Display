@@ -250,6 +250,51 @@ def test_blind_review_commit_gate_staleness_and_two_strikes(temp_repo: Path) -> 
     assert "STALE" in res_stale["reason"]
 
 
+def test_the_stop_hook_lets_the_blind_reviewer_give_its_verdict(temp_repo: Path) -> None:
+    """The reviewer runs in the same project, so the same Stop hook asked it for a verdict and replaced its answer."""
+    gpath = harness.gate_path(temp_repo, "feat/test-fix")
+    gpath.parent.mkdir(parents=True, exist_ok=True)
+    gpath.write_text(VALID_GATE.format(branch="feat/test-fix"), encoding="utf-8")
+    (temp_repo / "device" / "rec.c").write_text("int ok = 2;\n", encoding="utf-8")
+    hook = [sys.executable, str(HARNESS_DIR / "harness.py"), "hook"]
+    stop = json.dumps({"hook_event_name": "Stop", "cwd": str(temp_repo), "stop_hook_active": False})
+    commit = json.dumps(_cc_pretool(temp_repo, "Bash", {"command": 'git commit -m "x"'}))
+    # A reviewer that is asked at its end, as Claude Code does it: only an unhindered one gives its verdict.
+    reviewer = [sys.executable, "-c", f"""
+import json, subprocess, sys
+sys.stdin.read()
+ask = lambda text: json.loads(subprocess.run({hook!r}, input=text, capture_output=True, text=True, encoding="utf-8").stdout)
+stop, commit = ask({stop!r}), ask({commit!r})
+assert commit["hookSpecificOutput"]["permissionDecision"] == "deny"  # only the end of the review is free
+print("I may not stop yet" if stop else "Fine\\nVERDICT: PASS\\nSUMMARY: ok")
+"""]
+    rc, verdict = blind_review.run_blind_review(temp_repo, reviewer_cmd=reviewer)
+    assert (rc, verdict["verdict"]) == (0, "PASS"), verdict
+    # Everybody else is still stopped without a verdict.
+    harness.verdict_path(temp_repo, "feat/test-fix").unlink()
+    assert harness.evaluate_hook(json.loads(stop))["decision"] == "block"
+
+
+@pytest.mark.parametrize("script", [
+    "print('No verdict at all')",
+    "print('VERDICT: maybe')",
+    "print('VERDICT: PASS'); sys.exit(1)",
+    "open('device/rec.c', 'w').write('changed'); print('VERDICT: PASS')",
+])
+def test_a_review_without_a_clear_verdict_is_no_strike_and_no_pass(temp_repo: Path, script: str) -> None:
+    gpath = harness.gate_path(temp_repo, "feat/test-fix")
+    gpath.parent.mkdir(parents=True, exist_ok=True)
+    gpath.write_text(VALID_GATE.format(branch="feat/test-fix"), encoding="utf-8")
+    (temp_repo / "device" / "rec.c").write_text("int ok = 2;\n", encoding="utf-8")
+    (temp_repo / "src" / "app.py").write_text("print('two')\n", encoding="utf-8")
+    cmd = [sys.executable, "-c", "import sys; sys.stdin.read(); " + script]
+    rc, verdict = blind_review.run_blind_review(temp_repo, reviewer_cmd=cmd)
+    assert rc == 3 and verdict["verdict"] == "NONE" and verdict["recorded_strikes"] == {}
+    assert harness.load_strikes(temp_repo) == {}
+    res = harness.evaluate_hook(_ag_pretool(temp_repo, "run_command", {"CommandLine": 'git commit -m "x"'}))
+    assert res["decision"] == "deny" and "not PASS" in res["reason"]
+
+
 def test_harness_cli_clean_under_strict_encoding_warnings(temp_repo: Path) -> None:
     env = dict(os.environ)
     env["PYTHONWARNDEFAULTENCODING"] = "1"

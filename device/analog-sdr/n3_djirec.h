@@ -7,13 +7,17 @@
  *
  * DJI's recording goes on when its client dies. djirec.active says that one may be running: made before the start,
  * locked by this process as long as it lives, removed when DJI's recorder is idle. Whoever finds it without the lock
- * runs --djirec-stop.
+ * runs --djirec-stop. It names a clip only once that is known to be of this recording: DJI may name an old one and never
+ * open it, and whoever comes later cannot tell. Without a clip in it only DJI's recording is ended.
  *
  * "Recording" is only what DJI's recorder says. On one pilot's goggles it said so and wrote no file (issue 81). So the
- * clip has to grow while it records, and only a clip that is there, with a length, counts as saved. Anything else ends
- * this process with an error, and our own recorder follows (n3_dvr.h). The client interface is written from what the library exports; no DJI code is included. */
+ * clip has to grow while it records, its file has to hold bytes within 10 s, and only a clip that n3_mov_fix.h finds
+ * structurally complete, with a length, counts as saved. Anything else ends this process with an error, and our own recorder follows
+ * (n3_dvr.h). The client interface is written from what the library exports; no DJI code is included. */
 #include "n3_mov_fix.h"
+#include <dirent.h>
 #include <stddef.h>
+#include <strings.h>
 #define NO_DJIREC_PATH DVR_DIR "no_dji_rec" /* the opt-out; the launcher pauses the service then */
 #define DR_STEP_US 100000u
 #define DR_CONNECT_US 6000000ull
@@ -21,11 +25,20 @@
 #define DR_BEGIN_US 4000000ull  /* start accepted, not recording yet (goggles: 1.1 s) */
 #define DR_END_US 25000000ull   /* closing the file (goggles: 0.7 s; a slow card needs longer) */
 #define DR_CALL_US 10000000ull  /* any other call */
-#define DR_SPLIT_US 2000000ull  /* until DJI has closed the file before a split */
+#define DR_SPLIT_US 2000000ull  /* until DJI has closed the file before a split; also between two looks at it */
+#define DR_SPLIT_TRIES 4        /* so often while DJI records; after that only once more, when DJI is idle */
+#define DR_PENDING_MAX 4        /* files before a split that are not judged yet */
 #define DR_RESTARTS 3           /* new files after a stop nobody asked for */
 #define DR_DATA_US 4000000ull   /* it says it records, but the clip has not begun to grow */
-#define DR_STALL_US 6000000ull  /* the clip has stopped growing */
+#define DR_STALL_US 6000000ull  /* the clip has stopped growing: neither its length nor its bytes */
+#define DR_BYTES_US 10000000ull /* DJI counts the time, but there is no file or nothing in it */
+#define DR_SAY_US 5000000ull    /* between two log lines about the same trouble */
 #define DR_ERRORS 8u            /* DJI's last error numbers, for the log */
+#define DR_STAT_TRIES 3         /* so often is a file asked for, a step apart, before an error counts */
+#define DR_SCAN_US 2000000ull   /* before a start: so long do we look through the card, then the recording has to begin */
+#define DR_PREV_MAX 2048        /* clips from before the start that we remember */
+#define DR_REL_MAX 64           /* room for the name of a clip behind DR_CARD: DJI's have 21 characters */
+#define DR_CARD SD_ROOT "/DCIM/"
 
 /* ---- DJI's interface. The service aborts on a wrong size, so the layout is pinned. ---- */
 enum { DR_OFF, DR_IDLE, DR_STARTING, DR_RECORDING, DR_STOPPING }; /* status of a recorder */
@@ -137,18 +150,59 @@ static int dr_room(void) {
 #endif
 
 /* ---- The calling thread ---- */
+/* What we saw of one file since DJI has named it. Two looks that differ prove that DJI writes to it, and so do bytes in a
+ * file that was not there or empty before. Each file has its own: the one after a split says nothing about the one before. */
+typedef struct {
+    int have, empty, changed; /* id is the first look at bytes; it was missing or empty; it is written since the start */
+    mov_prev id;
+    mov_guard guard; /* once observed, follows this file even across a split */
+} dr_seen;
+typedef struct {
+    char path[0x100];
+    int64_t ms; /* its length, -1 not known; only once it is measured */
+    int measured, tries;
+    uint64_t due; /* look at it then; UINT64_MAX: only when DJI's recorder is idle */
+    dr_seen seen;
+} dr_old;
+/* A clip on the card from before DJI's last start. DJI may name it and never open it. */
+enum { DR_PREV_KNOWN, DR_PREV_UNKNOWN }; /* id is from before the start; it is there, but the card did not say more */
+typedef struct {
+    char rel[DR_REL_MAX]; /* the path behind DR_CARD */
+    int kind;
+    mov_prev id;
+} dr_prev;
+static dr_prev dr_prev_room[DR_PREV_MAX]; /* not in rec: that one is not all zeros, so this would be 230 KB of the program */
 static struct {
     char path[0x100]; /* the file of this recording, "" until DJI has named it */
-    char old[0x100];  /* the file before a split, repaired at old_due */
+    int owned;        /* that file is known to be of this recording, so djirec.active names it */
+    dr_old old[DR_PENDING_MAX]; /* the files before a split that are not judged yet, the oldest first */
+    int n_old;
     char good[0x100]; /* the last clip that is saved */
-    const char *bad;  /* why the last closed clip is none; NULL: it is one */
+    const char *bad;  /* why a closed clip is none; NULL: all of them are clips, or not judged yet */
     unsigned files, errors_said;
-    uint64_t old_due, silent;
-    int64_t closed_ms; /* length of this recording's closed files */
+    unsigned start_files; /* of them, those since DJI's last start: a restart may use a name again */
+    dr_seen seen;    /* of the file in path */
+    /* The card right before that start. The file DJI had named last and our last good clip come first: whatever happens
+     * while the rest is read, we know about those two. */
+    dr_prev *prev;
+    int n_prev;
+    int dir_scanned; /* all clips are in prev: any other one is new. 0: the card failed, was too slow or has too many */
+    char absent[2][DR_REL_MAX]; /* those of the two that were not there */
+    int n_absent;
+    uint64_t silent;
+    int64_t closed_ms; /* length of this recording's measured files */
+    int64_t before_ms; /* of all files before the current one, by DJI's last answer */
     int mark;
+    mov_guard recovery;
     int64_t seen_ms, seen_size; /* how far the recording had got at grown_at */
     uint64_t grown_at;
     int grew;
+    /* The bytes alone: a counted length is no proof of a file. */
+    int byte_seen, no_bytes;  /* the current file has held some; the 10 s are over */
+    uint64_t byte_at;         /* the last time it did, or the start of the recording or of the file */
+    uint64_t byte_err_since;  /* the file is there, but cannot be asked (not ENOENT); 0: it can */
+    uint64_t size_at, max_gap; /* its last growth, and the longest time between two */
+    uint64_t said_at;
 } rec = {.mark = -1};
 
 static void dr_limit(uint64_t us) {
@@ -233,7 +287,7 @@ static int dr_connect(int least, dr_param *p) {
     return -1;
 }
 
-/* ---- djirec.active: the boot's id, then the clip's path ---- */
+/* ---- djirec.active: the boot's id, then the clip's path once the clip is known to be ours (rec.owned) ---- */
 static void dr_boot_id(char id[40]) {
     int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
     int n = fd < 0 ? 0 : (int)read(fd, id, 39);
@@ -260,22 +314,63 @@ static int dr_mark_take(int make) {
     }
     return -1;
 }
-/* The clip in it ("" none yet). 1: a recording of this boot. */
+/* The launcher reads only the boot line. A legacy, damaged or incomplete
+ * second line gives permission to stop the service, never to modify a file.
+ * v2 has five fixed-width hex fields and the path. The last field checks
+ * the whole record with that field zeroed, including the boot ID and path. */
+enum { DR_MARK_CAP = 512, DR_HEX = 16, DR_FIELDS = 5 };
 static int dr_mark_read(char path[0x100]) {
-    char text[400] = "", boot[40];
-    int n = (int)pread(rec.mark, text, sizeof text - 1, 0);
-    text[n > 0 ? n : 0] = 0;
-    size_t line = strcspn(text, "\n");
-    const char *second = text[line] ? text + line + 1 : "";
-    snprintf(path, 0x100, "%.*s", (int)strcspn(second, "\n"), second);
+    char text[DR_MARK_CAP] = "", boot[40];
+    const int n = (int)pread(rec.mark, text, sizeof text - 1, 0);
+    path[0] = 0;
+    rec.recovery = (mov_guard){0};
     dr_boot_id(boot);
-    return line && strlen(boot) == line && !strncmp(text, boot, line);
+    const size_t line = strlen(boot);
+    if (!line || n <= (int)line || memcmp(text, boot, line) || text[line] != '\n')
+        return 0;
+    char *second = text + line + 1;
+    const size_t head = line + 1 + 3 + DR_FIELDS * DR_HEX + 1;
+    if (n >= (int)sizeof text - 1 || (size_t)n <= head + 1 || (size_t)n - head > 0x100 ||
+        memcmp(second, "v2 ", 3) || text[head - 1] != ' ' || text[n - 1] != '\n' ||
+        memchr(text, 0, (size_t)n) || memchr(second, '\n', (size_t)n - line - 2))
+        return 1;
+    char *hex = second + 3;
+    uint64_t fields[DR_FIELDS] = {0};
+    for (int i = 0; i < DR_FIELDS * DR_HEX; i++) {
+        const char *digits = "0123456789abcdef", *d = strchr(digits, hex[i]);
+        if (!d)
+            return 1;
+        fields[i / DR_HEX] = (fields[i / DR_HEX] << 4) | (unsigned)(d - digits);
+    }
+    memset(hex + 4 * DR_HEX, '0', DR_HEX);
+    if (mov_checksum(text, (size_t)n) != fields[4] || fields[2] < MOV_SAMPLE_END || fields[2] > INT64_MAX || !fields[3])
+        return 1;
+    text[n - 1] = 0;
+    memcpy(path, text + head, (size_t)n - head);
+    rec.recovery.id = (mov_prev){.dev = fields[0], .ino = fields[1], .size = (int64_t)fields[2]};
+    rec.recovery.fingerprint = fields[3];
+    return 1;
 }
-/* In place: the lock belongs to this inode. 0 written. */
-static int dr_mark_write(const char *path) {
-    char text[400], boot[40];
+/* In place: the lock belongs to this inode. NULL guard leaves only the boot line. */
+static int dr_mark_write(const char *path, const mov_guard *guard) {
+    char text[DR_MARK_CAP], boot[40];
     dr_boot_id(boot);
-    int n = snprintf(text, sizeof text, "%s\n%s%s", boot, path, *path ? "\n" : "");
+    if (!boot[0])
+        return -1;
+    int n = snprintf(text, sizeof text, "%s\n", boot);
+    if (guard) {
+        const int start = n;
+        if (!guard->fingerprint || strchr(path, '\n'))
+            return -1;
+        n += snprintf(text + start, sizeof text - (size_t)start, "v2 %016llx%016llx%016llx%016llx0000000000000000 %s\n",
+                      (unsigned long long)guard->id.dev, (unsigned long long)guard->id.ino,
+                      (unsigned long long)guard->id.size, (unsigned long long)guard->fingerprint, path);
+        if (n <= start || n >= (int)sizeof text)
+            return -1;
+        char check[DR_HEX + 1];
+        snprintf(check, sizeof check, "%016llx", (unsigned long long)mov_checksum(text, (size_t)n));
+        memcpy(text + start + 3 + 4 * DR_HEX, check, DR_HEX);
+    }
     if (pwrite(rec.mark, text, (unsigned)n, 0) == n && !ftruncate(rec.mark, n))
         return 0;
     fprintf(stderr, "DJI recorder: %s not written: %s\n", DJIREC_ACTIVE, strerror(errno));
@@ -291,77 +386,327 @@ static void dr_mark_drop(void) {
 
 /* ---- Clips ---- */
 /* Bytes in the clip, -1 if there is no such file. */
-static int64_t dr_size(const char *path) {
-    struct stat st;
-    if (stat(path, &st))
+static int64_t dr_size(const char *path, struct stat *st) {
+    if (stat(path, st))
         return -1;
-    if (S_ISREG(st.st_mode))
-        return (int64_t)st.st_size;
+    if (S_ISREG(st->st_mode))
+        return (int64_t)st->st_size;
     errno = EINVAL;
     return -1;
 }
-/* Right speed and our mark, once DJI has closed the file. ms below 0: the length is not known, only the mark.
- * NULL: a clip with something in it; else what is wrong with it. */
-static const char *dr_fix(const char *path, int64_t ms) {
+static int dr_on_card(const char *path) {
+    return !strncmp(path, DR_CARD, sizeof DR_CARD - 1);
+}
+/* Only for a path on the card. */
+static const char *dr_rel(const char *path) {
+    return path + sizeof DR_CARD - 1;
+}
+/* One budget for the initial names, both directory levels and every retry.
+ * A blocking system call can overrun it. Never start another after it expires. */
+static int dr_scan_done(uint64_t until) {
+    return until && (dr.stop || now_us() >= until);
+}
+static void dr_retry_pause(uint64_t until) {
+    uint64_t now = now_us();
+    if (!until || (now < until && !dr.stop))
+        usleep(until && until - now < DR_STEP_US ? (unsigned)(until - now) : DR_STEP_US);
+}
+/* A card that is busy or was just asleep can fail one call, and "there is no file" is an answer of its own. 0, or -1 and
+ * errno after the last try. until: scan deadline or zero. Never for a clip that is finished:
+ * its verdict comes after the stop. */
+static int dr_stat_retry(const char *path, struct stat *st, uint64_t until) {
+    for (int left = DR_STAT_TRIES;; dr_retry_pause(until)) {
+        if (dr_scan_done(until)) {
+            errno = ECANCELED;
+            return -1;
+        }
+        if (!stat(path, st))
+            return 0;
+        if (errno == ENOENT || !--left)
+            return -1;
+    }
+}
+/* The file systems of SD cards do not tell capital letters from small ones, so DJI's spelling may not be the card's. */
+static const dr_prev *dr_prev_find(const char *path) {
+    if (!dr_on_card(path))
+        return NULL;
+    for (int i = 0; i < rec.n_prev; i++)
+        if (!strcasecmp(dr_rel(path), rec.prev[i].rel))
+            return &rec.prev[i];
+    return NULL;
+}
+/* Is there room for its name in our lists? Only for a path on the card. */
+static int dr_rel_fits(const char *path) {
+    return strlen(dr_rel(path)) < DR_REL_MAX;
+}
+static void dr_rel_copy(char *to, const char *path) {
+    memcpy(to, dr_rel(path), strlen(dr_rel(path)) + 1);
+}
+/* A file before the start, on the card and with a name that fits. 1 it is in the list, or a folder; 0 it is not: the list
+ * is full, or a stop came; -1 the card says that there is no such file. What it does not answer about is kept as unknown: an
+ * old clip that is forgotten here would count as this recording's later. */
+static int dr_prev_add(const char *path, uint64_t until) {
+    struct stat st;
+    dr_prev prev = {.kind = DR_PREV_KNOWN};
+    if (dr_prev_find(path))
+        return 1;
+    if (!dr_stat_retry(path, &st, until)) {
+        if (!S_ISREG(st.st_mode))
+            return 1;
+        prev.id = mov_prev_of(&st);
+    } else if (errno == ENOENT)
+        return -1;
+    else if (errno == ECANCELED)
+        return 0;
+    else {
+        fprintf(stderr, "DJI recorder: before the start %s cannot be asked for: %s\n", path, strerror(errno));
+        prev.kind = DR_PREV_UNKNOWN;
+    }
+    if (rec.n_prev == DR_PREV_MAX)
+        return 0;
+    dr_rel_copy(prev.rel, path);
+    rec.prev[rec.n_prev++] = prev;
+    return 1;
+}
+/* All files in DCIM and in its folders; no deeper. 1: every one of them is in the list now. depth: 0 for DCIM. A stop ends
+ * it at the next name or try. */
+static int dr_scan(const char *folder, int depth, uint64_t until) {
+    DIR *dir = NULL;
+    for (int left = DR_STAT_TRIES; dr_scan_done(until) || !(dir = opendir(folder)); dr_retry_pause(until)) {
+        if (dr_scan_done(until))
+            return 0;
+        if (errno == ENOENT)
+            return 1;
+        if (errno == ENOTDIR && depth)
+            return dr_prev_add(folder, until) != 0; /* a file next to the folders */
+        if (!--left) {
+            fprintf(stderr, "DJI recorder: before the start %s cannot be opened: %s\n", folder, strerror(errno));
+            return 0;
+        }
+    }
+    int whole = 1, end = 0;
+    while (whole && !end && !dr_scan_done(until)) {
+        char path[0x100];
+        errno = 0; /* NULL is also the end of the folder */
+        const struct dirent *entry = readdir(dir);
+        if (dr_scan_done(until))
+            break;
+        if (!entry) {
+            whole = !errno;
+            end = 1;
+            continue;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        const int n = snprintf(path, sizeof path, "%s/%s", folder, entry->d_name);
+        if (n >= (int)sizeof path || !dr_rel_fits(path))
+            continue; /* no name of DJI's; dr_in_scan() knows that these are left out */
+        whole = depth ? dr_prev_add(path, until) != 0 : dr_scan(path, 1, until);
+    }
+    closedir(dir);
+    return whole && end;
+}
+/* Would dr_scan() have found this file? The same path in another spelling is not one it knows. */
+static int dr_in_scan(const char *path) {
+    if (!dr_on_card(path))
+        return 0;
+    const char *rel = dr_rel(path), *slash = strchr(rel, '/');
+    return dr_rel_fits(path) && *rel != '.' && *rel != '/' && (!slash || !strchr(slash + 1, '/'));
+}
+/* Right before a start. newest: the file DJI has named last. Before the first recording that is a placeholder which is not
+ * on the card, and any clip that DJI names later can be an old one. So all of them are written down. */
+static void dr_prev_take(const char *newest) {
+    const char *const names[] = {newest, rec.good};
+    dr_limit(DR_CALL_US);
+    const uint64_t until = now_us() + DR_SCAN_US;
+    const int card = sd_card_present(); /* without it nothing is there, and that says nothing about its files */
+    rec.prev = dr_prev_room;
+    rec.n_prev = rec.n_absent = rec.dir_scanned = 0;
+    for (int i = 0; i < 2; i++)
+        if (dr_on_card(names[i]) && dr_rel_fits(names[i]) && dr_prev_add(names[i], until) < 0 && card)
+            dr_rel_copy(rec.absent[rec.n_absent++], names[i]);
+    if (dr.stop)
+        return;
+    rec.dir_scanned = dr_scan(SD_ROOT "/DCIM", 0, until) && card;
+    fprintf(stderr, "DJI recorder: %d files on the card before the start%s\n", rec.n_prev,
+            rec.dir_scanned ? "" : ", maybe more: a clip has to grow before it counts");
+}
+/* The card has said before the start that there is no such file. */
+static int dr_prev_none(const char *path) {
+    if (rec.dir_scanned && dr_in_scan(path))
+        return !dr_prev_find(path);
+    for (int i = 0; i < rec.n_absent && dr_on_card(path); i++)
+        if (!strcasecmp(dr_rel(path), rec.absent[i]))
+            return 1;
+    return 0;
+}
+/* Every look at a file after the start goes through here. st: NULL without an answer, why is its errno. A file that is
+ * missing together with the card can come back with it. */
+static void dr_look(dr_seen *seen, const struct stat *st, int why) {
+    if (st ? !st->st_size : why == ENOENT && sd_card_present())
+        seen->empty = 1;
+    else if (!st)
+        return;
+    else if (seen->empty)
+        seen->changed = 1;
+    else if (!seen->have) {
+        seen->id = mov_prev_of(st);
+        seen->have = 1;
+    } else if (!mov_prev_is(&seen->id, st))
+        seen->changed = 1;
+}
+/* Whose bytes are these? NEW: of this recording. UNCHANGED: still the clip from before the start; any write, or a new
+ * file under the same name, ends that. UNKNOWN: nobody can say, so it is not touched and never counts as saved.
+ * st: NULL without an answer, stat_errno says why. */
+enum { DR_OWN_NEW, DR_OWN_UNCHANGED, DR_OWN_UNKNOWN };
+static int dr_prev_state(const char *path, const struct stat *st, int stat_errno, const dr_seen *seen) {
+    const dr_prev *prev = dr_prev_find(path);
+    const int known = prev && prev->kind == DR_PREV_KNOWN, none = dr_prev_none(path);
+    if (none)
+        return DR_OWN_NEW;
+    if (!st)
+        return stat_errno == ENOENT ? DR_OWN_NEW : DR_OWN_UNKNOWN;
+    if (known)
+        return mov_prev_is(&prev->id, st) ? DR_OWN_UNCHANGED : DR_OWN_NEW;
+    return seen->changed ? DR_OWN_NEW : DR_OWN_UNKNOWN;
+}
+static const char dr_not_yet[] = "not closed yet";
+/* Is it a clip? Then also right speed and our mark, once DJI has closed the file. ms below 0: the length is not known,
+ * only the mark. NULL: passed the structural check. Otherwise the reason for failure. wait: DJI may still be closing it, so a file that
+ * is not complete, or that the card gives no answer about, is dr_not_yet and no verdict.
+ * Whose file it is comes first: without an answer to that nothing is opened for writing. seen: what we saw of it since the
+ * start; NULL: only for the clip that djirec.active names, which its worker knew to be its own. */
+static const char *dr_fix(const char *path, int64_t ms, int wait, dr_seen *seen) {
     const char *bad = NULL;
+    struct stat st;
     dr_limit(DR_END_US);
-    if (strncmp(path, SD_ROOT "/DCIM/", sizeof SD_ROOT "/DCIM/" - 1)) {
+    if (!dr_on_card(path)) {
         fprintf(stderr, "DJI recorder: no clip on the card (\"%s\"), %lld ms\n", path, (long long)ms);
         return "error:no file";
     }
+    const int why = dr_stat_retry(path, &st, 0) ? errno : S_ISREG(st.st_mode) ? 0 : EINVAL; /* a folder is no file */
+    if (seen)
+        dr_look(seen, why ? NULL : &st, why);
+    if (why) {
+        bad = wait ? dr_not_yet : why == ENOENT || why == EINVAL ? "error:no file" : "error:bad file";
+        fprintf(stderr, "DJI recorder: %s %lld ms: %s (file errno %d %s)\n", path, (long long)ms, bad, why, strerror(why));
+        return bad;
+    }
+    mov_guard expected = seen ? seen->guard : rec.recovery;
+    const int own = seen ? dr_prev_state(path, &st, 0, seen) :
+                    expected.fingerprint ? DR_OWN_NEW : DR_OWN_UNKNOWN;
+    int done = MOV_FIX_UNCHANGED;
     errno = 0;
-    const int done = mov_fix_file(path, ms > 0 ? (uint64_t)ms : 0);
-    const int fix_errno = done < 0 ? errno : 0;
-    errno = 0;
-    const int64_t size = dr_size(path);
-    const int size_errno = size < 0 ? errno : 0;
-    if (size < 0)
-        bad = "error:no file";
+    if (own == DR_OWN_NEW && (!expected.id.size || mov_continues(&expected.id, &st))) {
+        expected.id = mov_prev_of(&st);
+        done = mov_fix_file_checked(path, ms > 0 ? (uint64_t)ms : 0, &expected);
+    }
+    const int fix_errno = done == MOV_FIX_OPEN_ERR || done == MOV_FIX_WRITE_ERR ? errno : 0;
+    if (done == MOV_FIX_UNCHANGED) { /* it may be a good clip, but of an earlier recording: it stays as it is */
+        fprintf(stderr, "DJI recorder: %s ownership %s, left untouched, %lld ms\n", path,
+                own == DR_OWN_NEW ? "changed or unverifiable" : own == DR_OWN_UNKNOWN ? "unknown" : "unchanged from before",
+                (long long)ms);
+        return "error:no data";
+    }
+    const int64_t size = (int64_t)st.st_size;
+    if (wait && (done == MOV_FIX_INCOMPLETE || (done == MOV_FIX_OPEN_ERR && fix_errno != ENOENT)))
+        bad = dr_not_yet;
     else if (!size)
         bad = "error:empty file";
     else if (!ms)
         bad = "error:no data";
-    else if (done < 0)
+    else if (done == MOV_FIX_UNVERIFIED) /* it may well play, so it stays; but nobody has seen that it does */
+        bad = "error:unverified file";
+    else if (done != MOV_FIX_VALID_UNCHANGED && done != MOV_FIX_REPAIRED) /* not readable, not finished or no clip */
         bad = "error:bad file";
     fprintf(stderr, "DJI recorder: %s %lld ms, repair %d, %lld bytes%s", path, (long long)ms, done, (long long)size,
             bad ? "" : "\n");
     if (bad)
-        fprintf(stderr, ": %s (repair errno %d %s, file errno %d %s)\n", bad, fix_errno,
-                fix_errno ? strerror(fix_errno) : "-", size_errno, size_errno ? strerror(size_errno) : "-");
+        fprintf(stderr, ": %s (repair errno %d %s)\n", bad, fix_errno, fix_errno ? strerror(fix_errno) : "-");
     else
         snprintf(rec.good, sizeof rec.good, "%s", path);
     return bad;
 }
-/* The clip before a split: its length is what the closed files have grown by. */
-static void dr_fix_old(const dr_param *p) {
-    if (!rec.old[0])
+/* The length of the newest file before a split: what the closed files have grown by. Once for each file, and as late as
+ * it can be: DJI's answer right at the split may have the new name with the old times. */
+static void dr_measure_old(void) {
+    dr_old *o = rec.n_old ? &rec.old[rec.n_old - 1] : NULL;
+    if (!o || o->measured)
         return;
-    const int64_t ms = p->total_ms - p->clip_ms - rec.closed_ms;
-    const char *bad = dr_fix(rec.old, ms > 0 ? ms : -1);
+    const int64_t ms = rec.before_ms - rec.closed_ms;
+    o->ms = ms > 0 ? ms : -1;
+    o->measured = 1;
+    rec.closed_ms = rec.before_ms;
+}
+/* The oldest file before a split. 0: DJI is not done with it (only with `wait`), 1 judged and out of the list. */
+static int dr_judge_old(int wait) {
+    dr_old *o = &rec.old[0];
+    if (rec.n_old == 1)
+        dr_measure_old(); /* the others were when the next one came */
+    const char *bad = NULL;
+    struct stat st;
+    int only_named = 0; /* nothing counted, and no sign of a write: no file of this recording */
+    if (o->ms <= 0 && !dr_stat_retry(o->path, &st, 0)) {
+        dr_look(&o->seen, &st, 0);
+        only_named = dr_prev_state(o->path, &st, 0, &o->seen) != DR_OWN_NEW;
+    }
+    if (only_named)
+        rec.start_files--;
+    else
+        bad = dr_fix(o->path, o->ms, wait, &o->seen);
+    if (bad == dr_not_yet) {
+        o->due = ++o->tries < DR_SPLIT_TRIES ? now_us() + DR_SPLIT_US : UINT64_MAX;
+        return 0;
+    }
     if (bad)
         rec.bad = bad;
-    rec.closed_ms = p->total_ms - p->clip_ms;
-    rec.old[0] = 0;
+    rec.n_old--;
+    for (int i = 0; i < rec.n_old; i++)
+        rec.old[i] = rec.old[i + 1];
+    return 1;
+}
+/* idle: DJI's recorder has closed everything, so all of them get their verdict now. */
+static void dr_fix_old(int idle) {
+    while (rec.n_old && (idle || now_us() >= rec.old[0].due))
+        if (!dr_judge_old(!idle))
+            return;
+}
+/* The bytes of a new file, or of a new try with the same name, have their own 10 s. */
+static void dr_bytes_from_now(void) {
+    rec.byte_at = rec.size_at = now_us();
+    rec.byte_err_since = 0;
+    rec.byte_seen = 0;
+    rec.seen_size = 0;
 }
 static void dr_say_path(const char *path) {
     pthread_mutex_lock(&dr.lock);
     snprintf(dr.path, sizeof dr.path, "%.*s", (int)sizeof dr.path - 1, path);
     pthread_mutex_unlock(&dr.lock);
 }
-/* A new path: the first file of this recording, or DJI went on in the next one by itself. */
+/* A new path: the first file of this recording, or DJI went on in the next one by itself. Without a clip DJI names a file
+ * outside the card, which is neither. */
 static void dr_note(const dr_param *p) {
-    const int fresh = p->path[0] && strcmp(p->path, rec.path);
+    const int named = dr_on_card(p->path), fresh = named && strcmp(p->path, rec.path);
     if (fresh) {
         if (rec.path[0]) {
-            snprintf(rec.old, sizeof rec.old, "%s", rec.path);
-            rec.old_due = now_us() + DR_SPLIT_US;
+            dr_measure_old();
+            if (rec.n_old == DR_PENDING_MAX) /* never over one that is not judged: the oldest gets its verdict now */
+                (void)dr_judge_old(0);
+            dr_old closed = {.due = now_us() + DR_SPLIT_US, .seen = rec.seen};
+            memcpy(closed.path, rec.path, sizeof closed.path);
+            rec.old[rec.n_old++] = closed;
+            dr_bytes_from_now(); /* not for the first name: its 10 s began with the recording */
         }
+        rec.seen = (dr_seen){0};
         rec.files++;
-        rec.seen_size = 0; /* of the new file */
+        rec.start_files++;
         snprintf(rec.path, sizeof rec.path, "%s", p->path);
-        (void)dr_mark_write(rec.path);
+        rec.owned = 0;
+        (void)dr_mark_write("", NULL); /* a name alone cannot identify the file */
         fprintf(stderr, "DJI recorder: file %s\n", rec.path);
     }
+    if (named)
+        rec.before_ms = p->total_ms - p->clip_ms;
     if (!rec.path[0])
         return;
     pthread_mutex_lock(&dr.lock);
@@ -373,7 +718,7 @@ static void dr_note(const dr_param *p) {
 }
 
 /* ---- One recording ---- */
-enum { DR_BEGUN, DR_NO_CARD, DR_FULL, DR_FAILED };
+enum { DR_BEGUN, DR_NO_CARD, DR_FULL, DR_FAILED, DR_CANCELLED }; /* CANCELLED: a stop came before DJI took a start */
 static int dr_begin(void) {
     const unsigned before = dr.starts;
     uint64_t from = now_us();
@@ -384,8 +729,13 @@ static int dr_begin(void) {
     if (!dr_room())
         return DR_FULL;
     dr_limit(DR_RETRY_US + DR_BEGIN_US + 3000000u);
-    while ((rc = dr_api.start(dr_client, 0)) == DR_E_BUSY && now_us() - from < DR_RETRY_US && !dr.stop)
-        usleep(DR_STEP_US);
+    for (;; usleep(DR_STEP_US)) {
+        if (dr.stop) /* before every try: so far DJI has taken none */
+            return DR_CANCELLED;
+        rc = dr_api.start(dr_client, 0);
+        if (rc != DR_E_BUSY || now_us() - from >= DR_RETRY_US)
+            break;
+    }
     if (rc) {
         fprintf(stderr, "DJI recorder: start refused: %d\n", rc);
         return DR_FAILED; /* also when it does not like the card or the room, which are there: ours can still try */
@@ -396,10 +746,71 @@ static int dr_begin(void) {
             return DR_BEGUN;
     return DR_FAILED;
 }
-/* The recording's length or its clip has to grow; either is enough. p: a fresh answer, NULL without one. */
+static int dr_may_say(uint64_t now) {
+    if (rec.said_at && now - rec.said_at < DR_SAY_US)
+        return 0;
+    rec.said_at = now;
+    return 1;
+}
+/* There has to be a file with bytes in it, whatever length DJI counts (issue 81). 0: for 10 s there was none.
+ * A file that has bytes and only does not grow is no reason to end it: how often DJI writes them out is not known, so it
+ * is only logged. size: -1 with why. */
+static int dr_has_bytes(uint64_t now, int64_t size, int why, int bigger) {
+    if (size > 0) {
+        if (bigger) {
+            if (now - rec.size_at > rec.max_gap)
+                rec.max_gap = now - rec.size_at;
+            rec.size_at = now;
+        } else if (now - rec.size_at >= DR_DATA_US && dr_may_say(now))
+            fprintf(stderr, "DJI recorder: the file has not grown for %u ms: %lld ms, %lld bytes, %s\n",
+                    (unsigned)((now - rec.size_at) / 1000), (long long)rec.seen_ms, (long long)size, rec.path);
+        rec.byte_seen = 1;
+        rec.byte_err_since = 0;
+        rec.byte_at = now;
+        return 1;
+    }
+    if (size < 0 && why != ENOENT) { /* no answer about the file, so no proof that it is missing */
+        if (!rec.byte_err_since)
+            rec.byte_err_since = now;
+        if (dr_may_say(now))
+            fprintf(stderr, "DJI recorder: %s cannot be read: errno %d %s\n", rec.path, why, strerror(why));
+        if (rec.byte_seen || now - rec.byte_err_since < DR_BYTES_US)
+            return 1;
+    } else if (now - rec.byte_at < DR_BYTES_US)
+        return 1;
+    fprintf(stderr, "DJI recorder: at %llu ms: no bytes for %u ms: %lld ms, %lld bytes, file \"%s\", errno %d, "
+                    "longest time between two writes %u ms\n",
+            (unsigned long long)(now / 1000), (unsigned)((now - rec.byte_at) / 1000), (long long)rec.seen_ms,
+            (long long)size, rec.path, why, (unsigned)(rec.max_gap / 1000));
+    rec.no_bytes = 1;
+    return 0;
+}
+/* The recording's length or its clip has to grow; either is enough for 6 s. p: a fresh answer, NULL without one. */
 static int dr_grows(const dr_param *p) {
     const uint64_t now = now_us();
-    const int64_t size = rec.path[0] ? dr_size(rec.path) : -1;
+    struct stat st = {0};
+    errno = ENOENT; /* DJI has not named a file */
+    int64_t size = rec.path[0] ? dr_size(rec.path, &st) : -1;
+    const int why = size < 0 ? errno : 0; /* one try: the next look is a second away */
+    if (rec.path[0])
+        dr_look(&rec.seen, size < 0 ? NULL : &st, why);
+    if (size > 0) {
+        if (dr_prev_state(rec.path, &st, 0, &rec.seen) != DR_OWN_NEW)
+            size = 0; /* those bytes are not from this recording, or nobody knows it yet */
+        else if (!rec.owned) {
+            mov_guard *guard = &rec.seen.guard;
+            if (!guard->id.size)
+                guard->id = mov_prev_of(&st);
+            if (mov_continues(&guard->id, &st)) {
+                if (!guard->fingerprint) {
+                    guard->id = mov_prev_of(&st);
+                    guard->fingerprint = mov_observe(rec.path, &guard->id);
+                }
+                if (guard->fingerprint && !dr_mark_write(rec.path, guard))
+                    rec.owned = 1;
+            }
+        }
+    }
     const int longer = p && p->total_ms > rec.seen_ms, bigger = size > rec.seen_size;
     if (longer)
         rec.seen_ms = p->total_ms;
@@ -409,8 +820,12 @@ static int dr_grows(const dr_param *p) {
         rec.grown_at = now;
         rec.grew = 1;
     }
-    if (now - rec.grown_at < (rec.grew ? DR_STALL_US : DR_DATA_US))
-        return 1;
+    if (now - rec.grown_at < (rec.grew ? DR_STALL_US : DR_DATA_US)) {
+        const int there = dr_has_bytes(now, size, why, bigger);
+        if (!there && !rec.path[0] && p)
+            fprintf(stderr, "DJI recorder: it names \"%s\"\n", p->path); /* no file on the card */
+        return there;
+    }
     fprintf(stderr, "DJI recorder: says it records, but %s for %u ms (%lld ms, %lld bytes)\n",
             rec.grew ? "the clip has not grown" : "nothing was written", (unsigned)((now - rec.grown_at) / 1000),
             (long long)rec.seen_ms, (long long)rec.seen_size);
@@ -431,8 +846,7 @@ static int dr_follow(void) {
             next = now_us() + 1000000u;
             if (!(rc = dr_get(&p))) {
                 dr_note(&p);
-                if (now_us() >= rec.old_due)
-                    dr_fix_old(&p);
+                dr_fix_old(0);
             }
             if (dr_lost(rc))
                 return -1;
@@ -467,19 +881,22 @@ static int dr_end(int ask, dr_param *p) {
     }
     return -1;
 }
-/* What an earlier worker left: end its recording, repair its clips. Someone else's recording is only ended.
- * rec.bad: what is wrong with the last of those clips. */
+/* What an earlier worker left: end its recording, repair the clip that djirec.active names (left). No other one, also not
+ * the one that DJI names now: nobody knows any more whether that was there before. Someone else's recording is only ended.
+ * rec.bad: what is wrong with that clip, or that there is none. */
 static int dr_settle(dr_param *p, const char *left, int ours) {
     const int running = dr.status > DR_IDLE;
     if (running)
         fprintf(stderr, "DJI recorder: a recording is still running, stopping it\n");
     if (running && dr_end(1, p))
         return -1;
-    const int same = left[0] && !strcmp(left, p->path);
-    if (left[0] && !same)
-        rec.bad = dr_fix(left, -1);
-    if (same || (running && ours))
-        rec.bad = dr_fix(p->path, p->clip_ms);
+    if (left[0]) {
+        const int same = !strcmp(left, p->path);
+        rec.bad = dr_fix(left, same ? p->clip_ms : -1, 0, NULL);
+    } else if (running && ours) {
+        fprintf(stderr, "DJI recorder: ended, but no clip is known to be ours; \"%s\" stays as it is\n", p->path);
+        rec.bad = "error:no file";
+    }
     return 0;
 }
 static int dr_record(void) {
@@ -495,11 +912,12 @@ static int dr_record(void) {
         return dr_finish(3, "error:busy");
     const int ours = dr_mark_read(left);
     if (!ours) /* a mark without this boot's id counts as an old one, and what runs now may not end */
-        (void)dr_mark_write("");
+        (void)dr_mark_write("", NULL);
     if (dr_settle(&p, left, ours))
         return dr_finish(3, "error:recorder busy");
-    rec.bad = NULL; /* that was an earlier recording */
-    if (dr_mark_write("")) { /* /data is full: nobody would know of the recording */
+    rec.bad = NULL; /* that was an earlier recording: neither its fault nor its clip is ours */
+    rec.good[0] = 0;
+    if (dr_mark_write("", NULL)) { /* /data is full: nobody would know of the recording */
         dr_mark_drop();
         return dr_finish(3, "error:no mark");
     }
@@ -507,12 +925,22 @@ static int dr_record(void) {
     int gave_up = 0; /* DJI's side ended every file, or wrote none: our own recorder follows */
     for (int stops = 0; !dr.stop && !state && !gave_up;) {
         const unsigned before = dr.starts;
+        if (rec.path[0]) /* the last recording has its verdict; of the next one no file is known yet */
+            (void)dr_mark_write("", NULL);
+        rec.owned = 0;
         rec.path[0] = 0; /* the new file can have the name of the last one: another card, or that clip was deleted */
-        rec.closed_ms = rec.seen_ms = rec.seen_size = 0;
-        rec.grew = 0;
+        rec.closed_ms = rec.before_ms = rec.seen_ms = rec.seen_size = 0;
+        rec.max_gap = rec.said_at = 0;
+        rec.grew = rec.no_bytes = 0;
+        rec.start_files = 0;
         const char *stalled = NULL;
+        dr_prev_take(p.path); /* up to 2 s on a slow card */
+        if (dr.stop)
+            break;
         const int begun = dr_begin();
         dr_say_errors();
+        if (begun == DR_CANCELLED) /* nothing of ours runs, so nothing has to be ended */
+            break;
         if (begun == DR_NO_CARD || begun == DR_FULL) {
             state = begun == DR_FULL ? "error:storage full" : "error:no card";
             break;
@@ -521,6 +949,7 @@ static int dr_record(void) {
         if (!ask) {
             dr.recorded = 1;
             rec.grown_at = now_us();
+            dr_bytes_from_now(); /* before DJI has named a file: that it never does counts too */
             dr_say(1, "recording");
         }
         do {
@@ -529,22 +958,36 @@ static int dr_record(void) {
                 if (how < 0)
                     return dr_finish(1, "error:recorder lost");
                 if (how == 2)
-                    stalled = rec.grew ? "error:stalled" : "error:no data";
+                    stalled = rec.grew && !rec.no_bytes ? "error:stalled" : "error:no data";
                 ask = how != 1;
             }
             end = dr_end(ask, &p);
             dr_say_errors();
+            if (end > 0) { /* it records again: its length and its bytes start anew */
+                rec.grown_at = now_us();
+                rec.seen_ms = 0;
+                dr_bytes_from_now();
+            }
         } while (end > 0);
         if (end < 0) /* the marker stays: --djirec-stop */
             return dr_finish(dr.recorded ? 1 : 3, "error:recorder lost");
         if (dr.starts != before) { /* else there is a name but no file */
+            if (begun == DR_BEGUN)
+                fprintf(stderr, "DJI recorder: %lld ms, %lld bytes in the last file, last growth %u ms ago, "
+                                "longest time between two writes %u ms\n",
+                        (long long)rec.seen_ms, (long long)rec.seen_size, (unsigned)((now_us() - rec.size_at) / 1000),
+                        (unsigned)(rec.max_gap / 1000));
             dr_note(&p);
-            dr_fix_old(&p);
-            const char *bad = dr_fix(rec.path, p.clip_ms);
-            if (bad && p.clip_ms <= 0 && rec.good[0]) { /* DJI had only just gone on in this file */
+            dr_fix_old(1);
+            const char *bad = dr_fix(rec.path, p.clip_ms, 0, &rec.seen);
+            /* DJI had only just gone on in this file: the one before it, since the same start, is the clip. Never after a
+             * restart or when DJI wrote nothing: then the missing file is the recording. */
+            if (bad && p.clip_ms <= 0 && rec.start_files > 1 && rec.good[0] && strcmp(rec.good, rec.path) &&
+                !rec.no_bytes && !stalled) {
                 bad = NULL;
                 dr_say_path(rec.good);
-            }
+            } else if (bad && rec.no_bytes)
+                bad = "error:no data"; /* what ended it, whatever became of the file since */
             if (!bad)
                 bad = rec.bad;
             if (!bad && !dr.stop)
@@ -642,7 +1085,7 @@ static int djirec_stop_run(void) {
         if (ours && dr_service_runs())
             return 1;
         if (left[0]) /* the goggles have restarted, or the service is off: nothing records */
-            rec.bad = dr_fix(left, -1);
+            rec.bad = dr_fix(left, -1, 0, NULL);
     }
     dr_mark_drop();
     return rec.bad ? 2 : 0;

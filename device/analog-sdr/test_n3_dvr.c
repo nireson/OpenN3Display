@@ -140,6 +140,8 @@ static struct {
 } fdt[FDS];
 static unsigned next_ino;
 static int full;          /* no new file */
+static int fail_write;    /* 1: an error, 2: only the first half is taken */
+static int fail_close, fail_rename;
 static int flock_refused; /* another process holds LOCK_EX */
 
 static void fs_reset(void) {
@@ -151,7 +153,7 @@ static void fs_reset(void) {
     for (int i = 0; i < FDS; i++)
         fdt[i].node = -1;
     next_ino = 100;
-    flock_refused = full = 0;
+    flock_refused = full = fail_write = fail_close = fail_rename = 0;
 }
 static int fs_ours(const char *path) {
     return path && !strncmp(path, TEST_DVR_DIR, sizeof TEST_DVR_DIR - 1);
@@ -251,7 +253,32 @@ static int fake_close(int fd) {
         node[fdt[i].node].locks--;
     fdt[i].node = -1;
     fdt[i].locked = 0;
+    if (fail_close) {
+        errno = EIO;
+        return -1;
+    }
     return 0;
+}
+static ssize_t fake_write(int fd, const void *buf, size_t n) {
+    int i = fd_slot(fd);
+    if (i < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (fail_write == 1) {
+        errno = ENOSPC;
+        return -1;
+    }
+    if (fail_write)
+        n /= 2;
+    int k = fdt[i].node;
+    CHECK(fdt[i].pos + n < sizeof node[k].data);
+    memcpy(node[k].data + fdt[i].pos, buf, n);
+    fdt[i].pos += n;
+    if (node[k].len < fdt[i].pos)
+        node[k].len = fdt[i].pos;
+    node[k].mtime = fake_time(NULL);
+    return (ssize_t)n;
 }
 static int fake_fstat(int fd, struct stat *st) {
     int i = fd_slot(fd);
@@ -279,6 +306,16 @@ static int fake_unlink(const char *path) {
     }
     name[i].node = -1; /* the inode lives on while an fd holds it */
     name[i].path[0] = 0;
+    return 0;
+}
+static int fake_rename(const char *from, const char *to) {
+    int i = fs_ours(from) && fs_ours(to) ? fs_find(from) : -1;
+    if (i < 0 || fail_rename) {
+        errno = i < 0 ? ENOENT : EIO;
+        return -1;
+    }
+    (void)fake_unlink(to);
+    snprintf(name[i].path, sizeof name[i].path, "%s", to);
     return 0;
 }
 static int fake_access(const char *path, int mode) {
@@ -366,6 +403,10 @@ static void fs_replace(const char *leaf, const char *text) { /* a new file: new 
 }
 static int fs_exists(const char *leaf) {
     return fs_node(P(leaf)) >= 0;
+}
+static int fs_holds(const char *leaf, const char *text) {
+    int n = fs_node(P(leaf));
+    return n >= 0 && node[n].len == strlen(text) && !memcmp(node[n].data, text, node[n].len);
 }
 static time_t fs_mtime(const char *leaf) {
     int n = fs_node(P(leaf));
@@ -509,6 +550,8 @@ char **test_environ;
 /* ---- Route n3_dvr.h's OS calls to the doubles ---- */
 #undef open
 #undef read
+#undef write
+#undef rename
 #undef close
 #undef unlink
 #undef access
@@ -524,6 +567,8 @@ char **test_environ;
 #undef environ
 #define open(...) fake_open(__VA_ARGS__)
 #define read(fd, buf, n) fake_read(fd, buf, n)
+#define write(fd, buf, n) fake_write(fd, buf, n)
+#define rename(from, to) fake_rename(from, to)
 #define close(fd) fake_close(fd)
 #define stat(path, st) fake_stat(path, st)
 #define fstat(fd, st) fake_fstat(fd, st)
@@ -606,6 +651,7 @@ static void start_mp4(const char *aspect) {
     CHECK(fs_exists("avc.request"));
     CHECK(proc.spawns == 1 && worker == 0 && svc_busy() && svc.kind == SVC_SPAWN);
     CHECK(proc.refused_threads >= 1 && svc.running < 0); /* inline service fallback */
+    CHECK(sched_policy == -1); /* no background scheduling on the display thread */
     CHECK(!strcmp(proc.path, "/proc/self/exe") && !strcmp(proc.argv[0], "n3_avc") &&
           !strcmp(proc.argv[1], "--avc") && !strcmp(proc.argv[2], aspect) && !proc.argv[3][0]);
     poll_after(10);
@@ -627,7 +673,350 @@ static void test_watchdog_rule_and_status_parser(void) {
     worker_status(1, "/mnt/media_rw/sdcard0/DCIM/100MEDIA/N3_0042.mp4", 3, "error:storage full");
     CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
     CHECK(!strcmp(state, "error:storage full") && segment == 3 && active == 1 && !strcmp(file, "N3_0042.mp4"));
+    /* cut off, or something else: no answer, and what the caller had stays */
+    static const char *const bad[] = {"", "recording=0\n", "recording=0\ndvr_file=" CLIP1 "\nsegment=5\n", "state=saved\n",
+                                      "recording=0\ndvr_file=" CLIP1 "\nstate=sav", "recording=2\nstate=saved\n",
+                                      "x\nrecording=0\nstate=saved\n", "recording=01\nstate=saved\n"};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        fs_write("avc.status", bad[i]);
+        CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+        CHECK(!strcmp(state, "error:storage full") && segment == 3 && active == 1 && !strcmp(file, "N3_0042.mp4"));
+    }
     CHECK(fs_open_fds() == 0);
+}
+
+/* Texts for avc.status, and what they say: {text, it counts, recording, state, file name}. tests/test_dvr_saved.py reads
+ * this list and gives every text to the PC app too, so both sides always agree. One text a line, nothing but \n escaped. */
+static const struct {
+    const char *text;
+    int valid, active;
+    const char *state, *file;
+} status_texts[] = {
+    /* STATUS TEXTS */
+    {"recording=0\ndvr_frames=600\ndvr_file=/x/DJI_0042.MOV\nsegment=0\nstate=saved\n", 1, 0, "saved", "DJI_0042.MOV"},
+    {"recording=1\ndvr_frames=600\ndvr_file=/x/DJI_0042.MOV\nsegment=2\nstate=recording\n", 1, 1, "recording", "DJI_0042.MOV"},
+    {"recording=1\ndvr_frames=600\ndvr_file=/x/DJI_0042.MOV\nsegment=2\nstate=saved\n", 1, 1, "saved", "DJI_0042.MOV"},
+    {"recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=unconfirmed\n", 1, 0, "unconfirmed", ""},
+    {"recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=stopped\n", 1, 0, "stopped", ""},
+    {"recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=error:no card\n", 1, 0, "error:no card", ""},
+    {"recording=1\ndvr_file=/x/DJI_0042.MOV\nstate=error:write\n", 1, 1, "error:write", "DJI_0042.MOV"},
+    {"recording=0\nstate=error:\n", 1, 0, "error:", ""},
+    {"recording=0\nstate=unconfirmed\n", 1, 0, "unconfirmed", ""},
+    {"recording=0\nstate=stopped\n", 1, 0, "stopped", ""},
+    {"recording=0\nstate=saved\n", 1, 0, "saved", ""},
+    {"recording=0\ndvr_file=/x/\nstate=saved\n", 1, 0, "saved", ""},
+    {"recording=0\ndvr_file=DJI_0042.MOV\nstate=saved\n", 1, 0, "saved", "DJI_0042.MOV"},
+    {"recording=0\ndvr_file=/x/a=b c.MOV\nstate=saved\n", 1, 0, "saved", "a=b c.MOV"},
+    {"state=saved\nsegment=0\ndvr_file=/x/DJI_0042.MOV\ndvr_frames=600\nrecording=0\n", 1, 0, "saved", "DJI_0042.MOV"},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved \n", 1, 0, "saved ", "DJI_0042.MOV"},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate= saved\n", 1, 0, " saved", "DJI_0042.MOV"},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=Saved\n", 1, 0, "Saved", "DJI_0042.MOV"},
+    {"", 0, 0, "", ""},
+    {"\n", 0, 0, "", ""},
+    {"state=saved\n", 0, 0, "", ""},
+    {"state=stopped\n", 0, 0, "", ""},
+    {"state=saved\nstate=error:no file\n", 0, 0, "", ""},
+    {"recording=0\n", 0, 0, "", ""},
+    {"recording=1\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=sav", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\nstate=error:no file\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=error:no file\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\nstate=saved\n", 0, 0, "", ""},
+    {"recording=1\nrecording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\nrecording=0\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\ndvr_file=\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\nsegment=0\nsegment=1\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\nsize=5\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nx\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\n\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n\n", 0, 0, "", ""},
+    {" recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"Recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=2\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=01\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0 \ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_frames=\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_frames=6x\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_frames=-1\ndvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nsegment=+1\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nsegment= 1\nstate=saved\n", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\r", 0, 0, "", ""},
+    {"recording=0\ndvr_file=/x/DJI_0042.MOV\nstate=saved\r\n", 0, 0, "", ""},
+    {"recording=1\r\ndvr_file=/x/DJI_0042.MOV\r\nstate=recording\r\n", 0, 0, "", ""},
+    {"recording=1\ndvr_file=/x/DJI_0042.MOV\r\nstate=recording\n", 0, 0, "", ""},
+    {"recording=0\rdvr_file=/x/DJI_0042.MOV\nstate=saved\n", 0, 0, "", ""},
+    /* END */
+};
+/* The same for texts that need other escapes: {text, it counts, "Saved"}. tests/test_dvr_saved.py reads these as bytes and
+ * sends them the way of a real answer. One text a line; no hex digit right behind a \x escape, C would take it as well. */
+static const struct {
+    const char *text;
+    int valid, saved;
+} status_bytes[] = {
+    /* STATUS BYTES */
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xc3\xa9.MOV\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xe2\x82\xac.MOV\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xf0\x9f\x8e\xa5\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xc2\x80\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xc2\xa0\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/\xe3\x80\x80\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/\xc2\x85\xe1\x9a\x80\xe2\x80\x89\xe2\x80\xa8\xe2\x80\xaf\xe2\x81\x9f\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/12345678901234567890123456789012345678\xc3\xa9.MOV\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xdf\xbf\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xe0\xa0\x80\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xed\x9f\xbf\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xee\x80\x80\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xef\xbf\xbf\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xf0\x90\x80\x80\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/\xf4\x8f\xbf\xbf\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/ a\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/...\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file=/DCIM/                                                X.MOV\nstate=saved\n", 1, 1},
+    {"recording=0\ndvr_file= \nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/   \nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=.\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=..\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/.\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/..\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/\nstate=saved\n", 1, 0},
+    {"recording=0\ndvr_file=/DCIM/\xff.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\x80.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xc0\xaf.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xc1\xbf.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xc3.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xc3\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xe0\x9f\xbf.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xe2\x82.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xed\xa0\x80.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xed\xbf\xbf.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xf0\x8f\xbf\xbf.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xf0\x9f\x8e.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xf4\x90\x80\x80.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\xf5\x80\x80\x80.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\x01.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\x1f.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\x7f.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/\t\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM\x01/TEST.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\r\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST\r.MOV\nstate=saved\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\nstate=saved\x01\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\nstate=error:\xff\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\nstate=error:\x7f\n", 0, 0},
+    {"recording=0\ndvr_file=/DCIM/TEST.MOV\nstate=saved\n\xc3", 0, 0},
+    /* END */
+};
+#define UNCONFIRMED "recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=unconfirmed\n"
+static void test_status_texts_that_the_pc_app_reads_too(void) {
+    char state[48], file[40];
+    unsigned segment;
+    int active;
+    for (unsigned i = 0; i < sizeof status_texts / sizeof *status_texts; i++) {
+        const char *text = status_texts[i].text, *says = status_texts[i].state, *clip = status_texts[i].file;
+        const int valid = status_texts[i].valid;
+        reset();
+        fs_write("avc.status", text);
+        strcpy(state, "as before"), strcpy(file, "as before"), segment = 77, active = 5;
+        const int known = avc_status_read(&active, state, sizeof state, &segment, file, sizeof file);
+        if (known != valid || strcmp(state, valid ? says : "as before") || active != (valid ? status_texts[i].active : 5) ||
+            (valid ? strcmp(file, strstr(text, "dvr_file=") ? clip : "as before") : segment != 77 || strcmp(file, "as before"))) {
+            fprintf(stderr, "text %u: known %d, recording %d, state '%s', file '%s'\n", i, known, active, state, file);
+            CHECK(0);
+        }
+        /* and as the last word of a worker that ended with exit code 0 */
+        char shown[80] = "Recording stopped. Save unconfirmed.";
+        if (valid && !strncmp(says, "error:", 6))
+            snprintf(shown, sizeof shown, "Recording stopped: %s", says + 6);
+        else if (valid && !active && !strcmp(says, "saved") && *clip)
+            snprintf(shown, sizeof shown, "Saved %s", clip);
+        else if (valid && !active && !strcmp(says, "stopped"))
+            strcpy(shown, "Recording stopped");
+        record_start(&ic, TOOL_MP4);
+        poll_after(10);
+        fs_write("avc.status", text);
+        worker_exits(0);
+        poll_after(200);
+        if (strcmp(notice(), shown)) {
+            fprintf(stderr, "text %u: notice '%s', expected '%s'\n", i, notice(), shown);
+            CHECK(0);
+        }
+        CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) || !active);
+    }
+    /* what a line in the list cannot say: a NUL, and more than the worker ever writes */
+    reset();
+    fs_write("avc.status", "recording=0\ndvr_file=" CLIP1 "\nstate=saved\n");
+    CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    int n = fs_node(P("avc.status"));
+    node[n].data[25] = 0;
+    CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    for (int len = 509; len <= 511; len++) {
+        static const char head[] = "recording=0\ndvr_file=", tail[] = "\nstate=saved\n";
+        char text[512];
+        memset(text, 'a', sizeof text);
+        memcpy(text, head, sizeof head - 1);
+        memcpy(text + len - (sizeof tail - 1), tail, sizeof tail);
+        fs_write("avc.status", text);
+        CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) == (len < 511)); /* 511: maybe cut */
+        memcpy(text + sizeof head - 1, "\xc3\xa9", 2); /* and with a character of two bytes, whole or not */
+        fs_write("avc.status", text);
+        CHECK(avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) == (len < 511));
+        text[sizeof head] = 'a';
+        fs_write("avc.status", text);
+        CHECK(!avc_status_read(&active, state, sizeof state, &segment, file, sizeof file));
+    }
+    CHECK(fs_open_fds() == 0);
+}
+static void test_status_bytes_that_the_pc_app_reads_too(void) {
+    static const char lost[] = "Recording stopped. Save unconfirmed.";
+    for (unsigned i = 0; i < sizeof status_bytes / sizeof *status_bytes; i++) {
+        char state[48] = "", file[40] = "as before";
+        unsigned segment = 0;
+        int active = 0;
+        reset();
+        fs_write("avc.status", status_bytes[i].text);
+        const int known = avc_status_read(&active, state, sizeof state, &segment, file, sizeof file);
+        record_start(&ic, TOOL_MP4);
+        poll_after(10);
+        fs_write("avc.status", status_bytes[i].text);
+        worker_exits(0);
+        poll_after(200);
+        const int saved = !strncmp(notice(), "Saved ", 6), nameless = file[0] == 0;
+        if (saved) {
+            CHECK(avc_valid_utf8((const uint8_t *)notice(), strlen(notice())));
+            CHECK(*avc_clip_start(notice() + 6));
+            if (strstr(status_bytes[i].text, "      X.MOV"))
+                CHECK(!strcmp(file, "X.MOV"));
+            if (strstr(status_bytes[i].text, "12345678\xc3"))
+                CHECK(strlen(file) == 38);
+        }
+        if (known != status_bytes[i].valid || saved != status_bytes[i].saved || (!saved && strcmp(notice(), lost)) ||
+            nameless != (known && !saved)) {
+            fprintf(stderr, "bytes %u: known %d, file '%s', notice '%s'\n", i, known, file, notice());
+            CHECK(0);
+        }
+    }
+    /* every string of one and of two bytes, by the table of RFC 3629 */
+    for (unsigned a = 0; a < 256; a++) {
+        const uint8_t one = (uint8_t)a;
+        CHECK(avc_valid_utf8(&one, 1) == (a < 0x80));
+        for (unsigned b = 0; b < 256; b++) {
+            const uint8_t two[] = {(uint8_t)a, (uint8_t)b};
+            CHECK(avc_valid_utf8(two, 2) == ((a < 0x80 && b < 0x80) || (a >= 0xc2 && a <= 0xdf && b >= 0x80 && b <= 0xbf)));
+        }
+    }
+    CHECK(avc_valid_utf8((const uint8_t *)"", 0) && !*avc_clip_start("") && fs_open_fds() == 0);
+}
+
+/* The worker ended well and its last word is missing: nobody may see "recording" from then on. */
+static void test_an_unconfirmed_end_leaves_no_recording_behind(void) {
+    for (int tool = TOOL_MP4; tool <= TOOL_DJI; tool++)
+        for (int how = 0; how < 6; how++) { /* 0: /data takes the new text, else it fails there */
+            reset();
+            record_start(&ic, tool);
+            poll_after(10);
+            worker_status(1, CLIP1, 0, "recording");
+            poll_after(1000);
+            command("stop\n");
+            poll_after(100);
+            full = how == 1;
+            fail_write = how == 2 ? 1 : how == 3 ? 2 : 0;
+            fail_close = how == 4;
+            fail_rename = how == 5;
+            worker_exits(0);
+            poll_after(200);
+            CHECK(!worker && !strcmp(notice(), "Recording stopped. Save unconfirmed.") && dvr_notice_bad);
+            CHECK(how ? !fs_exists("avc.status") : fs_holds("avc.status", UNCONFIRMED));
+            CHECK(!fs_exists("avc.status.tmp") && fs_open_fds() == 0);
+            /* the next recording starts as always */
+            full = fail_write = fail_close = fail_rename = 0;
+            command("start\n");
+            poll_after(100);
+            CHECK(proc.spawns == 2 && fs_exists("avc.request") && !fs_exists("avc.status"));
+            poll_after(10);
+            CHECK(worker == proc.pid);
+            worker_status(1, CLIP2, 0, "recording");
+            poll_after(1000);
+            CHECK(rec_seconds(now_us()) == 0 && !proc.terms);
+        }
+}
+
+/* "Saved" needs all of it: exit code 0, recording=0, state=saved and a file. */
+static void test_saved_is_only_what_the_worker_said_last(void) {
+    static const struct {
+        const char *text, *shown;
+        int bad;
+    } cases[] = {
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=saved\n", "Saved N3_0002.mp4", 0},
+        {"recording=0\ndvr_file=\nstate=stopped\n", "Recording stopped", 0},
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=stopped\n", "Recording stopped", 0},
+        /* the worker's last word did not reach a full /data */
+        {"recording=1\ndvr_file=" CLIP2 "\nstate=recording\n", NULL, 1},
+        {"recording=1\ndvr_file=" CLIP2 "\nsegment=1\nstate=rollover\n", NULL, 1},
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=recording\n", NULL, 1},
+        {"recording=1\ndvr_file=" CLIP2 "\nstate=saved\n", NULL, 1},
+        {"recording=0\ndvr_file=\nstate=starting\n", NULL, 1},
+        {"recording=0\ndvr_file=\nstate=saved\n", NULL, 1},
+        {"recording=0\ndvr_file=" CLIP2 "\n", NULL, 1},
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=\n", NULL, 1},
+        {"", NULL, 1},
+        {NULL, NULL, 1}, /* no file at all */
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=error:no file\n", "Recording stopped: no file", 1},
+        {"recording=0\ndvr_file=" CLIP2 "\nstate=error:bad file\n", "Recording stopped: bad file", 1},
+        {"recording=1\ndvr_file=" CLIP2 "\nstate=error:write\n", "Recording stopped: write", 1},
+    };
+    for (int tool = TOOL_MP4; tool <= TOOL_DJI; tool++)
+        for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+            const char *shown = cases[i].shown ? cases[i].shown : "Recording stopped. Save unconfirmed.";
+            reset();
+            record_start(&ic, tool);
+            poll_after(10);
+            CHECK(worker == proc.pid);
+            command("stop\n");
+            poll_after(100);
+            if (cases[i].text)
+                fs_write("avc.status", cases[i].text);
+            else
+                (void)fake_unlink(P("avc.status"));
+            worker_exits(0);
+            poll_after(200);
+            if (strcmp(notice(), shown) || dvr_notice_bad != cases[i].bad) {
+                fprintf(stderr, "tool %d case %u: notice '%s'\n", tool, i, notice());
+                CHECK(0);
+            }
+            CHECK(strlen(notice()) <= 40);
+            /* what the PC app reads after it: the same, and never that a recording still runs */
+            if (!cases[i].shown)
+                CHECK(fs_holds("avc.status", UNCONFIRMED));
+            else if (!strncmp(cases[i].text, "recording=1", 11))
+                CHECK(!fs_exists("avc.status"));
+            else
+                CHECK(fs_holds("avc.status", cases[i].text));
+            poll_after(1000);
+            CHECK(!worker && !svc_busy() && proc.spawns == 1 && !fs_exists("avc.request")); /* nothing follows */
+        }
+}
+
+/* The name in avc.status after a file was closed (n3_avc.h): never that of a file that was removed. */
+static void test_status_names_only_files_that_stay(void) {
+    memset(&enc, 0, sizeof enc);
+    strcpy(enc.path, CLIP1); /* no picture at all */
+    avc_path_closed(0);
+    CHECK(!enc.path[0] && !enc.last_kept[0]);
+    strcpy(enc.path, CLIP1);
+    avc_path_closed(1);
+    CHECK(!strcmp(enc.path, CLIP1) && !strcmp(enc.last_kept, CLIP1));
+    strcpy(enc.path, CLIP2); /* the next file stayed empty */
+    avc_path_closed(0);
+    CHECK(!strcmp(enc.path, CLIP1) && !strcmp(enc.last_kept, CLIP1));
+    strcpy(enc.path, CLIP2);
+    avc_path_closed(1);
+    CHECK(!strcmp(enc.path, CLIP2) && !strcmp(enc.last_kept, CLIP2));
+    memset(&enc, 0, sizeof enc);
 }
 
 static void test_mp4_start_record_rollover_stop(void) {
@@ -683,17 +1072,28 @@ static void test_worker_crash_is_shown_and_nothing_follows(void) {
     CHECK(proc.spawns == 2);
 }
 
+/* avc.status still has the reason the worker ended with: the PC app reads it a little later than we do. */
+static int status_says(const char *want) {
+    char state[48] = "", file[40] = "";
+    unsigned segment = 0;
+    int active = 1;
+    return avc_status_read(&active, state, sizeof state, &segment, file, sizeof file) && !active && !strcmp(state, want);
+}
 static void test_worker_failure_causes(void) {
     static const struct {
-        int code, sig;
+        int code, sig, active;
         const char *state, *shown;
+        int kept; /* its avc.status */
     } cases[] = {
-        {1, 0, "error:storage", "Recording failed: storage"},
-        {1, 0, "error:encoder", "Recording failed: encoder"},
-        {1, 0, "error:no access", "Restart the goggles to record"},
-        {0, 0, "error:storage full", "Recording stopped: storage full"},
-        {0, SIGSEGV, "recording", "Recording stopped"},
-        {0, SIGKILL, "recording", "Recording stopped"}, /* kill -9 by someone else */
+        {1, 0, 0, "error:storage", "Recording failed: storage", 1},
+        {1, 0, 0, "error:encoder", "Recording failed: encoder", 1},
+        {1, 0, 0, "error:no access", "Restart the goggles to record", 1},
+        {0, 0, 0, "error:storage full", "Recording stopped: storage full", 1},
+        {1, 0, 1, "error:storage", "Recording failed: storage", 0}, /* not its last word: it still says that it records */
+        {1, 0, 0, "recording", "Recording stopped", 0},
+        {0, SIGSEGV, 0, "recording", "Recording stopped", 0},
+        {0, SIGSEGV, 1, "recording", "Recording stopped", 0},
+        {0, SIGKILL, 1, "recording", "Recording stopped", 0}, /* kill -9 by someone else */
     };
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         reset();
@@ -701,7 +1101,7 @@ static void test_worker_failure_causes(void) {
         advance_ms(1000);
         worker_status(1, CLIP1, 0, "recording");
         dvr_poll(&ic);
-        worker_status(0, CLIP1, 0, cases[i].state);
+        worker_status(cases[i].active, CLIP1, 0, cases[i].state);
         if (cases[i].sig)
             worker_dies(cases[i].sig);
         else
@@ -712,9 +1112,21 @@ static void test_worker_failure_causes(void) {
             CHECK(0);
         }
         CHECK(worker == 0 && dvr_notice_bad && proc.spawns == 1 && !svc_busy());
-        CHECK(!fs_exists("avc.request") && fs_exists("avc.status") == (!cases[i].sig && !cases[i].code));
+        CHECK(!fs_exists("avc.request") && fs_exists("avc.status") == cases[i].kept);
+        CHECK(!cases[i].kept || status_says(cases[i].state));
         CHECK(proc.terms == 0 && proc.kills == 0);
     }
+    /* ended by the watchdog: whatever it says after that is not kept */
+    reset();
+    start_mp4("1");
+    worker_status(1, CLIP1, 0, "recording");
+    for (int k = 0; k < 30 && !proc.terms; k++)
+        poll_after(1000);
+    CHECK(proc.terms == 1 && worker == proc.pid);
+    worker_status(0, CLIP1, 0, "error:write");
+    worker_exits(1);
+    poll_after(300);
+    CHECK(!worker && !strcmp(notice(), "Recording stalled") && !fs_exists("avc.status"));
 }
 
 static void test_spawn_failure_is_shown(void) {
@@ -850,6 +1262,7 @@ static void dji_records(int seconds) {
 }
 static void own_mp4_runs(int n, const char *shown) {
     CHECK(spawned(n, "--avc") && fs_exists("avc.request") && !strcmp(notice(), shown) && dvr_notice_bad);
+    CHECK(!fs_exists("avc.status")); /* what DJI's worker said is not the state of this one */
     poll_after(10);
     CHECK(worker == proc.pid && rec_seconds(now_us()) == 0);
     /* and nothing after that */
@@ -857,6 +1270,7 @@ static void own_mp4_runs(int n, const char *shown) {
     worker_exits(1);
     poll_after(300);
     CHECK(!strcmp(notice(), "Recording failed: encoder") && !svc_busy() && proc.spawns == n);
+    CHECK(status_says("error:encoder"));
 }
 
 static void test_dji_record_and_stop(void) {
@@ -995,6 +1409,21 @@ static void test_dji_lost_worker_is_ended_before_ours_starts(void) {
     poll_after(300);
     CHECK(!worker && proc.spawns == 2 && !strcmp(notice(), "Recording failed, restart the goggles"));
     CHECK(rec_seconds(now_us()) == -1);
+    /* DJI may still record, so the worker's own last word is not the end of it */
+    for (int stop = 0; stop < 2; stop++) {
+        reset();
+        start_dji();
+        dji_records(2);
+        fs_write("djirec.active", "boot\n");
+        if (stop) {
+            command("stop\n");
+            poll_after(100);
+        }
+        worker_status(0, CLIP_DJI, 0, "error:recorder lost");
+        worker_exits(1);
+        poll_after(300);
+        CHECK(spawned(2, "--djirec-stop") && !fs_exists("avc.status"));
+    }
     /* the same when it could not be started */
     reset();
     start_dji();
@@ -1033,7 +1462,7 @@ static void test_dji_user_stop_wins_at_every_step(void) {
         worker_exits(code);
         poll_after(300);
         CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), code ? "Recording failed: recorder lost" : "Recording stopped"));
-        CHECK(dvr_notice_bad == !!code);
+        CHECK(dvr_notice_bad == !!code && status_says(code ? "error:recorder lost" : "stopped"));
     }
     /* the worker is killed after the stop: DJI's recording is still ended, and nothing follows */
     reset();
@@ -1114,10 +1543,19 @@ static void test_dji_recorded_nothing(void) {
         worker_status(0, CLIP_DJI, 0, state);
         worker_exits(1);
         poll_after(300);
-        CHECK(!worker && proc.spawns == 1 && !fs_exists("avc.request") && !fs_exists("avc.status"));
+        CHECK(!worker && proc.spawns == 1 && !fs_exists("avc.request") && status_says(state));
         CHECK(!strcmp(notice(), shown) && dvr_notice_bad);
         poll_after(5000);
-        CHECK(proc.spawns == 1 && !dvr_notice_text());
+        CHECK(proc.spawns == 1 && !dvr_notice_text() && status_says(state));
+        /* killed after the stop, with "recording" as its last word: that never stays */
+        reset();
+        start_dji();
+        dji_records(2);
+        command("stop\n");
+        poll_after(100);
+        worker_dies(i % 2 ? SIGKILL : SIGSEGV);
+        poll_after(300);
+        CHECK(!worker && proc.spawns == 1 && !fs_exists("avc.status"));
     }
     /* the worker was lost, and --djirec-stop finds no clip: exit code 2 */
     for (int stop = 0; stop < 2; stop++) {
@@ -1151,7 +1589,7 @@ static void test_dji_no_fallback_without_card_or_session(void) {
     worker_status(0, "", 0, "error:recorder lost");
     worker_exits(1);
     poll_after(300);
-    CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped: no card"));
+    CHECK(!worker && proc.spawns == 1 && !strcmp(notice(), "Recording stopped: no card") && status_says("error:recorder lost"));
     reset();
     start_dji();
     g_stop = 1;
@@ -1399,6 +1837,11 @@ int main(void) {
     int passed = 0;
     CHECK(!strcmp(DVR_DIR, TEST_DVR_DIR) && !strcmp(AVC_STATUS, TEST_DVR_DIR "avc.status"));
     RUN(test_watchdog_rule_and_status_parser);
+    RUN(test_status_texts_that_the_pc_app_reads_too);
+    RUN(test_status_bytes_that_the_pc_app_reads_too);
+    RUN(test_an_unconfirmed_end_leaves_no_recording_behind);
+    RUN(test_saved_is_only_what_the_worker_said_last);
+    RUN(test_status_names_only_files_that_stay);
     RUN(test_mp4_start_record_rollover_stop);
     RUN(test_worker_crash_is_shown_and_nothing_follows);
     RUN(test_worker_failure_causes);

@@ -34,7 +34,16 @@ static struct {
     buffer *in[4], *out[6], *queue[8];
     n3_mp4 movie;
     char path[160];
+    char last_kept[160]; /* the newest closed file of this recording that stays, "" none yet */
+    int close_failed;    /* a file that stays could not be finished: only its last checkpoint plays */
 } enc;
+/* A file is closed. avc.status names enc.path, so it never keeps the name of a file that was removed. */
+static void avc_path_closed(int kept) {
+    if (kept)
+        memcpy(enc.last_kept, enc.path, sizeof enc.path);
+    else
+        memcpy(enc.path, enc.last_kept, sizeof enc.path);
+}
 
 static OMX_ERRORTYPE avc_event(void *h, void *a, OMX_EVENTTYPE e, OMX_U32 cmd, OMX_U32 data, void *d) {
     (void)h;
@@ -382,6 +391,7 @@ static FILE *avc_open(int bench) {
     if (!f) {
         close(fd);
         unlink(enc.path);
+        avc_path_closed(0);
     }
     return f;
 }
@@ -472,21 +482,33 @@ static int avc_close(FILE *f, const struct stat *original) {
         ok = !fsync(fileno(f));
     if (fclose(f))
         ok = 0;
-    if (avc_keep(enc.movie.count))
-        return 1; /* not finalised: its last checkpoint still plays */
+    if (avc_keep(enc.movie.count)) {
+        if (!ok) { /* not finalised: its last checkpoint still plays, but nobody may call that saved */
+            fprintf(stderr, "AVC could not finish %s\n", enc.path);
+            enc.close_failed = 1;
+        }
+        avc_path_closed(1);
+        return 1;
+    }
     struct stat current;
     if (!lstat(enc.path, &current) && current.st_dev == original->st_dev &&
-        current.st_ino == original->st_ino)
+        current.st_ino == original->st_ino) {
+        fprintf(stderr, "AVC removing empty %s\n", enc.path);
         unlink(enc.path);
-    return ok;
+    }
+    avc_path_closed(0);
+    return 0;
 }
 static FILE *avc_start_file(int internal, struct stat *original, int next) {
     FILE *f = avc_open(internal);
     if (!f)
         return NULL;
     if (fstat(fileno(f), original) || (next ? mp4_next(&enc.movie, f) : mp4_begin(&enc.movie, f))) {
+        const int why = errno; /* avc_run names the cause after it */
         fclose(f);
         unlink(enc.path);
+        avc_path_closed(0);
+        errno = why;
         return NULL;
     }
     return f;
@@ -756,11 +778,11 @@ static int avc_run(int synth, int wide) {
         failed = 1, why = wr.why;
     if (wr.full && !failed)
         why = "error:storage full";
+    if (enc.close_failed && strncmp(why, "error", 5))
+        why = "error:write";
     fprintf(stderr, "AVC wall_us=%llu cpu_us=%llu\n", (unsigned long long)(now_us() - start), (unsigned long long)avc_cpu_us());
-    const int kept = wr.kept;
+    const int kept = wr.kept || enc.last_kept[0]; /* the last file may be empty and gone, with a good one before it */
     const char *state = !strncmp(why, "error", 5) ? why : kept ? "saved" : "stopped";
-    if (!synth)
-        avc_status(0, state);
     fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u full=%u half=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
             "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, cap.raws.lost_full, cap.raws.halved, bitrate, wr.ring.peak,
             avc_segment + 1, kept, state, enc.error);
@@ -775,6 +797,9 @@ static int avc_run(int synth, int wide) {
             deinit();
         }
     }
+    /* The very last thing: a worker that hangs or crashes while it lets go of the encoder has not said "saved" yet. */
+    if (!synth)
+        avc_status(0, state);
     return failed ? 1 : 0;
 }
 

@@ -182,6 +182,11 @@ def test_worst_case_moov_fits_a_slot(clips: Path) -> None:
 
 DVR_SCENARIOS = (
     "test_watchdog_rule_and_status_parser",
+    "test_status_texts_that_the_pc_app_reads_too",
+    "test_status_bytes_that_the_pc_app_reads_too",
+    "test_an_unconfirmed_end_leaves_no_recording_behind",
+    "test_saved_is_only_what_the_worker_said_last",
+    "test_status_names_only_files_that_stay",
     "test_mp4_start_record_rollover_stop",
     "test_worker_crash_is_shown_and_nothing_follows",
     "test_worker_failure_causes",
@@ -221,7 +226,7 @@ def test_dvr_state_machine_runs_on_host(tmp_path: Path) -> None:
     subprocess.run([compiler, "-O2", *extra, "-I", str(SDR / "test_shim"),
                     "-I", str(ROOT / "device" / "pc-display" / "include"),
                     str(SDR / "test_n3_dvr.c"), "-lm", "-o", str(exe)], check=True, timeout=120)
-    run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
     assert re.findall(r"^PASS (\w+)$", run.stdout, re.M) == list(DVR_SCENARIOS)
     assert f"n3_dvr: {len(DVR_SCENARIOS)} scenarios passed" in run.stdout

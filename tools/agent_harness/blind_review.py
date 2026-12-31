@@ -86,8 +86,9 @@ def _default_reviewer_cmd() -> list[str]:
 
 
 def parse_verdict(output: str) -> tuple[str, list[str], str]:
+    """PASS, FAIL, or NONE: the reviewer gave no verdict. NONE blocks a commit like FAIL, but is nobody's strike."""
     verdict_matches = re.findall(r"(?im)^VERDICT:\s*(PASS|FAIL)\s*$", output)
-    verdict = verdict_matches[-1].upper() if verdict_matches else "FAIL"
+    verdict = verdict_matches[-1].upper() if verdict_matches else "NONE"
 
     files_matches = re.findall(r"(?im)^FAILING_FILES:\s*(.*)$", output)
     failing_files: list[str] = []
@@ -101,7 +102,8 @@ def parse_verdict(output: str) -> tuple[str, list[str], str]:
 
     summary_matches = re.findall(r"(?im)^SUMMARY:\s*(.+)$", output)
     summary = summary_matches[-1].strip() if summary_matches else (
-        "Passed blind adversarial review." if verdict == "PASS" else "Failed blind adversarial review (no explicit PASS verdict)."
+        {"PASS": "Passed blind adversarial review.", "FAIL": "Failed blind adversarial review."}.get(
+            verdict, "The reviewer gave no VERDICT line; run the review again.")
     )
     return verdict, sorted(set(failing_files)), summary
 
@@ -172,6 +174,7 @@ def run_blind_review(
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env={**os.environ, harness.REVIEWER_ENV: "1"},
         check=False,
     )
     output = (proc.stdout or "").strip()
@@ -181,13 +184,13 @@ def run_blind_review(
 
     verdict, failing_files, summary = parse_verdict(output)
     if proc.returncode != 0:
-        verdict = "FAIL"
+        verdict = "NONE"
         summary = f"Reviewer exited with code {proc.returncode}: {summary}"
 
     # Verify diff did not mutate during review
     post_sha = harness.compute_diff_sha(repo_root)
     if post_sha != diff_sha:
-        verdict = "FAIL"
+        verdict = "NONE"
         summary = "Working tree changed during blind review; re-run required."
 
     # Persist human-readable report
@@ -223,7 +226,7 @@ def run_blind_review(
     vpath = harness.verdict_path(repo_root, br)
     vpath.write_text(json.dumps(verdict_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    return (0 if verdict == "PASS" else 2, verdict_obj)
+    return ({"PASS": 0, "FAIL": 2}.get(verdict, 3), verdict_obj)
 
 
 def main(argv: list[str] | None = None) -> int:

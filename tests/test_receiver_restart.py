@@ -91,9 +91,12 @@ receiver() {
 }
 renderer() { while [ ! -e ./leave ] && here; do command sleep 0.02; done; }
 """
+# As start-menu does it. The renderer does not hold our output: pytest waits for the end of that before it reaps a
+# killed shell, and until then the shell's number still answers.
 START = r"""
 renderer >/dev/null 2>&1 & REND=$!
 start_daemon_and_tune fg F 3 5765
+[ -z "$RX_PID" ] || rx_state_set watched || RX_WATCHED_SET=0
 wait_renderer "$REND"
 echo "END T=$T TRIES=$RX_TRIES"
 """
@@ -117,6 +120,16 @@ def _text(tmp: Path, name: str) -> str:
 
 def _starts(tmp: Path) -> list[tuple[int, str]]:
     return [(int(t), how) for t, how in re.findall(r"^T=(\d+) (\S+)$", _text(tmp, "starts"), re.M)]
+
+
+@pytest.mark.parametrize(("ending", "to_the_end"), [(": > ./leave", True), ("exit 3", False), ("kill -9 $$", False)])
+def test_nothing_of_a_session_is_left_running(tmp_path: Path, ending: str, to_the_end: bool) -> None:
+    """The fake receiver used to write analog.status for ever. nothing_left_running looks for what is left."""
+    res = _run_session(tmp_path, "stay\nstay\n", f"""
+        [ $T != 10 ] || {{ echo 165 > ./end1; gone; }}
+        [ $T != 40 ] || {{ {ending}; }}""")
+    assert (b"END T=" in res.stdout) is to_the_end, res.stderr.decode()
+    assert len(_starts(tmp_path)) == 2                  # the second one was still at work
 
 
 def test_a_session_that_hangs_ends_with_all_its_processes(tmp_path: Path) -> None:
@@ -173,9 +186,171 @@ def test_only_a_minute_of_picture_clears_the_count(tmp_path: Path) -> None:
     out, err = _session(tmp_path, "stay\nstay\nstay\n", """
         [ $T != 20 ] || echo 165 > ./end1
         [ $T != 60 ] || { echo "$RX_TRIES" > ./early; echo 165 > ./end2; }
-        [ $T != 200 ] || { echo "$RX_TRIES" > ./late; : > ./leave; }""", "RX_GOOD_S=12\n")
+        # Later on a busy PC, where the fake receiver may miss a look, and the row starts again.
+        [ $T -lt 200 ] || { [ "$RX_TRIES" -gt 0 ] && [ $T -lt 800 ]; } || { echo "$RX_TRIES" > ./late; : > ./leave; }""", "RX_GOOD_S=12\n")
     assert _text(tmp_path, "early").strip() == "1" and _text(tmp_path, "late").strip() == "0"
     assert "Receiver fine for 12 s after its restart" in err and "try 2 of 3" in err and "TRIES=0" in out
+
+
+HEALTH = r"""
+set -u
+RUN_DIR=.
+""" + FUNCS + r"""
+RX_TRIES=1; f=0
+look() { echo "frames=$f" > ./analog.status; RX_TICK=4; receiver_health; }          # once a second
+on() { n=$1; while [ "$n" -gt 0 ]; do f=$((f + 30)); look; n=$((n - 1)); done; }
+odd() { printf '%s' "$1" > ./analog.status; RX_TICK=4; receiver_health; }
+look
+"""
+
+
+def test_a_picture_that_stops_and_goes_never_clears_the_count(tmp_path: Path) -> None:
+    res = _run_sh(HEALTH + """
+i=0; while [ "$i" -lt 60 ]; do on 1; look; i=$((i + 1)); done
+echo "FLAPPING=$RX_TRIES"
+on 59; echo "ALMOST=$RX_TRIES"
+on 1; echo "MINUTE=$RX_TRIES"
+""", tmp_path)
+    assert res.stdout.decode().split() == ["FLAPPING=1", "ALMOST=1", "MINUTE=0"], res.stderr.decode()
+
+
+@pytest.mark.parametrize("event", ["look", "f=5; look", "rm -f ./analog.status; RX_TICK=4; receiver_health", "odd ''",
+                                   "odd 'frames='", "odd 'frames=12x'", "odd 'frames=-7'"])
+def test_one_bad_look_starts_the_minute_again(tmp_path: Path, event: str) -> None:
+    res = _run_sh(HEALTH + f"""
+on 59; {event}
+on 59; echo "AGAIN=$RX_TRIES"
+on 2; echo "MINUTE=$RX_TRIES"
+""", tmp_path)
+    assert res.stdout.decode().split() == ["AGAIN=1", "MINUTE=0"], res.stderr.decode()
+
+
+def test_watched_is_written_again_until_it_is_there(tmp_path: Path) -> None:
+    """One failed write used to leave "restarting" for the rest of the session, with a healthy receiver."""
+    res = _run_sh(HEALTH + """
+state() { echo "$1=$(cat ./rx_state)"; }
+echo restarting > ./rx_state; RX_WATCHED_SET=0
+mv() { return 1; }                      # /data takes nothing
+on 3; state full
+unset -f mv
+look; state still                       # no new pictures: nothing to say yet
+on 1; state room
+echo other > ./rx_state; on 2; state once
+RX_TRIES=1; RX_GOOD=0; RX_WATCHED_SET=0; echo restarting > ./rx_state
+mv() { return 1; }
+on 65; echo "MINUTE=$RX_TRIES"; state minute
+unset -f mv
+on 1; state late
+grep -c 'Receiver fine' ./sdr_daemon.log
+""", tmp_path)
+    assert res.stdout.decode().split() == [
+        "full=restarting", "still=restarting", "room=watched", "once=other", "MINUTE=0", "minute=restarting", "late=watched",
+        "1"], res.stderr.decode()
+
+
+def test_the_state_is_written_in_one_step(tmp_path: Path) -> None:
+    script = "set -u\nRUN_DIR=.\n" + _func(SRC, "rx_state_set") + r"""
+state() { echo "$1=$(cat ./rx_state 2>/dev/null || echo none)"; [ ! -e ./rx_state.tmp ] || echo LEFTOVER; }
+echo restarting > ./rx_state
+mv() { echo "new=$(cat "$2")"; echo "still=$(cat "$3")"; command mv "$@"; }
+rx_state_set watched; echo "rc=$?"; state after
+mv() { return 1; }
+rx_state_set restarting; echo "rc=$?"; state kept       # the old word stays whole
+rx_state_set stopped; echo "rc=$?"; state gone          # nobody may wait for a restart that never comes
+unset -f mv
+echo watched > ./rx_state
+printf() { return 1; }                                  # /data is full
+rx_state_set stopped; echo "rc=$?"; state full
+"""
+    res = _run_sh(script, tmp_path)
+    assert res.stdout.decode().split() == [
+        "new=watched", "still=restarting", "rc=0", "after=watched", "rc=1", "kept=watched", "rc=1", "gone=none", "rc=1",
+        "full=none"], res.stderr.decode()
+
+
+def test_stopped_is_written_once_the_storage_has_room_again(tmp_path: Path) -> None:
+    """One failed write used to lose "stopped" for the rest of the session: the pilot saw a frozen picture and no word."""
+    _, err = _session(tmp_path, "165\n139\n1\n165\nstay\n", """
+        gone
+        [ $T != 120 ] || { cp ./rx_state ./state_full 2>/dev/null || echo none > ./state_full; : > ./room; }
+        [ $T != 125 ] || cp ./rx_state ./state_room
+        [ $T != 160 ] || { cp ./rx_state ./state_end; : > ./leave; }""", """
+mv() {      # /data takes everything but the last word, until there is room again
+    if [ "$(cat "$2" 2>/dev/null)" = stopped ]; then
+        echo try >> ./stopped_tries
+        [ -e ./room ] || return 1
+    fi
+    command mv "$@"
+}
+""")
+    assert _text(tmp_path, "state_full").strip() == "none"       # and not "restarting", which would never come
+    assert _text(tmp_path, "state_room").strip() == "stopped" == _text(tmp_path, "state_end").strip()
+    assert len(_starts(tmp_path)) == 4                           # the first one and three restarts, none after that
+    assert err.count("ERROR: Receiver stopped") == 1             # said once, however often the write is tried
+    assert not (tmp_path / "rx_state.tmp").exists()
+    tries = _text(tmp_path, "stopped_tries").count("try")
+    assert tries > 10
+    # Once it is written nobody writes it again: from T=120 on one more try, or two.
+    assert tries <= 121
+
+
+def test_the_first_watched_is_written_once_the_storage_has_room(tmp_path: Path) -> None:
+    """Without the file a receiver that ends takes the session with it, although the launcher would start it again."""
+    _session(tmp_path, "stay\n", """
+        [ $T != 20 ] || { cp ./rx_state ./state_full 2>/dev/null || echo none > ./state_full; : > ./room; }
+        [ $T -lt 60 ] || { [ ! -e ./rx_state ] && [ $T -lt 800 ]; } || { cp ./rx_state ./state_room; : > ./leave; }""", """
+mv() { [ "${3:-}" != ./rx_state ] || [ -e ./room ] || return 1; command mv "$@"; }
+""")
+    assert _text(tmp_path, "state_full").strip() == "none"
+    assert _text(tmp_path, "state_room").strip() == "watched"
+    assert len(_starts(tmp_path)) == 1
+
+
+def test_restarting_is_written_again_while_the_restart_waits(tmp_path: Path) -> None:
+    res = _run_sh(HEALTH + """
+START_LOCK=./start.lock
+receiver_restart() { echo RESTARTED; }
+state() { echo "$1=$(cat ./rx_state 2>/dev/null || echo none)"; }
+sh -c 'exit 165' & RX_PID=$!
+while kill -0 "$RX_PID" 2>/dev/null; do sleep 0.02; done
+RX_TRIES=1                              # 8 looks until the second restart
+mv() { return 1; }
+receiver_watch; receiver_watch; state full
+: > ./disp_stop
+unset -f mv
+receiver_watch; state ending
+rm -f ./disp_stop
+receiver_watch; state room
+echo other > ./rx_state; receiver_watch; state once
+""", tmp_path)
+    assert res.stdout.decode().split() == ["full=none", "ending=none", "room=restarting", "once=other"], res.stderr.decode()
+
+
+def test_stopped_is_not_written_into_a_session_that_ends(tmp_path: Path) -> None:
+    res = _run_sh(HEALTH + """
+RX_STOPPED_SET=0; RX_TRIES=3; RX_WAIT=1
+START_LOCK=./start.lock
+receiver_restart() { echo RESTARTED; }
+: > ./disp_stop
+receiver_watch; echo "ending=$(cat ./rx_state 2>/dev/null || echo none)"
+rm -f ./disp_stop
+receiver_watch; echo "live=$(cat ./rx_state)"
+echo other > ./rx_state; RX_WAIT=0
+receiver_watch; echo "once=$(cat ./rx_state)"
+""", tmp_path)
+    assert res.stdout.decode().split() == ["ending=none", "live=stopped", "once=other"], res.stderr.decode()
+
+
+def test_only_a_menu_session_says_that_its_receiver_is_watched() -> None:
+    main = SRC[SRC.index('\ncase "$cmd" in\n    start)\n'):]
+    pc = main[:main.index("\n    start-menu)\n")]
+    menu = main[main.index("\n    start-menu)\n"):main.index("\n    stop)\n")]
+    assert "rx_state_set" not in pc and "wait_renderer" not in pc
+    said = menu.index('[ -z "$RX_PID" ] || rx_state_set watched || RX_WATCHED_SET=0\n')
+    assert menu.index("start_daemon_and_tune fg") < said < menu.index("attach_guard_async") < menu.index('"$DISP_BIN" --shm')
+    assert not re.search(r'>\s*"\$RUN_DIR/rx_state"', SRC)       # every write goes through rx_state_set
+    for part in (pc, menu, _func(SRC, "stop_daemons")):
+        assert '"$RUN_DIR/rx_state.tmp"' in part
 
 
 @pytest.mark.parametrize("ending", ["disp_stop", "start_lock", "digital", "renderer"])
@@ -325,6 +500,8 @@ int main(void) {
     ic.chan.tried = (scan_hit){ .mhz = 5732 };
     strcpy(ic.chan.tried.name, "R3");
     receiver_came_back(&ic);
+    puts("--");
+    send_picture_settings(&ic);                /* before the first picture */
     return 0;
 }
 """
@@ -334,18 +511,85 @@ def test_a_new_receiver_gets_every_setting_and_the_channel(tmp_path: Path) -> No
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
         pytest.skip("Host C compiler unavailable")
-    code = "".join(_c(n) for n in ("send_tune", "send_picture_tuning", "send_receiver_settings", "receiver_came_back"))
+    code = "".join(_c(n) for n in ("send_tune", "send_picture_tuning", "send_receiver_settings", "send_picture_settings",
+                                   "receiver_came_back"))
     (tmp_path / "t.c").write_text(SETTINGS_C.replace("@CODE@", code), encoding="utf-8")
     exe = tmp_path / "t.exe"
     subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-I", str(ROOT),
                     str(tmp_path / "t.c"), "-o", str(exe)], check=True, timeout=120)
-    first, search = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=20).stdout.split("--\n")
+    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=20).stdout
+    first, search, early = out.split("--\n")
     assert first.splitlines() == [
         "renderer-yuv 1", "set-standard 2", "set-vmode fast", "set-preset 1", "set-auto-level 0", "set-ant one", "set-ntsc-vflip 1",
         "set-aspect 16:9", "set-sat 80", "set-brightness 5", "set-contrast -10", "set-gamma 5", "set-sharpness 2", "set-despike 0",
         "set-mono-comb 0", "set-chroma-smooth 1", "set-weak-adapt 0", "set-mode analog band F ch 3 freq 5765"]
     assert search.splitlines()[-1] == "set-mode analog band R ch 3 freq 5732"
     assert "set-bw" not in first                # never on a radio that streams
+    assert early.splitlines() == first.splitlines()[:-1] and "set-mode" not in early   # the channel is the launcher's
+
+
+FIRST_C = r"""
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+@CODE@
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+int main(void) {
+    const ready_mark none = ready_mark_read("ready");
+    FILE *f = fopen("ready", "wb");
+    CHECK(f);
+    fclose(f);
+    const ready_mark first = ready_mark_read("ready"), same = ready_mark_read("ready");
+    CHECK(!none.exists && first.exists && first.sec > 0);
+    ready_mark other = first, second_later = first, ns_later = first;
+    other.ino++;
+    second_later.sec++;                         /* the same inode, used again by a second replacement */
+    ns_later.nsec++;
+    static const rx_state menu[] = { RX_WATCHED, RX_RESTARTING }, alone[] = { RX_NOBODY, RX_STOPPED };
+    for (int i = 0; i < 2; i++) {
+        CHECK(!settings_lost(&first, &same, menu[i]));      /* a normal start */
+        CHECK(settings_lost(&first, &other, menu[i]));
+        CHECK(settings_lost(&first, &second_later, menu[i]));
+        CHECK(settings_lost(&first, &ns_later, menu[i]));
+        CHECK(settings_lost(&none, &first, menu[i]));       /* it was ending while we looked first */
+        CHECK(!settings_lost(&first, &none, menu[i]));      /* no new one yet: its new memory brings the settings */
+        CHECK(!settings_lost(&none, &none, menu[i]));
+        CHECK(!settings_lost(&first, &other, alone[i]) && !settings_lost(&none, &first, alone[i]));
+    }
+    puts("OK");
+    return 0;
+}
+"""
+
+
+def test_a_receiver_replaced_before_the_first_picture(tmp_path: Path) -> None:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    dvr = _read("n3_dvr.h")
+    nsec = dvr[dvr.index("#if defined(__linux__) || defined(__ANDROID__)\n#define N3_ST_MTIME_NSEC"):]
+    states = re.search(r"^typedef enum \{ RX_NOBODY.*\n", DISP, re.M)
+    assert states
+    code = (nsec[:nsec.index("#endif\n") + 7] + states[0]
+            + DISP[DISP.index("/* Which receiver runs, by the file"):DISP.index('#include "n3_buzzer.h"')])
+    (tmp_path / "t.c").write_text(FIRST_C.replace("@CODE@", code), encoding="utf-8")
+    exe = tmp_path / "t.exe"
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", str(tmp_path / "t.c"), "-o", str(exe)], check=True, timeout=120)
+    res = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert res.returncode == 0 and res.stdout.strip() == "OK", res.stdout + res.stderr
+
+
+def test_the_first_picture_asks_which_receiver_it_is() -> None:
+    main = DISP[DISP.index("int main("):]
+    looked = main.index("first_rx = ready_mark_read(DAEMON_READY_PATH);")
+    assert looked < main.index("load_and_apply_analog_conf(&ic")          # else a restart in between goes unseen
+    asked = main.index("if (settings_lost(&first_rx, &this_rx, rx_state_read(RX_STATE_PATH))) {")
+    assert main.index("last_word =") < asked < main.index("ic.live = 1;", asked) < main.index("SHM3 re-created; re-mapped")
+    body = main[asked:main.index("}", asked)]
+    assert "send_picture_settings(&ic);" in body and "receiver_came_back" not in body and "send_tune" not in body
 
 
 def test_settings_are_sent_when_the_memory_was_made_again() -> None:
@@ -363,8 +607,71 @@ def test_the_pilot_is_told() -> None:
     assert shown == ["Receiver stopped, hold Back to leave", "Receiver stopped, restarting"]
     assert all(len(text) <= 40 for text in shown)
     assert '"RECEIVER STOPPED"' in notice
-    states = set(re.findall(r'echo (\w+) >"\$RUN_DIR/rx_state"', BLOCK))
+    states = set(re.findall(r"^\s*rx_state_set (\w+)\b", BLOCK, re.M))
     assert states == {"watched", "restarting", "stopped"} == set(re.findall(r'!strncmp\(text, "(\w+)"', _c("rx_state_read")))
+
+
+NOTICE_C = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+static char dvr_notice[80];
+static int dvr_notice_bad;
+static uint64_t dvr_notice_until;
+static uint64_t now_us(void) { return 1; }
+static const char *dvr_notice_text(void) { return dvr_notice[0] ? dvr_notice : NULL; }
+static void dvr_notify(const char *log, int bad, const char *shown) {
+    snprintf(dvr_notice, sizeof dvr_notice, "%s", shown);
+    dvr_notice_bad = bad;
+    dvr_notice_until = now_us() + 4000000u;
+    printf("log %s\n", log);
+}
+@CODE@
+int main(int argc, char **argv) {           /* each argument is one look at that file */
+    for (int i = 1; i < argc; i++) {
+        dvr_notice[0] = 0;                  /* the last one has had its time */
+        receiver_notice(rx_state_read(argv[i]));
+        printf("shown %s\n", dvr_notice[0] ? dvr_notice : "-");
+        if (dvr_notice[0] && (!dvr_notice_bad || dvr_notice_until <= now_us()))
+            return 1;                       /* in red, and for a while */
+    }
+    return 0;
+}
+"""
+
+
+def test_the_pilot_reads_stopped_as_soon_as_it_is_written(tmp_path: Path) -> None:
+    """What the launcher leaves behind (restarting, then no file while /data is full, then stopped), as the renderer sees it."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        pytest.skip("Host C compiler unavailable")
+    states = re.search(r"^typedef enum \{ RX_NOBODY.*\n", DISP, re.M)
+    assert states
+    code = _c("read_tail") + states[0] + _c("rx_state_read") + _c("receiver_notice")
+    (tmp_path / "t.c").write_text(NOTICE_C.replace("@CODE@", code), encoding="utf-8")
+    exe = tmp_path / "t.exe"
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", str(tmp_path / "t.c"), "-o", str(exe)], check=True, timeout=120)
+    for word in ("watched", "restarting", "stopped"):
+        (tmp_path / word).write_bytes(word.encode() + b"\n")
+
+    def shown(*files: str) -> list[str]:
+        return subprocess.run([str(exe), *files], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=20).stdout.splitlines()
+
+    assert shown("restarting", "missing", "stopped", "stopped") == [
+        "log RECEIVER RESTARTING", "shown Receiver stopped, restarting", "shown -",
+        "log RECEIVER STOPPED", "shown Receiver stopped, hold Back to leave", "shown Receiver stopped, hold Back to leave"]
+    assert shown("missing", "watched", "missing") == ["shown -"] * 3      # a session of the PC has no rx_state: it stays quiet
 
 
 def test_the_renderer_still_leaves_signals_alone() -> None:

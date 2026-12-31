@@ -202,31 +202,119 @@ static void dji_ended(input_ctl_t *ic, int no_clip) {
     } else
         dji_fall_back(ic, no_clip ? "" : NULL);
 }
-/* state= and segment= of the worker's avc.status; small file on /data. */
+/* UTF-8 by RFC 3629, exactly what Python's strict decoder takes: no character in more bytes than it needs, no surrogate,
+ * nothing above U+10FFFF, none that is cut off. */
+static int avc_valid_utf8(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const uint8_t c = s[i++];
+        if (c < 0x80)
+            continue;
+        const size_t more = c >= 0xc2 && c <= 0xdf ? 1 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xf0 && c <= 0xf4 ? 3 : 0;
+        const uint8_t least = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80; /* of the second byte */
+        const uint8_t most = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        if (!more || n - i < more || s[i] < least || s[i] > most)
+            return 0;
+        for (size_t k = 1; k < more; k++)
+            if ((s[i + k] & 0xc0) != 0x80)
+                return 0;
+        i += more;
+    }
+    return 1;
+}
+/* UTF-8 and ASCII controls have already been checked. Skip the Unicode whitespace that
+ * Python strips in _clip_name(), so a long blank prefix cannot fill the whole notice. */
+static const char *avc_clip_start(const char *base) {
+    const uint8_t *s = (const uint8_t *)base;
+    while (*s) {
+        const uint8_t *start = s;
+        uint32_t c = *s++;
+        if (c >= 0x80) {
+            c &= c < 0xe0 ? 31u : c < 0xf0 ? 15u : 7u;
+            while ((*s & 0xc0) == 0x80)
+                c = (c << 6) | (*s++ & 63u);
+        }
+        if (!(c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+              c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000))
+            return (const char *)start;
+    }
+    return (const char *)s;
+}
+static void avc_clip_notice(char *file, size_t cap, const char *base) {
+    if (!cap)
+        return;
+    const char *name = avc_clip_start(base);
+    size_t n = strlen(name);
+    if (!strcmp(base, ".") || !strcmp(base, ".."))
+        n = 0;
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((uint8_t)name[n] & 0xc0) == 0x80)
+            n--;
+    }
+    memcpy(file, name, n);
+    file[n] = 0;
+}
+/* The worker's avc.status; small file on /data. 0: there is none, or it is not exactly what avc_status_put writes (cut
+ * off, too long, a line twice, one that nobody knows, a control character, no UTF-8), and nothing is changed. file: ""
+ * if it cannot be the name of a clip. The PC app goes by the same rules (_parse_avc_status in analog.py); the texts of
+ * test_n3_dvr.c are given to both. */
 static int avc_status_read(int *active, char *state, size_t cap, unsigned *segment, char *file, size_t fcap) {
+    enum { ST_ACTIVE, ST_FRAMES, ST_FILE, ST_SEGMENT, ST_STATE, ST_KEYS };
+    static const char *const keys[ST_KEYS] = {"recording=", "dvr_frames=", "dvr_file=", "segment=", "state="};
+    const char *value[ST_KEYS] = {NULL};
     char buf[512];
     int fd = open(AVC_STATUS, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return 0;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
-    if (n <= 0)
+    if (n <= 0 || n == (ssize_t)sizeof buf - 1 || buf[n - 1] != '\n' || !avc_valid_utf8((const uint8_t *)buf, (size_t)n))
         return 0;
+    for (ssize_t i = 0; i < n; i++) /* also NUL and CR */
+        if (((uint8_t)buf[i] < 0x20 && buf[i] != '\n') || buf[i] == 0x7f)
+            return 0;
     buf[n] = 0;
-    *active = !strncmp(buf, "recording=1", 11);
-    const char *p = strstr(buf, "state="), *g = strstr(buf, "segment="), *d = strstr(buf, "dvr_file=");
-    if (p)
-        snprintf(state, cap, "%.*s", (int)strcspn(p + 6, "\n"), p + 6);
-    if (g)
-        *segment = (unsigned)atoi(g + 8);
-    if (d) {
-        const char *base = d + 9, *end = base + strcspn(base, "\n");
-        for (const char *q = base; q < end; q++)
-            if (*q == '/')
-                base = q + 1;
-        snprintf(file, fcap, "%.*s", (int)(end - base), base);
+    for (char *line = buf, *end; *line; line = end + 1) {
+        int k = 0;
+        end = strchr(line, '\n'); /* there is one: it is the last character */
+        *end = 0;
+        while (k < ST_KEYS && strncmp(line, keys[k], strlen(keys[k])))
+            k++;
+        if (k == ST_KEYS || value[k])
+            return 0;
+        value[k] = line + strlen(keys[k]);
+    }
+    if (!value[ST_ACTIVE] || !value[ST_STATE] || !*value[ST_STATE])
+        return 0;
+    const int on = !strcmp(value[ST_ACTIVE], "1");
+    if (!on && strcmp(value[ST_ACTIVE], "0"))
+        return 0;
+    for (int k = ST_FRAMES; k <= ST_SEGMENT; k += ST_SEGMENT - ST_FRAMES) /* the two numbers */
+        if (value[k] && (!*value[k] || value[k][strspn(value[k], "0123456789")]))
+            return 0;
+    *active = on;
+    snprintf(state, cap, "%s", value[ST_STATE]);
+    if (value[ST_SEGMENT])
+        *segment = (unsigned)strtoul(value[ST_SEGMENT], NULL, 10);
+    if (value[ST_FILE]) {
+        const char *slash = strrchr(value[ST_FILE], '/'), *base = slash ? slash + 1 : value[ST_FILE];
+        avc_clip_notice(file, fcap, base);
     }
     return 1;
+}
+/* The worker is gone and its last word is missing or makes no sense. What it left may still say recording=1, and the PC
+ * app would show a running recording for good. If this cannot be written either (/data is full), no file at all is
+ * the right answer. */
+static void avc_status_mark_unconfirmed(void) {
+    static const char text[] = "recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=unconfirmed\n";
+    const int fd = open(AVC_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int ok = fd >= 0 && write(fd, text, sizeof text - 1) == (ssize_t)sizeof text - 1;
+    if (fd >= 0 && close(fd))
+        ok = 0;
+    if (ok && !rename(AVC_STATUS ".tmp", AVC_STATUS))
+        return;
+    unlink(AVC_STATUS ".tmp");
+    unlink(AVC_STATUS);
 }
 /* Continuous watchdog: the worker rewrites avc.status at least once a second,
  * capture gap or not. 8 s without a first status or 6 s without a fresh one
@@ -313,19 +401,24 @@ static void dvr_poll(input_ctl_t *ic) {
         unsigned segment = 0;
         int active = 0;
         if (waitpid(worker, &status, WNOHANG) == worker) {
-            avc_status_read(&active, state, sizeof state, &segment, file, sizeof file);
+            const int known = avc_status_read(&active, state, sizeof state, &segment, file, sizeof file);
             worker = 0;
             unlink(AVC_REQUEST);
             char msg[64], shown[80];
             const char *cause = !strncmp(state, "error:", 6) ? state + 6 : NULL;
             const int failed = !WIFEXITED(status) || WEXITSTATUS(status);
+            /* It ended with a reason of its own. That stays on disk: the PC app reads it a little later than we do.
+             * Anything else a failed worker leaves is stale. A recorder that follows removes it (record_start). */
+            const int told = known && !active && cause && !term_sent;
             if (svc.tool == TOOL_DJI_END) {
                 dji_ended(ic, WIFEXITED(status) && WEXITSTATUS(status) == 2);
             } else if (svc.tool == TOOL_DJI && (failed || (term_sent && !user_stop))) { /* it obeys our SIGTERM with 0 */
-                unlink(AVC_STATUS);
+                if (!told || !access(DJIREC_ACTIVE, F_OK)) /* DJI may still record: --djirec-stop has the last word */
+                    unlink(AVC_STATUS);
                 dji_failed(ic, cause);
             } else if (failed) {
-                unlink(AVC_STATUS);
+                if (!told)
+                    unlink(AVC_STATUS);
                 int locked = cause && !strcmp(cause, "no access");
                 /* A killed worker leaves state=recording behind; only an error names a cause. */
                 const char *why = term_sent ? "STALLED" : !strncmp(state, "error:", 6) ? state : "STOPPED";
@@ -337,17 +430,22 @@ static void dvr_poll(input_ctl_t *ic) {
                          !term_sent && cause ? cause : "");
                 dvr_notify(msg, 1, locked ? "Restart the goggles to record" : shown);
             } else if (cause) {
+                if (active) /* it names the reason, but still says that it records: it does not */
+                    unlink(AVC_STATUS);
                 snprintf(msg, sizeof msg, "REC STOPPED: %s", cause);
                 for (char *c = msg; *c; c++)
                     *c = (char)toupper((unsigned char)*c);
                 snprintf(shown, sizeof shown, "Recording stopped: %s", cause);
                 dvr_notify(msg, 1, shown);
-            } else if (!file[0]) { /* stopped before the first picture */
-                dvr_notify("REC STOPPED", 0, "Recording stopped");
-            } else {
+            } else if (known && !active && !strcmp(state, "saved") && file[0]) { /* the only way to "Saved" */
                 snprintf(msg, sizeof msg, "REC SAVED %s", file);
                 snprintf(shown, sizeof shown, "Saved %s", file);
                 dvr_notify(msg, 0, shown);
+            } else if (known && !active && !strcmp(state, "stopped")) { /* stopped before the first picture */
+                dvr_notify("REC STOPPED", 0, "Recording stopped");
+            } else { /* its last word never came: /data is full, or the file is damaged. The clip may well be there */
+                avc_status_mark_unconfirmed();
+                dvr_notify("REC UNCONFIRMED", 1, "Recording stopped. Save unconfirmed.");
             }
         } else if (svc.tool != TOOL_DJI_END && now_us() >= watchdog_at) { /* --djirec-stop has its own alarm */
             uint64_t now = now_us();
