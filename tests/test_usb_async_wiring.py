@@ -445,9 +445,18 @@ def test_wiring() -> None:
     assert main.index("n3_ua_options(argc, argv,") < main.index("for (int i = 1; i < argc; i++)") < main.index("if (ua_left)")
     assert main.index("if (ua_left)") < main.index("ensure_analog_rf(") < main.index("probe_hook_live(&fd)")
     assert "usb_async_config_init(&g_usb_async_cfg);" in main and "g_usb_async_cfg.enabled = " not in DAEMON
-    # nothing on the goggles turns it on
+    # on the goggles only the launcher turns it on, in the one function that looks for the file exp_usb_async first
+    # (its behaviour: test_usb_async_flag.py)
     for script in ANALOG.glob("*.sh"):
-        assert "usb-async" not in script.read_text(encoding="utf-8"), script.name
+        text = script.read_text(encoding="utf-8")
+        if script.name == "n3_analog_launcher.sh":
+            at = text.index("\nusb_async_args() {\n")
+            args = text[at:text.index("\n}\n", at)]
+            assert args.index('ua_file="$RUN_DIR/exp_usb_async"') < args.index("return 0") < args.index("--usb-async")
+            code = "\n".join(line for line in text.replace(args, "").splitlines() if not line.lstrip().startswith("#"))
+            assert code.count("usb_async_args") == 1
+            text = code
+        assert "usb-async" not in text, script.name
     # every close of the handle goes through the function that ends the poisoned state, after the close
     close = _body("close_sparrow2_bulk10")
     assert close.index("sys_close(fd);") < close.index("usb_async_reset();")

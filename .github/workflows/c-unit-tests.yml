@@ -47,7 +47,7 @@ jobs:
             pyproject.toml
 
       # Every host C suite (cvbs, gain, scale_yuv, n3_media, ring_snap,
-      # overlay_yuv, video0-rx ...) through the same pytest entry point used
+      # overlay_yuv, video0-rx, v0_pll_follow ...) through the same pytest entry point used
       # locally, here with gcc + ASan/UBSan (N3_TEST_CFLAGS).
       - name: Run native C suites (ASan + UBSan)
         env:
@@ -60,6 +60,8 @@ jobs:
           pytest -v tests/test_usb_async_wiring.py
           # The VIDEO0 receiver's framing loop over real loopback sockets.
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
+          # The VIDEO0 receiver around --pll-follow (v0_pll_follow.h): fake registers, signals in the middle of a write.
+          pytest -v tests/test_pll_follow_wiring.py
           # Threads of the decoder and the renderer (pthreads, futexes, ThreadSanitizer): skipped on Windows.
           pytest -v -rs tests/test_iq_need_cut.py tests/test_tail_workers.py tests/test_log_pipe.py
           # The head tracking reader as a real program (fork, abstract sockets): skipped on Windows.

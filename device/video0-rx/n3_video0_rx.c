@@ -28,11 +28,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "v0_link.h"
+#include "v0_pll_follow.h"
 #include "v0_rx_serve.h"
 
 /* ----------------------------------------------------- DUSS HAL ABI types */
@@ -251,28 +255,290 @@ __attribute__((visibility("default"))) int debug_hub_deinit(void *h) { (void)h; 
 __attribute__((visibility("default"))) int debug_hub_dump_stream_buffer(void *h) { (void)h; return 0; }
 __attribute__((visibility("default"))) int debug_hub_dump_frame_buffer(void *h) { (void)h; return 0; }
 
-static void on_sig(int s)
-{
-    (void)s;
-    g_stop = 1;
-    g_stop_by_signal = 1;
-    if (g_sig_pipe[1] >= 0) {
-        char b = 1;
-        ssize_t r = write(g_sig_pipe[1], &b, 1);
-        (void)r;
-    }
-}
-
-static uint32_t align_up(uint32_t v, uint32_t a)
-{
-    return (v + a - 1u) & ~(a - 1u);
-}
-
 static uint64_t now_us(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+/* ----------------------------- --pll-follow: the LCD follows the PC's 60 Hz
+ *
+ * An experiment, off by default: only --pll-follow or the file V0_PLL_FLAG_PATH
+ * turns it on. The rules are in v0_pll_follow.h; here are the mapping, the 50 ms
+ * thread and the signals. Without it none of this runs, except that on_sig sets
+ * a flag that nobody looks at. */
+
+static struct {
+    int asked;
+    const char *why;            /* refused: one word for the log */
+    int running;                /* the thread is there: only then can anything be written */
+    uint64_t vsync_us;          /* newest VSYNC, written by the display callback */
+    pthread_mutex_t mtx;        /* pf, and every call of pll but v0_pll_close */
+    v0_pll_t pll;               /* all zero is V0_PLL_OFF */
+    v0_pf_t pf;
+    pthread_t thr;
+    volatile uint8_t *regs;     /* the page at V0_PLL_BASE */
+} g_follow = { .mtx = PTHREAD_MUTEX_INITIALIZER };
+
+/* The actions from before catch_fatal_signals(), by signal number. */
+#define LAST_SIG 64
+static struct sigaction g_fatal_old[LAST_SIG + 1];
+static uint8_t g_fatal_ours[LAST_SIG + 1];
+
+static void reg_sync(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+static uint32_t pll_reg_read(void *user, uint32_t off)
+{
+    (void)user;
+    const uint32_t v = *(volatile uint32_t *)(g_follow.regs + off);
+    reg_sync();
+    return v;
+}
+
+static void pll_reg_write_frac(void *user, uint32_t value)
+{
+    (void)user;
+    reg_sync();
+    *(volatile uint32_t *)(g_follow.regs + V0_PLL_OFF_FRAC) = value;
+    reg_sync();
+}
+
+static void nap_1ms(void)
+{
+    const struct timespec ts = { 0, 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+/* Everything that ends a process by default, whoever sends it. */
+static int sig_is_fatal(int s)
+{
+    switch (s) {
+    case SIGINT: case SIGTERM:                                      /* on_sig */
+    case SIGKILL: case SIGSTOP:                                     /* cannot be caught */
+    case SIGTSTP: case SIGTTIN: case SIGTTOU: case SIGCONT:         /* stop and go on */
+    case SIGCHLD: case SIGURG: case SIGWINCH:                       /* no effect */
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* The clock first, then what would have happened without us: the action from
+ * before gets the same signal with its data. A real-time one takes effect at
+ * once, any other one on return, because it is blocked in here. */
+static void on_fatal(int s, siginfo_t *info, void *context)
+{
+    (void)context;
+    const int err = errno;
+    (void)v0_pll_close(&g_follow.pll, nap_1ms);
+    sigaction(s, &g_fatal_old[s], NULL);
+    if (syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), s, info) != 0) raise(s);
+    errno = err;
+}
+
+static void release_fatal_signals(void)
+{
+    for (int s = 1; s <= LAST_SIG; s++) {
+        if (g_fatal_ours[s]) sigaction(s, &g_fatal_old[s], NULL);
+        g_fatal_ours[s] = 0;
+    }
+}
+
+/* 0: all of them, or -1 and none. An ignored one ends nobody, e.g. SIGHUP under
+ * nohup. */
+static int catch_fatal_signals(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fatal;
+    sigemptyset(&sa.sa_mask);
+    for (int s = 1; s <= LAST_SIG; s++) {
+        if (!sig_is_fatal(s)) continue;
+        /* The kernel's real-time monitor sends 37 with force_sig() (issue 81), which
+         * ends a process that has it blocked. So a second one must find it open. */
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | (s >= 32 ? SA_NODEFER : 0);
+        if (sigaction(s, NULL, &g_fatal_old[s]) == 0) {
+            if (g_fatal_old[s].sa_handler == SIG_IGN) continue;
+            if (sigaction(s, &sa, NULL) == 0) {
+                g_fatal_ours[s] = 1;
+                continue;
+            }
+        }
+        const int err = errno;
+        release_fatal_signals();
+        errno = err;
+        return -1;
+    }
+    return 0;
+}
+
+/* A library that calls exit(). Runs before the destructors of DJI's libraries. */
+static void on_exit_call(void)
+{
+    (void)v0_pll_close(&g_follow.pll, nap_1ms);
+}
+
+static int on_vsync(void *dev, void *event, void *user)
+{
+    (void)dev;
+    (void)event;
+    (void)user;
+    __atomic_store_n(&g_follow.vsync_us, now_us(), __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* From the decoder's callback: never waits. A picture that finds the lock taken
+ * is not measured. */
+static void pll_follow_frame(void)
+{
+    if (!g_follow.running || pthread_mutex_trylock(&g_follow.mtx) != 0) return;
+    v0_pf_frame(&g_follow.pf, now_us(), __atomic_load_n(&g_follow.vsync_us, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&g_follow.mtx);
+}
+
+/* A client came (1) or went (0). When it went, the original clock is back before
+ * this returns. */
+static void pll_follow_client(int on)
+{
+    if (!g_follow.running) return;
+    pthread_mutex_lock(&g_follow.mtx);
+    v0_pf_client(&g_follow.pf, on);
+    (void)v0_pll_restore(&g_follow.pll);
+    pthread_mutex_unlock(&g_follow.mtx);
+}
+
+static void *pll_follow_thread(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&g_follow.pll.closed, __ATOMIC_SEQ_CST)) { /* until on_sig or pll_follow_end */
+        pthread_mutex_lock(&g_follow.mtx);
+        (void)v0_pf_tick(&g_follow.pf, &g_follow.pll, now_us());
+        pthread_mutex_unlock(&g_follow.mtx);
+        usleep(V0_PLL_TICK_US);
+    }
+    return NULL;
+}
+
+static int prop_is(const char *name, const char *want)
+{
+    char v[PROP_VALUE_MAX] = "";
+    return __system_property_get(name, v) > 0 && strcmp(v, want) == 0;
+}
+
+/* NULL, or why nothing will ever be written. */
+static const char *pll_follow_try(void *disp_inst, int8_t plane)
+{
+    if (!prop_is("ro.product.device", "e3t_zv300") || !prop_is("dji.prop.external_version", "01.00.09.00")) {
+        return "other_goggles_or_firmware";
+    }
+    int (*reg_vsync)(void *, int8_t, void *, void *) =
+        (int (*)(void *, int8_t, void *, void *))dlsym(RTLD_DEFAULT, "duss_hal_display_register_vsync_callback");
+    if (!reg_vsync) return "no_vsync_callback";
+
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    if (fd < 0) return "dev_mem_open";
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, V0_PLL_BASE);
+    close(fd);
+    if (m == MAP_FAILED) return "dev_mem_map";
+    g_follow.regs = (volatile uint8_t *)m;
+
+    const v0_pll_io_t io = { pll_reg_read, pll_reg_write_frac, NULL };
+    if (!v0_pll_arm(&g_follow.pll, &io)) return "registers";
+    if (reg_vsync(disp_inst, plane, (void *)on_vsync, NULL) != 0) return "vsync_callback";
+    /* Before the thread: nothing is ever written without them. */
+    if (catch_fatal_signals() != 0) return "signals";
+    if (atexit(on_exit_call) != 0 || at_quick_exit(on_exit_call) != 0) {
+        release_fatal_signals();
+        return "exit_handler";
+    }
+    const int rc = pthread_create(&g_follow.thr, NULL, pll_follow_thread, NULL);
+    if (rc != 0) {
+        release_fatal_signals();
+        errno = rc;
+        return "thread";
+    }
+    g_follow.running = 1; /* nothing is written before the first client */
+    return NULL;
+}
+
+static void pll_follow_start(void *disp_inst, int8_t plane)
+{
+    if (!g_follow.asked) return;
+    errno = 0;
+    g_follow.why = pll_follow_try(disp_inst, plane);
+    if (!g_follow.why) {
+        fprintf(stderr, "pll_follow: armed, pixel clock fraction 0x%08x\n", g_follow.pll.orig);
+    } else if (g_follow.pll.state == V0_PLL_REFUSED) {
+        fprintf(stderr, "pll_follow: refused (%s): 0x%08x 0x%08x 0x%08x are not the known values, nothing was written\n",
+                g_follow.why, pll_reg_read(NULL, V0_PLL_OFF_MUL), pll_reg_read(NULL, V0_PLL_OFF_FRAC),
+                pll_reg_read(NULL, V0_PLL_OFF_DIV));
+    } else {
+        fprintf(stderr, "pll_follow: refused (%s, errno %d), nothing was written\n", g_follow.why, errno);
+    }
+    fflush(stderr);
+}
+
+/* The program ends on its own or after on_sig: no write can come after this. */
+static void pll_follow_end(void)
+{
+    if (!g_follow.running) return;
+    (void)v0_pll_close(&g_follow.pll, nap_1ms);
+    pthread_join(g_follow.thr, NULL);
+    const int back = v0_pll_close(&g_follow.pll, nap_1ms);
+    const uint32_t frac = pll_reg_read(NULL, V0_PLL_OFF_FRAC);
+    fprintf(stderr, "pll_follow: ended after %u steps, pixel clock fraction 0x%08x (%s)\n", g_follow.pll.writes, frac,
+            back == V0_PLL_STUCK ? "NOT THE ORIGINAL: the register did not take it, restart the goggles" :
+            back == V0_PLL_FOREIGN || frac != g_follow.pll.orig ? "NOT THE ORIGINAL: somebody else has set the clock, left alone" :
+            "original");
+    fflush(stderr);
+}
+
+/* For the end of a stats line; empty when nobody asked for it. */
+static const char *pll_follow_text(char *out, size_t cap)
+{
+    out[0] = '\0';
+    if (!g_follow.asked) return out;
+    if (g_follow.why) {
+        snprintf(out, cap, " pll_follow=refused why=%s", g_follow.why);
+        return out;
+    }
+    pthread_mutex_lock(&g_follow.mtx);
+    snprintf(out, cap, " pll_follow=%s lock=%s trim_ppm=%+.2f phase_us=%d%s",
+             v0_pll_state_name(&g_follow.pll, &g_follow.pf), v0_pf_lock_name(g_follow.pf.lock),
+             v0_pll_ppb(g_follow.pll.delta) / 1000.0, (int)g_follow.pf.phase_us,
+             g_follow.pll.state == V0_PLL_FAULT ? " why=register_changed" : "");
+    pthread_mutex_unlock(&g_follow.mtx);
+    return out;
+}
+
+/* ------------------------------------------------------- end of --pll-follow */
+
+static void on_sig(int s)
+{
+    (void)s;
+    const int err = errno;
+    g_stop = 1;
+    g_stop_by_signal = 1;
+    (void)v0_pll_close(&g_follow.pll, nap_1ms); /* writes only if --pll-follow has changed the clock */
+    if (g_sig_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t r = write(g_sig_pipe[1], &b, 1);
+        (void)r;
+    }
+    errno = err;
+}
+
+static uint32_t align_up(uint32_t v, uint32_t a)
+{
+    return (v + a - 1u) & ~(a - 1u);
 }
 
 static int find_frm_idx(rx_ctx_t *c, void *desc)
@@ -469,6 +735,7 @@ static int cb_frame_full(void *user, void *desc)
     }
 
     __atomic_add_fetch(&c->st_decoded, 1, __ATOMIC_RELAXED);
+    pll_follow_frame();
 
     /* Latest-frame mailbox: push now if the display FIFO (capped at max_queued
      * to keep startup bursts from building a latency backlog) has room, else park
@@ -926,8 +1193,9 @@ static int acquire_strm_buf(rx_ctx_t *c, int stall_ms)
 
 static void log_stats(rx_ctx_t *c, const char *tag)
 {
+    char follow[160];
     fprintf(stderr, "%s: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu "
-            "drop=%lu gated=%lu oversize=%lu hb=%lu idr_req=%lu\n",
+            "drop=%lu gated=%lu oversize=%lu hb=%lu idr_req=%lu%s\n",
             tag, c->link.submitted,
             __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
@@ -936,7 +1204,7 @@ static void log_stats(rx_ctx_t *c, const char *tag)
             __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED) + c->link.submit_errors,
             c->link.dropped, c->link.gated, c->link.oversize, c->link.heartbeats,
-            c->link.idr_req);
+            c->link.idr_req, pll_follow_text(follow, sizeof follow));
     fflush(stderr);
 }
 
@@ -1002,7 +1270,10 @@ static int serve_client(rx_ctx_t *c, int cfd, int lfd)
         .take_decode_error = sink_take_decode_error,
         .log = sink_log,
     };
-    return v0_rx_serve_client(&io, &sink, &c->link, cfd, lfd) == V0_W_HANDOVER;
+    pll_follow_client(1);
+    const int handover = v0_rx_serve_client(&io, &sink, &c->link, cfd, lfd) == V0_W_HANDOVER;
+    pll_follow_client(0);
+    return handover;
 }
 
 /* Accept clients until the grace period after the last one runs out (or the
@@ -1206,6 +1477,8 @@ int main(int argc, char **argv)
             }
         } else if (strcmp(argv[i], "--no-restore-ui") == 0) {
             restore_ui = 0; /* configuration opt-out flag for bench tests */
+        } else if (strcmp(argv[i], "--pll-follow") == 0) {
+            g_follow.asked = 1;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -1254,7 +1527,12 @@ int main(int argc, char **argv)
         _exit(0);
     }
 
-    if (serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal) {
+    if (access(V0_PLL_FLAG_PATH, F_OK) == 0) g_follow.asked = 1;
+    pll_follow_start(c->disp_inst, c->plane);
+
+    const int session_over = serve_tcp(c, port, grace_ms, restore_ui);
+    pll_follow_end(); /* before the DJI UI comes back */
+    if (session_over && !g_stop_by_signal) {
         fprintf(stderr, "session ended without the host: restoring the stock UI\n");
         fflush(stderr);
         spawn_stock_ui_restore();

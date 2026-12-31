@@ -21,8 +21,17 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 
 ### LCD timing
 
-**Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
+**Nothing that is on by default changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
 an unreleased build did, and about 1 change in 100 left the panel's link failing, which hangs the goggles after some three minutes ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)).
+
+**One experiment is the exception: `--pll-follow` of the PC receiver** (or the file `/data/local/tmp/odji/exp_pll_follow`). It is off, the app never asks for it, and it **has never run on goggles** `[OFFLINE]`. Do not switch it on before the checks of [AGENT_KT.md](AGENT_KT.md) §7.2 item 27 and the owner's word.
+
+- It doesn't touch the timing that broke the link. It writes one register, the fraction of the pixel clock's PLL (`0xf5e4412c`), by at most 100 ppm in steps of at most 4 ppm per 50 ms.
+- It writes nothing unless the goggles are `e3t_zv300` with `01.00.09.00` and three PLL registers hold exactly the known values.
+- The original value comes back when the PC goes away or pauses, and when the receiver ends, also by a crash or any other signal that can be caught.
+- It is written back only over a value of ours. If one of the three registers was changed by somebody else, for example by DJI's own display code, nothing is written over that, and following stays off.
+- **What it can't do:** after a `SIGKILL` that no `SIGTERM` came before, or a kernel crash, the last value stays, at most 100 ppm off, until the goggles restart. So does a library in the receiver that calls `_exit()`. A receiver that is only stopped (`SIGSTOP`) keeps its trim until it goes on. The next start then refuses, because the register is not the known one. The same goes for a register that stores something else than what was written: one step of about 4 ppm stays.
+- **What we don't know:** which other clocks hang on that PLL. The eMMC's and the DSU's may.
 
 ### Head tracking
 

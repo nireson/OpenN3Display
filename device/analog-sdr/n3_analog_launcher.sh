@@ -1224,19 +1224,56 @@ start_lock_release() {
 # directly never matches and every start looked like an old daemon (bench, 2026-12-14).
 daemon_has_ready_marker() { tr '\0' '\n' <"$DAEMON_BIN" 2>/dev/null | grep -q "sdr_daemon.ready"; }
 
+# exp_usb_async: the receiver reads the live stream with several USB transfers in flight (--usb-async, an experiment).
+# The file may hold chunk=N and depth=N, with the limits of sdr/n3_usb_async.h. The receiver ends at once on a value it
+# does not take, so one word that is not understood drops them all: then it gets --usb-async alone.
+usb_async_args() {
+    ua_file="$RUN_DIR/exp_usb_async"
+    [ -e "$ua_file" ] || return 0
+    set -f   # a * in the file is no file name. Only here: this function runs in $( )
+    ua_bad=; ua_chunk=; ua_depth=
+    # The dot shows that the read worked, and keeps the line ends before it. A NUL would vanish and join its neighbours.
+    ua_text=
+    [ ! -f "$ua_file" ] || ua_text="$({ dd if="$ua_file" bs=129 count=1 2>/dev/null && echo .; } | tr '\0\r' '? ')"
+    case "$ua_text" in *.) ua_text="${ua_text%.}" ;; *) ua_bad=1 ;; esac
+    [ "${#ua_text}" -le 128 ] || ua_bad=1
+    for ua_word in $ua_text; do
+        ua_num="${ua_word#*=}"
+        case "$ua_word" in
+            chunk=*) [ -z "$ua_chunk" ] || ua_bad=1; ua_chunk="$ua_num" ;;
+            depth=*) [ -z "$ua_depth" ] || ua_bad=1; ua_depth="$ua_num" ;;
+            *) ua_bad=1 ;;
+        esac
+        case "$ua_num" in ''|0*|*[!0-9]*|??????*) ua_bad=1 ;; esac
+    done
+    if [ -z "$ua_bad" ] && [ -n "$ua_chunk" ]; then
+        [ "$ua_chunk" -ge 1024 ] && [ "$ua_chunk" -le 65536 ] && [ $((ua_chunk % 1024)) -eq 0 ] || ua_bad=1
+    fi
+    if [ -z "$ua_bad" ] && [ -n "$ua_depth" ]; then
+        [ "$ua_depth" -le 32 ] || ua_bad=1
+    fi
+    if [ -n "$ua_bad" ]; then
+        echo "WARN: exp_usb_async is not understood (chunk=1024..65536 in steps of 1024, depth=1..32); using the receiver's defaults" >&2
+        ua_chunk=; ua_depth=
+    fi
+    printf '%s\n' "--usb-async${ua_chunk:+ --usb-async-chunk $ua_chunk}${ua_depth:+ --usb-async-depth $ua_depth}"
+}
+
 # $1: bg (detached from this shell), fg, or fg once more in a running session: resume, or again if that had no
 # picture yet; then $5 is its set-bw value or empty.
 # $2..$4: band, channel, MHz.
 start_daemon_and_tune() {
     rm -f "$RUN_DIR/sdr_daemon.ready"
     RX_PID=
+    rx_args="$(usb_async_args)"   # digits and our own option names only, so it may be split into words below
+    [ -z "$rx_args" ] || echo "Analog RX: receiver options $rx_args (exp_usb_async)"
     # Logs are appended to (>>): every process writes at the end, whoever opened the file, and none over the others.
     if [ "$1" = bg ]; then
         # This shell ends before the receiver, so a small one waits for it and logs how it ended. The paths go in as
         # variables: pkill -f must find the receiver, not that shell.
         rm -f "$RUN_DIR/sdr_daemon.pid"
-        ODJI_RX="$DAEMON_BIN" ODJI_RX_PID="$RUN_DIR/sdr_daemon.pid" nohup /system/bin/sh -c '
-            "$ODJI_RX" &
+        ODJI_RX="$DAEMON_BIN" ODJI_RX_ARGS="$rx_args" ODJI_RX_PID="$RUN_DIR/sdr_daemon.pid" nohup /system/bin/sh -c '
+            "$ODJI_RX" $ODJI_RX_ARGS &
             echo "$!" > "$ODJI_RX_PID"
             wait "$!"
             rc=$?
@@ -1252,7 +1289,7 @@ start_daemon_and_tune() {
         rx_resume=
         [ "$1" != resume ] || rx_resume=--resume
         # Without the recovery lock of a restart: the receiver would keep it for as long as it lives.
-        "$DAEMON_BIN" $rx_resume 9<&- >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        "$DAEMON_BIN" $rx_resume $rx_args 9<&- >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
         RX_PID="$!"
         echo "$RX_PID" > "$RUN_DIR/sdr_daemon.pid"
     fi

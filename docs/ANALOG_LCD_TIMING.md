@@ -239,6 +239,6 @@ From `/proc/display`, the device tree and static reading of the stock libraries 
   and stayed in every session of that power-on. After a power-on without a drone it was 60 Hz.
 - `ioctl 0xc4204423` sets and `0xc4204424` reads a detailed timing: 0x420 bytes, 13 timing words at +0x18. It works
   on a running port and restores the numbers, not the profile name.
-- The pixel clock's PLL also is a possible parent of the eMMC and DSU clocks: do not change it.
+- The pixel clock's PLL also is a possible parent of the eMMC and DSU clocks: do not change it. The only code that can is `--pll-follow` of the PC receiver, an experiment that is off and has not run on goggles ([SAFETY.md](SAFETY.md#lcd-timing)).
 - The HAL has modes that follow another VOP or an external VSYNC, but no software trigger for an external VSYNC was found, and
   its QSync entry is empty. There is no hardware genlock to the camera: Analog arrives as samples over USB.

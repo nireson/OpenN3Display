@@ -33,11 +33,12 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - Uninstall doesn't start while another app changes `/vendor`.
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **From OpenDJI (`804ef69`), for the Analog receiver and the PC app.** Nothing of it has run on goggles. `[OFFLINE]`
-  - The receiver has an option `--usb-async` (with `--usb-async-chunk` and `--usb-async-depth`) that keeps several USB reads in flight. It is off, the launcher doesn't pass it, and whether it helps is not known. If it fails, the receiver goes back to the reads it uses today.
+  - The receiver has an option `--usb-async` (with `--usb-async-chunk` and `--usb-async-depth`) that keeps several USB reads in flight. It is off, and whether it helps is not known. The file `/data/local/tmp/odji/exp_usb_async` switches it on for a test; it may hold `chunk=N` and `depth=N`. If it fails, the receiver goes back to the reads it uses today.
   - `analog.status` no longer says 42 °C when no temperature could be read: `temp_valid=0` and `temp_c=unknown`. When it can be read, it is the middle value of the five sensors.
   - `run_in_dji_services()` can be told which USB device to use, and refuses a command that is longer than DJI's service can take. No part of the app names a device yet.
   - Bench builds of the radio hook: the USB speed test reads only the capture memory. The hook that ships is the same file as before.
   - Release packages take OpenDJI's helper from commit `804ef69`.
+  - An experiment for PC streaming, off by default: the goggles' LCD follows the PC's 60 Hz (`--pll-follow` of the receiver on the goggles, or the file `/data/local/tmp/odji/exp_pll_follow`). It changes the LCD's pixel clock by at most 100 ppm and puts it back at the end. Don't switch it on yet: it writes a hardware register that nobody has tried with this app ([SAFETY.md](docs/SAFETY.md#lcd-timing)).
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
 
 ## [0.7.2] — (2026-12-30)

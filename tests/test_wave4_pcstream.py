@@ -249,7 +249,8 @@ def test_receiver_reconnect_and_idr_backchannel() -> None:
     assert "v0_gate_on_loss(&gate, V0_IDR_REASON_DROP" in loop
     # Self-restore never runs after a stop signal (the host drives that teardown).
     main = RX_SRC[RX_SRC.index("int main("):]
-    assert "serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal" in main
+    assert main.count("session_over") == 2 and "const int session_over = serve_tcp(c, port, grace_ms, restore_ui);" in main
+    assert main.index("pll_follow_end();") < main.index("if (session_over && !g_stop_by_signal) {") < main.index("spawn_stock_ui_restore();")
 
 
 def test_link_protocol_constants() -> None:
