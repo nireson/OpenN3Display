@@ -216,18 +216,17 @@ def test_menu_phase_retries_ro_and_fails_closed():
     ctl._open_vendor_window = MagicMock(return_value=(True, ""))
     ctl._close_vendor_window = MagicMock(return_value=True)
     ctl._vendor_is_ro = MagicMock(return_value=True)
-    ctl.dev.run_in_dji_services.side_effect = RuntimeError("interrupted")
+    ctl._write_vendor = MagicMock(side_effect=RuntimeError("interrupted"))
     ok, detail = ctl._menu_phase("apply")
     assert not ok and "interrupted" in detail
     ctl._close_vendor_window.assert_called_once()
     # The read-only close runs even when the commit raises, and a failed
     # verification fails the phase.
-    ctl.dev.run_in_dji_services.side_effect = None
-    ctl.dev.run_in_dji_services.return_value = (0, "")
+    ctl._write_vendor = MagicMock(return_value=(0, ""))
     ctl._close_vendor_window = MagicMock(return_value=False)
     ok, detail = ctl._menu_phase("finish")
     assert not ok and "Could not verify /vendor read-only" in detail
-    assert ctl.dev.run_in_dji_services.call_args.args[0] == f"/system/bin/sh {MENU_COMMIT_SCRIPT} finish"
+    assert ctl._write_vendor.call_args.args[0] == f"/system/bin/sh {MENU_COMMIT_SCRIPT} finish"
     # Never start a phase on a writable /vendor, and never run the commit if the
     # device guard could not open the rw window.
     ctl._vendor_is_ro = MagicMock(return_value=False)
@@ -235,7 +234,9 @@ def test_menu_phase_retries_ro_and_fails_closed():
     ctl._vendor_is_ro = MagicMock(return_value=True)
     ctl._open_vendor_window = MagicMock(return_value=(False, "Another /vendor transaction is still active"))
     ctl._close_vendor_window = MagicMock(return_value=True)
-    ctl.dev.run_in_dji_services.reset_mock()
+    ctl._write_vendor.reset_mock()
     ok, detail = ctl._menu_phase("rollback")
     assert not ok and "still active" in detail
+    ctl._write_vendor.assert_not_called()
+    ctl._close_vendor_window.assert_not_called()  # it is the other one's
     ctl.dev.run_in_dji_services.assert_not_called()

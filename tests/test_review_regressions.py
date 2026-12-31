@@ -357,6 +357,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
         side_effect=[
             _adb_result("RUN=0\nV0=0\nSUP=0\n"),  # what runs
             _adb_result("MENU=1\nEXP=0\nBUNDLE=1\nSCRATCH=1\n"),  # what is installed
+            _adb_result(""),  # no /vendor window is open
             _adb_result(""),  # rm -rf /data/dji/analog ...
         ]
     )
@@ -374,7 +375,7 @@ def test_uninstall_everything_enables_session_adb_and_cleans_all() -> None:
     assert "Disconnect USB and reboot your goggles" in msg
     assert "Persistent Root" in msg
     assert "Native Settings > Analog menu" in msg
-    rm_cmd = ctl.dev.shell.call_args_list[2].args[0]
+    rm_cmd = ctl.dev.shell.call_args_list[3].args[0]
     assert "[n]3_menu_supervisor.sh" in rm_cmd
     assert "[n]3_video0_rx" in rm_cmd
 
@@ -440,6 +441,7 @@ def test_uninstall_everything_handles_legacy_partial_installs() -> None:
     ctl.dev.check_persistent_root = MagicMock(return_value=(False, "NOT INSTALLED"))  # type: ignore[method-assign]
     ctl.remove_native_menu = MagicMock(return_value=(True, "Removed menu"))  # type: ignore[method-assign]
     ctl.dev.run_in_dji_services = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
+    ctl._write_vendor = MagicMock(return_value=(0, ""))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "Stock UI running"))  # type: ignore[method-assign]
     ctl._open_vendor_window = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl._close_vendor_window = MagicMock(return_value=True)  # type: ignore[method-assign]
@@ -447,7 +449,7 @@ def test_uninstall_everything_handles_legacy_partial_installs() -> None:
     ok, msg = ctl.uninstall_everything()
     assert ok is True
     ctl.remove_native_menu.assert_called_once()
-    assert any("mod_pc_display_exp.so" in call.args[0] for call in ctl.dev.run_in_dji_services.call_args_list)
+    assert any("mod_pc_display_exp.so" in call.args[0] for call in ctl._write_vendor.call_args_list)
     assert any("/data/local/tmp/run_pcd_exp.sh" in c for c in shell_calls)
     assert "mod_pc_display_exp.so" in msg
 
