@@ -309,6 +309,21 @@ def test_an_old_clip_is_not_the_answer_to_a_new_request(ctl, goggles, monkeypatc
     assert not ok and "not confirmed" in said
 
 
+@pytest.mark.parametrize("action", ["stop", "toggle"])
+@pytest.mark.parametrize("before", [None, "recording=0\ndvr_frames=0\ndvr_file=\nsegment=0\nstate=unconfirmed\n"])
+def test_a_stop_while_our_recorder_takes_over_is_not_idle(ctl, goggles, monkeypatch, action, before) -> None:
+    """DJI's recorder failed and is being ended: no avc.request and no recording=1, only djirec.active is left."""
+    run_dir = goggles.path("/data/local/tmp/odji")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "djirec.active").write_bytes(b"boot\n")
+    status = run_dir / "avc.status"
+    if before is None:
+        shell = goggles.shell
+        monkeypatch.setattr(goggles, "shell", lambda cmd, t=20.0: (status.unlink(), shell(cmd, t))[1])
+    ok, said = _on_goggles(ctl, goggles, monkeypatch, action, ":", before or _status(0, "saved"))
+    assert not ok and "unconfirmed" in said, said
+
+
 @pytest.mark.parametrize(("text", "valid", "active", "state", "clip"), TEXTS)
 def test_a_real_shell_brings_every_status_as_it_is(ctl, goggles, monkeypatch, text, valid, active, state, clip) -> None:
     """To the last byte: a missing newline at the end is what shows that a status was cut off."""

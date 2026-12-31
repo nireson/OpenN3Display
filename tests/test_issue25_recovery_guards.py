@@ -187,6 +187,7 @@ daemon_running() {{ return 1; }}
 pgrep() {{ return 1; }}
 do_recover() {{ echo RECOVER; }}
 check_vendor_stamp() {{ :; }}
+end_head_reader() {{ :; }}
 """ + funcs + gate + "echo PASSED_GATE\n"
     res = _run_sh(script, tmp)
     return res.returncode, res.stdout.decode()

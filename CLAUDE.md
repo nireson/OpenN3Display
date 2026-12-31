@@ -31,6 +31,7 @@
    - **Mandatory executable self-red-team on EVERY round of fixes:** A read-only diff audit is never final sign-off. Compile and execute fault-injection probes against the real production C/Python/shell code (injected `EIO`/`EACCES`, simulated failed writes/`mv`, real corrupted files) — and re-red-team follow-up fix rounds too, because fixes to red-team findings introduce their own edge cases.
    - **Real artifacts, end-to-end chains & cross-parser parity:** Never trust inconsistent hand-crafted mocks alone (verify container/media validators against real independently decodable files like FFmpeg/`ffprobe` + real N3 clips mutated one field at a time). Test end-to-end handoffs across goggles → PC (`read_live()` + UI controls), feed the exact same hostile byte corpus (missing trailing newline, lone CR, CRLF, NUL, duplicate conflicting keys) through both C and Python parsers via the **actual production transport wrapper** (`DeviceController._run`), and prove every fix fails before and passes after.
    - **Zero "benign" dismissals & full spec enumeration:** Never wave away a spotted spec deviation or warning as "benign" — either fix it, test it, or report it as an explicit open gap. When fixing any validator, ownership check, or parser, enumerate and test **every** required table/field/state/byte class in that spec, not only the specific fixture that failed last time.
+   - **Mechanical Harness (`.claude/settings.json` + `.agents/hooks.json`):** Production edits (`src/`, `device/`, `host/`) require a valid Pre-Code Gate (`python tools/agent_harness/harness.py init-gate`), commits/handoffs require a matching-SHA `PASS` from `python tools/agent_harness/blind_review.py`, and 2 review strikes on the same subsystem trigger a hard stop requiring user-approved redesign (`harness.py strike approve-redesign`). Never bypass or disable these hooks.
 
 ---
 
@@ -48,8 +49,9 @@
 8. **Protect `/data` (`~488 MiB`):** Never `cp` ~100 MB `/blackbox/flight*/sdrs/S2Whole-*.log` files into `/data`; stream logs directly over `adb exec-out cat`. Clean temporary test clips under `/data/local/tmp/odji/dvr/` when finished.
 9. **Always return the goggles to clean `STOCK_DIGITAL` state before ending any hardware session:**
    - `/vendor` mounted `ro`
-   - `init.svc.dji_glasses=running`, `dji.glasses_service=1`, `@/duss/mb/0x1c00` count `= 1`
+   - `@/duss/mb/0x1c00` count `= 1`; without the Analog menu also `init.svc.dji_glasses=running`, `dji.glasses_service=1`. With the menu installed `stopped` and `0` are normal (its supervisor runs the DJI screen): don't set the property to 1, that would start a second `dji_glasses`
    - `dji_gfsk_agent=running/1`, `sys_perf_log=running`, `dji_media_server=running/1`
+   - `/data/local/tmp/odji/head_on` is gone (DJI's orientation stream is off, [docs/SAFETY.md](docs/SAFETY.md#head-tracking))
 
 ---
 
@@ -57,13 +59,14 @@
 
 | Component | Path | Language / Build | Responsibility |
 |---|---|---|---|
-| Python host & GUI | `src/openn3display/` | Python 3.10+ (`tk`/`ttk`, `pyusb`, `pytest`) | `app.py` (window), `flow.py` (screen per state, no Tk), `ui/` (pages, widgets, picture sheets), `install.py` + `bundle.py` (Install / Update / Repair), `stream_checks.py`, `usb_state.py`, `state.py` (`AppState` FSM + `DeviceTaskRunner`), `device.py`, `analog.py`, `streamer.py`, `child_process.py`, `hotkey.py`, `compat.py`, `elf_validate.py`, `gpu_probe.py`, `mod_manager.py` (read-only `/vendor` + `vendor_2` partition backup and SHA-256 verify only), `diagnostics.py`, `config.py`, `paths.py`, `cli.py`, `headtracking.py` (passive pre-log decoder, PR #18; `tools/read_headtracking.py`) |
+| Python host & GUI | `src/openn3display/` | Python 3.10+ (`tk`/`ttk`, `pyusb`, `pytest`) | `app.py` (window), `flow.py` (screen per state, no Tk), `ui/` (pages, widgets, picture sheets), `install.py` + `bundle.py` (Install / Update / Repair), `stream_checks.py`, `usb_state.py`, `state.py` (`AppState` FSM + `DeviceTaskRunner`), `device.py`, `analog.py`, `streamer.py`, `child_process.py`, `hotkey.py` (Ctrl+Alt+S, and the center key Ctrl+Alt+Home while head tracking runs), `compat.py`, `elf_validate.py`, `gpu_probe.py`, `mod_manager.py` (read-only `/vendor` + `vendor_2` partition backup and SHA-256 verify only), `diagnostics.py`, `config.py`, `paths.py`, `cli.py`, `head_tracker.py` (head tracking for PC games: poses from the goggles to OpenTrack, center, flips; [docs/HEAD_TRACKING.md](docs/HEAD_TRACKING.md)) |
 | Native PC sender | `host/dxgi-nvenc-sender/` | C++17 (`n3_dxgi_nvenc.cpp`, LLVM-MinGW UCRT) | DXGI OutputDuplication → D3D11 VideoProcessor (sRGB→BT.709 NV12) → `nvEncodeAPI64.dll` bounded-QP VBR → length-prefixed TCP |
 | PC `VIDEO0` receiver | `device/video0-rx/` | C / NDK `aarch64-linux-android28-clang` | `n3_video0_rx.c` driving `/dev/ion0`, `/dev/vdec0`, `/dev/dji_display` (`VIDEO0` plane 4 + `gfx0` plane 5 HUD) |
 | Legacy `/vendor` OMX | `device/pc-display/` | C (`pc_display.c`, `pc_omx.c`) | Legacy fallback only + ASan/UBSan host parser tests (`test_host.sh`, `test_pc_omx.sh`) |
 | Analog M7 hooks | `device/analog-sdr/` | Thumb-2 C (`arm-none-eabi-gcc`) | `s2_ap_hook.c` (`0x00051000` / `.bss 0x61180000`), `s2_cp_hook_n3.c` (`0x7006e500` / `0x611fe000`), `n3_lk_probe.py`, `sdr/s2_rate.h`, `sdr/s2_cp_offload.h` (CP ops 8 `CP_OP_MRC4_IQ_15M`, 9 `CP_OP_IQ_30M_PAIR`, 10 `CP_OP_MRC4_IQ_30M`), `s2_quad_pi.h` + `sdr/n3_mrc4_ls.h` (AP coherent weights that null an interferer, ANALOG_RESEARCH §55), `sdr/n3_mrc4_pi.h` (shared arithmetic; the weights of v0.7.0, `-PowerQuad` only), `sdr/n3_mrc4_iq.h` (older weights, `-OldQuad` only) |
 | Analog SDR & CVBS | `device/analog-sdr/` | C + NEON (`clang` static + NDK) | `s2_sdr_daemon_n3.c` (`iq_demod_main`, `g_iq_ring`), `sdr/n3_iq_dc.h` (FM detector with DC tracking: every antenna mode at 10 and 20 MHz), `sdr/n3_iq_demod.h` (A55 6 MHz IF LPF + FM discriminator + click blanker: no FP16, `no_iq_dc`, one antenna at 20 MHz with `no_bw5_multi`), `sdr/cvbs/*`, `sdr/video_lock.h`, `sdr/sdr_gain.h`, `sdr/n3_agc_step.h`, `sdr/n3_lscma_ctrl.h` (restart of the antenna weights) |
 | Analog Display, UI, DVR | `device/analog-sdr/` | C / Bionic NDK + `sh` | `n3_analog_disp.c`, `n3_scan.h` and `n3_scan_out.h` (rows ahead of the scan), `n3_log_pipe.h` (log off the display threads), `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_conf.h`, `n3_ui_font.h` (Barlow, OFL-1.1; made by `make_ui_font.ps1`), `n3_scale_yuv.h`, `n3_guard.h`, `n3_dvr.h`, `n3_djirec.h` (DJI's recorder, the default), `n3_mov_fix.h`, `n3_avc.h`, `n3_mp4.h`, `mod_n3_menu.c`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`, `s2_rf_switch.sh`, `n3_lk_load.{h,c}` (LK loader, default on N3, shell fallback) |
+| Head tracking reader | `device/analog-sdr/` | C / NDK, no DJI library | `n3_head_rx.c` (`/vendor/odji_n3_head_rx`, installed with the menu, started by `n3_menu_supervisor.sh`; TCP 5573), `n3_head.h` (its rules, without system calls). DJI's orientation stream must never be left on ([docs/SAFETY.md](docs/SAFETY.md#head-tracking)) |
 | Prebuilt manifests | `device/prebuilt/` | Binary + `SHA256SUMS.txt` | `device/prebuilt/SHA256SUMS.txt` & `device/prebuilt/analog/SHA256SUMS.txt` |
 | Tests | `tests/` | `pytest` + host C compilation | Unit, FSM, regression, and dynamic C tests (`test_cvbs.c`, `test_n3_scale_yuv.c`, `test_n3_media.c`, `test_n3_ui.c`) |
 
@@ -110,7 +113,7 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File device/analog-sdr/build_userspace.ps1
    ```
-   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`.)*
+   *(Rebuilds `s2_sdr_daemon`, `n3_analog_disp`, `n3_lk_load`, `n3_head_rx`, `mod_n3_menu.so`; leaves M7 `.bin` hooks untouched unless rebuilt separately with `arm-none-eabi-gcc`.)*
 3. **Rebuild native DXGI/NVENC sender + update SHA-256 (`host/dxgi-nvenc-sender/SHA256SUMS.txt`):**
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File host/dxgi-nvenc-sender/build.ps1

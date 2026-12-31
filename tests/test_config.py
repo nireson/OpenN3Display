@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import pytest
 
-from openn3display.config import OmxConfig, StreamConfig, load_settings, save_settings
+from fake_app import headless_app
+from openn3display.config import OmxConfig, StreamConfig, load_settings, opentrack_address, save_settings
 from openn3display.mod_manager import verify_vendor_backups
 from openn3display.paths import bundled_launcher_sh, bundled_mod_so
 
@@ -89,6 +90,41 @@ def test_load_settings_falls_back_on_invalid_values(tmp_path: Path):
     loaded = load_settings(p)
     assert loaded.port == 5572
     assert loaded.fps == 60
+
+
+def test_head_tracking_is_off_and_goes_to_opentrack_on_this_pc():
+    cfg = StreamConfig()
+    cfg.validate()
+    assert (cfg.head_tracking, cfg.head_host, cfg.head_port) == (False, "127.0.0.1", 4242)
+    assert (cfg.head_invert_yaw, cfg.head_invert_pitch, cfg.head_invert_roll) == (False, False, False)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("head_host", "localhost:99999"), ("head_host", ""), ("head_host", "bad host"), ("head_host", None),
+    ("head_port", 0), ("head_port", 65536), ("head_port", "4242"), ("head_port", 4242.0), ("head_port", True),
+    ("head_tracking", "yes"), ("head_invert_yaw", 1), ("head_invert_pitch", None), ("head_invert_roll", "false"),
+])
+def test_a_bad_head_tracking_setting_is_refused(name, value):
+    with pytest.raises(ValueError, match=name):
+        StreamConfig(**{name: value}).validate()
+
+
+@pytest.mark.parametrize("name, value", [("head_host", "localhost:99999"), ("head_port", 70000)])
+def test_a_refused_opentrack_address_keeps_the_old_one(name, value):
+    app = headless_app()
+    app._change_settings(head_host="game-pc", head_port=5000, head_tracking=True)
+    app._change_settings(**{name: value})
+    for cfg in (app.cfg, load_settings()):
+        assert (cfg.head_host, cfg.head_port, cfg.head_tracking) == ("game-pc", 5000, True)
+
+
+def test_a_bad_head_port_in_the_file_leaves_the_other_settings(tmp_path: Path):
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"head_host": "game-pc", "head_port": 70000, "head_invert_roll": True}), encoding="utf-8")
+    warned: list[str] = []
+    cfg = load_settings(p, on_warn=warned.append)
+    assert (cfg.head_host, cfg.head_port, cfg.head_invert_roll) == ("game-pc", 4242, True)
+    assert len(warned) == 1 and "head_port" in warned[0]
 
 
 def test_bundled_device_assets_present_and_lf():
@@ -232,3 +268,18 @@ def test_bare_bitrate_rejected_and_start_receiver_cancel_event(monkeypatch):
     ok, msg = dev.start_receiver(cancel_event=cancel)
     assert ok is False
     assert "Cancelled" in msg
+
+
+def test_settings_of_v070_load_with_head_tracking_off(tmp_path):
+    old = {k: v for k, v in StreamConfig(bitrate="20M", fps=120).to_dict().items() if not k.startswith("head_")}
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    warnings: list[str] = []
+    cfg = load_settings(path, on_warn=warnings.append)
+    assert cfg == StreamConfig(bitrate="20M", fps=120) and not cfg.head_tracking
+    assert warnings == []
+
+
+@pytest.mark.parametrize("text, want", [("127.0.0.1:4242", ("127.0.0.1", 4242)), (" my-pc.local:1 ", ("my-pc.local", 1))])
+def test_opentrack_address(text, want):
+    assert opentrack_address(text) == want

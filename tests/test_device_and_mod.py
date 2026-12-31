@@ -434,7 +434,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
 
     ok_u, msg_u = dev.uninstall_persistent_root()
     assert ok_u is True
-    assert "100% stock" in msg_u
+    assert "Persistent Root is removed" in msg_u
     assert "early_boots" in dji_cmds[-2] and all(len(c) < 250 for c in dji_cmds)
     armed2, _ = dev.check_persistent_root()
     assert armed2 is False

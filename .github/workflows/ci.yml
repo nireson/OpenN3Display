@@ -61,6 +61,8 @@ jobs:
       RUN_ALONE: >-
         tests/test_app_behaviour.py
         tests/test_dvr_recording.py
+        tests/test_head_app.py
+        tests/test_head_tracker.py
         tests/test_iq_need_cut.py
         tests/test_menu_ui_return.py
         tests/test_receiver_restart.py

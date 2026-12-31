@@ -2,6 +2,38 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC.
+
+- **New: head tracking for PC games.** While the goggles show the PC picture, the app sends your head movement to OpenTrack, which passes it on to the game. The switch **Head tracking** is on the **Stream** page and is off by default. How to set it up: [HEAD_TRACKING.md](docs/HEAD_TRACKING.md).
+  - 100 head positions a second. "Fast", 5 minutes: 30,042 positions, 0 missing; 0 video pictures dropped, 7 of 16,431 skipped (without head tracking 6 of 15,504). The PC showed a mostly quiet picture then, not a game. "Plug and play", 1 minute: 6,037 positions, 0 missing. `[LIVE]`
+  - **Center**, or `Ctrl+Alt+Home`, makes the current direction straight ahead. Press it after putting the goggles on: the first position after the start is the center until then.
+  - Left/right, up/down and tilt can be turned around, also during a stream. The directions are correct, and turning left/right around during a game works. `[LIVE]` The buttons for up/down and tilt are `[OFFLINE]`.
+  - Tried with OpenTrack 2026.1.0 and the demo of Euro Truck Simulator 2, over "Fast": the view followed the head, and Center worked from inside the game. `[LIVE]`
+  - Lying still, left/right and tilt each moved by about 1 degree in 3.5 minutes. `[LIVE]`
+  - **It needs the Settings > Analog menu of this version on the goggles.** One of its files, `/vendor/odji_n3_head_rx`, reads the head movement. Streaming alone still writes nothing to `/vendor`.
+  - DJI's orientation stream runs only while the app uses it. It was off again after Stop, after the app was killed, after the cable was pulled, after Analog was started over it, after its own processes were ended, and for a menu update right after a stream. `[LIVE]` ([SAFETY.md](docs/SAFETY.md#head-tracking))
+  - Command line: `stream` has `--headtrack`, `--opentrack HOST:PORT`, `--invert-yaw`, `--invert-pitch` and `--invert-roll`.
+  - The OpenTrack sender, the center, the states and the settings come from Fotograf38's version of this project (commit `c9acc0e`), changed for the new source.
+- **Removed:** the head tracking harness of v0.6.3 (#18 by NatasFX). It decoded a message that nobody has captured. The research stays in [HEADTRACKING_PRELOG.md](docs/HEADTRACKING_PRELOG.md).
+- **Fixed:** the last row of a page could stay cut off, without a scroll bar to reach it, when the PC was busy or the display scaling high. Seen on the Stream page (the OpenTrack address) and on the Device page (a button). `[OFFLINE]`
+- **Fixed: Uninstall left some things behind.** `[OFFLINE]`
+  - The empty folder `/data/local/tmp/odji/dvr` stayed, seen on the goggles after an uninstall. It goes now. With recordings in it, it stays, and the result says so.
+  - A Persistent Root that had switched itself off left its script and logs in `/cache/upgrade_test`. They go too. A start command for another program's script stays; before, Uninstall could delete it.
+  - Some files were only removed if something else of the app was found as well. Everything Uninstall removes from `/data` is now also looked for.
+  - The messages no longer say "100% stock": the app doesn't look for other mods.
+- **Fixed: two waits on the goggles never saw what they waited for.** The goggles' `grep` finds nothing when it gets two `-e` patterns, seen on an N3 on 2026-12-30; both commands now use one `-E` pattern. `[OFFLINE]`
+  - Stopping a recording from the PC while the recorder still started didn't wait for it.
+  - When the goggles refused to open `/vendor` for the menu install, the app waited until its time was up and then named a timeout, not the reason.
+- **Fixed: two apps on the same goggles could write to `/vendor` at the same time,** for example the window and the command line. `[OFFLINE]`
+  - The second app took the first one's open window for its own, wrote in it, and closed it. Now each window belongs to the app that opened it, the goggles check that right before every write, and the second app says that another change is running.
+  - A clean-up or a way back that failed on the goggles counted as done, because DJI's service doesn't return a result. The result now comes back in a file. (A failed install was noticed before too, by its checksums.)
+  - If the program on the goggles that closes `/vendor` was killed, `/vendor` stayed writable until a restart. The next menu change closes it.
+  - Uninstall doesn't start while another app changes `/vendor`.
+- **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
+- **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
+
 ## [0.7.2] — (2026-12-30)
 
 Hotfix release on `main` (`v0.7.1` + fixes from the review of v0.7.1). **Nothing here has run on goggles:** an untethered SD-card recording is still to be tested. `[OFFLINE]` below means code and tests for a PC only. On a PC, five real `.MOV` clips from a Goggles N3 passed the structural checks (including `stsz`, `stsc`, `stco`/`co64`, `stts`, `stsd`, and `mdhd`/`mvhd` timescales).

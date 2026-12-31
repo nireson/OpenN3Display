@@ -125,5 +125,5 @@ The wire format from sender to receiver is unchanged. The receiver can now send 
 
 The PC-to-goggles streaming path is now at its **25–30 ms** 60 Hz floor with zero `/vendor` writes. Remaining Phase-2 exploration targets are documented in dedicated guides:
 - **Analog FPV Input on N3:** [ANALOG_RESEARCH.md](ANALOG_RESEARCH.md)
-- **Head-Tracking (9-DOF M7 IMU → PC OpenTrack UDP) & Hardware Census:** [HARDWARE_AND_HEADTRACKING.md](HARDWARE_AND_HEADTRACKING.md)
+- **Head tracking for PC games:** done, measured on one N3 on 2026-12-28. Source and measurements: [HARDWARE_AND_HEADTRACKING.md](HARDWARE_AND_HEADTRACKING.md) §5.4 (the same file has the hardware census). For users: [HEAD_TRACKING.md](HEAD_TRACKING.md)
 - **On-Goggles OSD:** battery and SoC temperature are shown on `gfx0` already (§3.6, item 6). PC FPS and bitrate are still open.

@@ -23,7 +23,7 @@ from . import bundle as _bundle, package_check
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
-from .device import PERSIST_UNKNOWN, DeviceController
+from .device import DEVICE_MENU_SUPERVISOR, DEVICE_SCRATCH, PERSIST_RECORD, PERSIST_UNKNOWN, DeviceController
 from .paths import bundled_analog_dir
 
 FPV_BANDS: dict[str, list[int]] = {
@@ -43,14 +43,14 @@ STAMP_FORMAT = 1
 
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
-DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
+DVR_FOLDER = "/data/local/tmp/odji/dvr"  # recordings of older versions and of our bench tests
 DVR_ROOTS = (
     "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
     "/mnt/media_rw/sdcard0/DCIM/OpenN3Display",
     "/sdcard/DCIM/OpenN3Display",
     "/mnt/media_rw/emulated/DCIM/OpenN3Display",
-    "/data/local/tmp/odji/dvr",
+    DVR_FOLDER,
     "/mnt/media_rw/sdcard0/DCIM/AnalG3N",
     "/sdcard/DCIM/AnalG3N",
 )
@@ -133,6 +133,7 @@ MENU_BINARIES = {
     "s2_sdr_daemon": "odji_s2_sdr_daemon",
     "n3_analog_disp": "odji_n3_analog_disp",
     "n3_lk_load": "odji_n3_lk_load",
+    "n3_head_rx": "odji_n3_head_rx",
     "mod_n3_menu.so": "mod_n3_menu.so",
 }
 # Everything the /vendor transaction stages, verifies, renames and removes.
@@ -161,6 +162,19 @@ MENU_VERIFIED_MARK = "/data/dji/.n3_menu_verified"
 VENDOR_GUARD_SCRIPT = "/data/dji/.n3_vendor_guard.sh"
 VENDOR_TXN_LOCK = "/data/local/tmp/odji/vendor_txn"
 VENDOR_RW_MAX_SEC = 180
+
+# What Uninstall Everything looks for in /data and removes: one list for both, so that nothing is removed
+# without being looked for. DEVICE_SCRATCH is handled apart, because recordings in DVR_FOLDER stay.
+BUNDLE_LEFTOVERS = (
+    f"{DEVICE_ANALOG_HOME} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} {_bundle.BOOT_HOOK} /data/dji/glasses_menu.log "
+    "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
+    f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {PERSIST_RECORD}"
+)
+SCRATCH_LEFTOVERS = (
+    "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/run_pcd_exp.sh "
+    "/data/local/tmp/pc-display* /data/local/tmp/ui.out /data/local/tmp/v0.log "
+    "/data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_*"
+)
 
 # Analog/DVR must be idle before /vendor changes. Menu sessions run the flat
 # /vendor/odji_* names (comm is cut to 15 chars, so `pgrep -x` misses them) and
@@ -194,43 +208,115 @@ SD_CARD_CHECK = (
     '[ "$sd" != "$(stat -c %d /mnt/media_rw 2>/dev/null)" ]; }'
 )
 
-# Device-owned /vendor rw window (runs as su). It takes a mkdir lock tagged with
-# boot_id and pid, remounts rw, and remounts ro when the host writes "done", when
-# the deadline passes, or on INT/TERM. It ignores SIGHUP so an adb kill-server,
-# PC sleep or USB unplug cannot leave /vendor writable until the next reboot.
-_VENDOR_GUARD = r"""#!/system/bin/sh
-L=""" + VENDOR_TXN_LOCK + r"""
+# The lock of the /vendor window. Two apps may talk to the same goggles, so it names its owner: $T is a token
+# that each opening makes up anew. Only the caller that knows it may write to /vendor (_write_vendor) or close
+# the window, and nobody remounts /vendor without holding the lock. boot_id and pid are where older versions look.
+_VENDOR_LOCK_SH = r"""L=""" + VENDOR_TXN_LOCK + r"""
 B=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-now=$(date +%s)
-if ! mkdir "$L" 2>/dev/null; then
+own() { o=; { read -r o < "$L/owner"; } 2>/dev/null; [ -n "$T" ] && [ "$o" = "$T" ]; }
+is_ro() {
+    while read -r dev at type opt rest; do
+        [ "$at" = /vendor ] && case ",$opt," in *,ro,*) return 0 ;; esac
+    done < /proc/mounts
+    return 1
+}
+take() {  # 1: there is a lock already, 2: it could not be written (/data full), or another guard moved it away
+    mkdir "$L" 2>/dev/null || return 1
+    { echo "$B" > "$L/boot_id"; echo "$$" > "$L/pid"; echo "$T" > "$L/owner"; } 2>/dev/null
+    own || return 2
+}
+held() {  # by a guard that still runs, or one that has not written its pid yet
     ob=$(cat "$L/boot_id" 2>/dev/null); op=$(cat "$L/pid" 2>/dev/null)
-    age=$(( now - $(stat -c %Y "$L" 2>/dev/null || echo 0) ))
-    if [ "$ob" = "$B" ] && [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then echo BUSY; exit 3; fi
-    if [ "$ob" = "$B" ] && [ -z "$op" ] && [ "$age" -lt 30 ]; then echo BUSY; exit 3; fi
-    rm -rf "$L"
-    mkdir "$L" 2>/dev/null || { echo BUSY; exit 3; }
-fi
-echo "$B" > "$L/boot_id"
-echo "$$" > "$L/pid"
+    if [ -n "$op" ] && [ "$ob" = "$B" ]; then kill -0 "$op" 2>/dev/null; return; fi
+    [ -z "$ob" ] || [ "$ob" = "$B" ] || return 1
+    [ $(( $(date +%s) - $(stat -c %Y "$L" 2>/dev/null || echo 0) )) -lt 30 ]
+}
+"""
+
+# Device-owned /vendor rw window (runs as su; arguments: seconds, token). It takes the lock, remounts rw, and
+# remounts ro when the host writes its token to "done", when the deadline passes, when the lock is lost, or on
+# INT/TERM. It ignores SIGHUP so an adb kill-server, PC sleep or USB unplug cannot leave /vendor writable until
+# the next reboot. The braces make the shell read all of it first: another app may replace the file meanwhile.
+_VENDOR_GUARD = r"""#!/system/bin/sh
+{
+T=$2
+""" + _VENDOR_LOCK_SH + r"""
 close_ro() {
-    trap - EXIT INT TERM
-    i=0
-    while [ "$i" -lt 3 ]; do
+    trap '' INT TERM
+    trap - EXIT
+    while :; do
+        # Without the lock (somebody deleted it) take it back first. If another guard has it, that one closes.
+        # A folder without a pid is just being made or deleted: look again.
+        own || take
+        if [ $? = 1 ]; then
+            p=$(cat "$L/pid" 2>/dev/null)
+            if [ -z "$p" ]; then
+                [ ! -d "$L" ] || ! held || { sleep 1; continue; }
+            elif [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; then
+                return
+            fi
+        fi
+        is_ro && break
         mount -o remount,ro /vendor 2>/dev/null
-        grep ' /vendor ' /proc/mounts | grep -q ' ro[ ,]' && break
-        sleep 1; i=$((i + 1))
+        is_ro && break
+        sleep 1  # busy: a program still runs a deleted file, or a write is not done. Never leave it writable.
     done
-    rm -rf "$L"
+    [ "$(cat "$L/pid" 2>/dev/null)" != $$ ] || rm -rf "$L"
 }
 trap '' HUP
+[ -n "$T" ] || { echo FAIL no token; exit 1; }
+stale=
+if [ -d "$L" ]; then
+    held && { echo BUSY; exit 3; }
+    stale=1
+    mv "$L" "$L.$T" 2>/dev/null && rm -rf "$L.$T"
+fi
+take
+case $? in
+1) echo BUSY; exit 3 ;;
+2)
+    sleep 1
+    p=$(cat "$L/pid" 2>/dev/null)
+    if [ -d "$L" ] && { [ -z "$p" ] || [ "$p" = $$ ]; }; then rm -rf "$L"; echo FAIL no lock; exit 1; fi
+    echo BUSY; exit 3 ;;
+esac
+# Two guards can find the same stale lock, and the slower one then moves the new lock away. Let that happen first.
+[ -z "$stale" ] || sleep 1
+own || { echo BUSY; exit 3; }
 trap close_ro EXIT
 trap 'exit 1' INT TERM
 mount -o remount,rw /vendor || { echo FAIL; exit 1; }
-: > "$L/ready"
+echo "$T" > "$L/ready" || { echo FAIL; exit 1; }
 i=0
-while [ ! -e "$L/done" ] && [ "$i" -lt "${1:-""" + str(VENDOR_RW_MAX_SEC) + r"""}" ]; do sleep 1; i=$((i + 1)); done
+while own && [ "$i" -lt "${1:-""" + str(VENDOR_RW_MAX_SEC) + r"""}" ]; do
+    d=; { read -r d < "$L/done"; } 2>/dev/null
+    [ "$d" != "$T" ] || break
+    sleep 1; i=$((i + 1))
+done
 exit 0
+}
 """
+
+# The host's half: ask the own guard to close and wait for it. If it is gone or can't, remount here, but only with
+# the lock. CLOSED: /vendor is ro, or writable only for the window of another caller.
+_VENDOR_CLOSE = _VENDOR_LOCK_SH + r"""
+own && echo "$T" > "$L/done"
+i=0; while own && [ $i -lt 40 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done
+i=0
+while [ $i -lt 3 ] && ! is_ro; do
+    own || take || { [ $? != 2 ] || rm -rf "$L"; break; }
+    mount -o remount,ro /vendor
+    is_ro || sleep 1
+    i=$((i + 1))
+done
+# Read-only counts once the guard has gone too: it may still wait for its own "rw".
+alive() { p=; { read -r p < "$L/pid"; } 2>/dev/null; [ -n "$p" ] && [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; }
+i=0; while own && alive && [ $i -lt 20 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done
+if own; then
+    if is_ro && ! alive; then rm -rf "$L"; echo CLOSED; else echo OPEN; fi
+elif is_ro || { [ -d "$L" ] && held; }; then echo CLOSED
+else echo OPEN; fi
+true"""
 
 
 def _menu_transaction(remove: bool = False) -> str:
@@ -341,6 +427,7 @@ class AnalogController:
         self.cfg = cfg
         self.dev = DeviceController(cfg, on_log=on_log)
         self.on_log = on_log or (lambda _m: None)
+        self._vendor_token = ""  # of the /vendor window this app opened last
 
     def _has_adb(self) -> bool:
         try:
@@ -461,7 +548,8 @@ class AnalogController:
         self.dev.shell(
             "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null; "
             "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
-            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start; true"
+            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
+            "/data/local/tmp/odji/head_start; true"
         )
         self.dev.shell("setprop dji.glasses_service 0")
         for _ in range(25):
@@ -486,70 +574,116 @@ class AnalogController:
         return any(" ro," in line or "(ro," in line or " ro " in line for line in out.splitlines())
 
     def _open_vendor_window(self) -> tuple[bool, str]:
-        """Start the device-side guard that owns the /vendor rw window and wait until rw."""
+        """Start the device-side guard that owns the /vendor rw window and wait until rw.
+
+        False means that nothing of ours is open: a window that may have opened all the same is closed here.
+        """
         ok, msg = self.dev.ensure_scratch()
         if not ok:
             return False, msg
+        token = uuid.uuid4().hex[:16]
+        new, log = f"{DEVICE_SCRATCH}/vendor_guard.{token}", f"{DEVICE_SCRATCH}/vendor_txn.{token}.log"
+        # Renamed into place: another app may be starting its guard from this file right now.
         stage = self.dev.shell(
-            f"cat > {VENDOR_GUARD_SCRIPT} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {VENDOR_GUARD_SCRIPT}"
+            f"cat > {new} << 'EOF'\n{_VENDOR_GUARD}EOF\nchmod 700 {new} && mv -f {new} {VENDOR_GUARD_SCRIPT}"
         )
         if stage.returncode:
             return False, "Failed staging the /vendor guard."
-        log = "/data/local/tmp/odji/vendor_txn.log"
-        r = self.dev.shell(
-            f"rm -f {log}; "
-            f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} </dev/null >{log} 2>&1 & "
-            "i=0; while [ $i -lt 50 ]; do "
-            f"[ -e {VENDOR_TXN_LOCK}/ready ] && {{ echo VENDOR_RW_READY; exit 0; }}; "
-            f"grep -q -e BUSY -e FAIL {log} 2>/dev/null && {{ cat {log}; exit 1; }}; "
-            "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; echo TIMEOUT; exit 1",
-            timeout=20.0,
-        )
+        self._vendor_token = token
+        try:
+            r = self.dev.shell(
+                f"nohup /system/bin/sh {VENDOR_GUARD_SCRIPT} {VENDOR_RW_MAX_SEC} {token} </dev/null >{log} 2>&1 & g=$!; "
+                f"end() {{ cat {log}; mv -f {log} {DEVICE_SCRATCH}/vendor_txn.log; }}; "
+                "i=0; while [ $i -lt 50 ]; do "
+                f"r=; {{ read -r r < {VENDOR_TXN_LOCK}/ready; }} 2>/dev/null; "
+                f'[ "$r" = {token} ] && {{ end; echo VENDOR_RW_READY; exit 0; }}; '
+                f"grep -q -E 'BUSY|FAIL' {log} 2>/dev/null && {{ end; exit 1; }}; "
+                "usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; kill $g 2>/dev/null; end; echo TIMEOUT; exit 1",
+                timeout=20.0,
+            )
+        except BaseException:
+            self._close_vendor_window()
+            raise
         if r.returncode == 0 and "VENDOR_RW_READY" in (r.stdout or ""):
             return True, ""
         why = (r.stdout or r.stderr or "").strip()
-        if "BUSY" in why:
+        if "BUSY" in why.split():
             return False, "Another /vendor transaction is still active on the goggles."
-        return False, f"Failed remounting /vendor read-write ({why or 'no answer'})."
+        msg = f"Failed remounting /vendor read-write ({why or 'no answer'})."
+        if not self._close_vendor_window():
+            msg += " Could not verify /vendor read-only."
+        return False, msg
+
+    def _write_vendor(self, command: str) -> tuple[int, str]:
+        """Run ``command`` in dji_services, once, and only while our own window is open. Returns its exit code.
+
+        The check is on the goggles, right before the write: this PC may have slept past the deadline, and the
+        window that is open now may be another app's. DJI's service gives no exit code back and can run a command
+        twice, so the first run claims the window with mkdir and leaves its code in the lock. One write per window.
+        """
+        token = self._vendor_token
+        rc, err = self.dev.run_in_dji_services(
+            f'cd {VENDOR_TXN_LOCK}&&read r<ready&&[ "$r" = {token} ]&&mkdir run&&{{ {command};echo $?>rc;}}'
+        )
+        if rc:
+            return rc, err
+        r = self.dev.shell(
+            f"cd {VENDOR_TXN_LOCK} 2>/dev/null || exit 0; i=0; "
+            "while [ ! -s rc ] && [ -d run ] && [ $i -lt 100 ]; do usleep 100000 2>/dev/null || sleep 1; i=$((i + 1)); done; "
+            "cat owner rc 2>/dev/null; rm -f rc",
+            timeout=30.0,
+        )
+        answer = (r.stdout or "").split()
+        if len(answer) != 2 or answer[0] != token or not answer[1].isdigit():
+            return 1, "the goggles did not confirm the change; the /vendor window may have been closed before it"
+        return int(answer[1]), ""
 
     def _close_vendor_window(self) -> bool:
-        """Tell the device guard to remount ro, then verify; fall back to a direct remount."""
-        try:
-            self.dev.shell(
-                f"[ -d {VENDOR_TXN_LOCK} ] && : > {VENDOR_TXN_LOCK}/done; "
-                f"i=0; while [ -d {VENDOR_TXN_LOCK} ] && [ $i -lt 40 ]; do usleep 100000 2>/dev/null || sleep 1; "
-                "i=$((i + 1)); done; true",
-                timeout=15.0,
-            )
-        except Exception:
-            pass
+        """End our own window. True if /vendor is read-only again, or writable only for another app's window."""
         for _ in range(3):
             try:
-                if self._vendor_is_ro():
-                    return True
-                self.dev.shell("mount -o remount,ro /vendor")
+                out = self.dev.shell(f"T={self._vendor_token}\n{_VENDOR_CLOSE}", timeout=20.0).stdout or ""
             except Exception:
                 continue
-        try:
-            return self._vendor_is_ro()
-        except Exception:
-            return False
+            if "CLOSED" in out:
+                return True
+            if "OPEN" in out:
+                return False
+        return False
+
+    def _vendor_lock_there(self) -> bool:
+        return "LOCK" in (self.dev.shell(f"[ -d {VENDOR_TXN_LOCK} ] && echo LOCK").stdout or "")
+
+    def _heal_vendor_window(self) -> bool:
+        """True if /vendor is read-only. One that a killed guard left writable, with its lock, is closed first."""
+        if self._vendor_is_ro():
+            return True
+        if not self._vendor_lock_there():
+            return False  # somebody else's doing, not a window of the app
+        return self._open_vendor_window()[0] and self._close_vendor_window() and self._vendor_is_ro()
 
     def _menu_phase(self, phase: str) -> tuple[bool, str]:
         if phase not in ("apply", "finish", "rollback") or not self._vendor_is_ro():
             return False, "Unsafe transaction phase or /vendor not read-only."
-        ok, detail = False, ""
+        if phase != "finish":
+            # Both replace or delete the reader's file. A stream may have asked for its reader again since the last
+            # look; now nothing is left that would answer. At "finish" the new menu runs, and its reader may stay.
+            ended, why = self.dev.stop_head_reader()
+            if not ended:
+                return False, why
+        ok = opened = False
+        detail = ""
         try:
             opened, detail = self._open_vendor_window()
             if opened:
-                rc, error = self.dev.run_in_dji_services(f"/system/bin/sh {MENU_COMMIT_SCRIPT} {phase}")
+                rc, error = self._write_vendor(f"/system/bin/sh {MENU_COMMIT_SCRIPT} {phase}")
                 ok = rc == 0
                 if not ok:
                     detail = f"Transactional /vendor menu commit failed ({phase}, rc={rc}): {error}"
         except Exception as exc:
             detail = f"Menu {phase} interrupted: {exc}"
         finally:
-            if not self._close_vendor_window():
+            if opened and not self._close_vendor_window():
                 ok = False
                 detail += " Could not verify /vendor read-only."
         return ok, detail
@@ -587,6 +721,10 @@ class AnalogController:
         phase = self._pending_menu_transaction()
         if phase is None:
             return True, ""
+        # Both phases delete files the reader may run from. An install gets here before _change_menu checks.
+        ok, why = self.dev.stop_head_reader()
+        if not ok:
+            return False, why
         self.on_log(f"Found an interrupted /vendor menu transaction; running {phase}...")
         if not self._stage_commit_script(remove=True):
             return False, "Failed staging the menu recovery script."
@@ -606,7 +744,7 @@ class AnalogController:
         ok, msg = self._ensure_adb()
         if not ok:
             return False, msg
-        if not self._vendor_is_ro():
+        if not self._heal_vendor_window():
             return False, "/vendor is not mounted read-only."
         try:
             ok, msg = self._recover_menu_transaction()
@@ -615,7 +753,7 @@ class AnalogController:
         return ok, msg or "No interrupted menu transaction found."
 
     def menu_preflight(self, remove: bool = False, *, check_backup: bool = True) -> tuple[bool, str]:
-        """Everything that must be true before a menu install or removal. Changes nothing."""
+        """Everything that must be true before a menu install or removal. Changes no file on /vendor."""
         compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
         if not compat.ok:
             return False, compat.reason
@@ -628,7 +766,7 @@ class AnalogController:
         st = self.dev.query_status()
         if st.battery_percent is None or st.battery_percent < 40:
             return False, "Menu changes require a verified charge of at least 40%."
-        if not self._vendor_is_ro():
+        if not self._heal_vendor_window():
             return False, "/vendor is not mounted read-only."
         if not self.is_idle():
             return False, "Stop Analog and recording before changing the menu."
@@ -648,6 +786,9 @@ class AnalogController:
         ok, msg = self.menu_preflight(remove)
         if not ok:
             return False, msg
+        ok, why = self.dev.stop_head_reader()
+        if not ok:
+            return False, why
         try:
             recovered, recover_msg = self._recover_menu_transaction()
         except Exception as exc:
@@ -785,6 +926,8 @@ class AnalogController:
         if ok:
             ok, msg = self.menu_preflight()
         if ok:
+            ok, msg = self.dev.stop_head_reader()  # _change_menu asks too, but only after all the copying
+        if ok:
             ok, msg = self.undo_unfinished_install()
         if ok:
             ok, msg = _bundle.stage_bundle(self.dev)
@@ -884,13 +1027,12 @@ class AnalogController:
             + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
             + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
-            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
-            "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ] "
-            f"|| [ -e {_bundle.PREV_DIR} ] || [ -e {_bundle.STAGE_DIR} ]) && echo BUNDLE=1 || echo BUNDLE=0; "
-            "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
-            "|| [ -e /data/local/tmp/run_pcd_exp.sh ] "
-            "|| ls /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* /data/local/tmp/pc-display* >/dev/null 2>&1) "
-            "&& echo SCRATCH=1 || echo SCRATCH=0",
+            f'for f in {BUNDLE_LEFTOVERS}; do [ ! -e "$f" ] || echo BUNDLE=1; done; '
+            f'for f in {SCRATCH_LEFTOVERS}; do [ ! -e "$f" ] || echo SCRATCH=1; done; '
+            # The recordings alone are no leftover. An empty folder for them is.
+            f"if [ -n \"$(ls -A {DVR_FOLDER} 2>/dev/null)\" ]; then echo CLIPS=1; "
+            f"[ -z \"$(ls -A {DEVICE_SCRATCH} | grep -vx dvr)\" ] || echo SCRATCH=1; "
+            f"else [ ! -e {DEVICE_SCRATCH} ] || echo SCRATCH=1; fi",
             timeout=12.0,
         )
         if probe.returncode != 0:
@@ -905,6 +1047,7 @@ class AnalogController:
         has_exp = "EXP=1" in out
         has_bundle = "BUNDLE=1" in out
         has_scratch = "SCRATCH=1" in out
+        kept = f"\n\nYour recordings in {DVR_FOLDER} are still there." if "CLIPS=1" in out else ""
         has_persist, persist_detail = self.dev.check_persistent_root()
         if persist_detail.startswith(PERSIST_UNKNOWN):
             if package_check.INCOMPLETE in persist_detail:
@@ -912,6 +1055,19 @@ class AnalogController:
             return False, (
                 "Nothing was removed, because the app couldn't ask the goggles about Persistent Root. "
                 f"Check the USB driver on the Device page, then try again. ({persist_detail})"
+            )
+
+        # Before anything goes: the reader's marker and the scripts that would repeat its stop are deleted below.
+        reader_ended, why = self.dev.stop_head_reader()
+        if not reader_ended:
+            return False, f"Nothing was removed. {why}"
+
+        # The lock is in the folder that goes at the end. A window that is open needs it, and so does one that a
+        # killed guard left open.
+        if self._vendor_lock_there() and not self._heal_vendor_window():
+            return False, (
+                "Nothing was removed. Another app is changing /vendor on the goggles right now. "
+                "Try again in 3 minutes; if that doesn't help, restart the goggles."
             )
 
         removed: list[str] = []
@@ -959,12 +1115,11 @@ class AnalogController:
             self._stop_glasses_clean()
             opened_e, why_e = self._open_vendor_window()
             if not opened_e:
-                self._close_vendor_window()
                 errors.append(f"Remove legacy OMX mod: {why_e}")
             else:
                 rc_e, err_e = 1, "interrupted"
                 try:
-                    rc_e, err_e = self.dev.run_in_dji_services("rm -f /vendor/mod_pc_display_exp.so && sync")
+                    rc_e, err_e = self._write_vendor("rm -f /vendor/mod_pc_display_exp.so && sync")
                 finally:
                     self._close_vendor_window()
                 still_exp = self.dev.shell("[ -e /vendor/mod_pc_display_exp.so ] && echo EXISTS || echo GONE").stdout
@@ -981,20 +1136,21 @@ class AnalogController:
                 removed.append("Persistent Root (/cache/upgrade_test/)")
             else:
                 errors.append(f"Remove Persistent Root: {msg_p}")
+        else:
+            # Its files can stay behind after it has switched itself off.
+            ok_p, msg_p = self.dev.clear_persistent_root_leftovers()
+            if not ok_p:
+                errors.append(f"Remove what is left of Persistent Root: {msg_p}")
 
         if has_bundle or has_scratch or has_persist or has_menu or has_exp or has_sup:
             self.on_log("Removing /data/dji/analog/, /data/dji/on_boot.sh, and scratch files...")
             r_rm = self.dev.shell(
                 "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null || true; "
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
-                f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
-                "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
-                f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
-                "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
-                "/data/local/tmp/run_pcd_exp.sh /data/local/tmp/pc-display* /data/local/tmp/ui.out "
-                "/data/local/tmp/v0.log /data/local/tmp/sdr-* /data/local/tmp/s2_* /data/local/tmp/n3_* || exit 1; "
+                f"rm -rf {BUNDLE_LEFTOVERS} {SCRATCH_LEFTOVERS} || exit 1; "
                 "[ ! -L /data/local/tmp/odji ] || exit 1; "
                 "[ -d /data/local/tmp/odji ] || exit 0; cd /data/local/tmp/odji || exit 1; "
+                "rmdir dvr 2>/dev/null; "  # only goes when it is empty
                 'for f in ./* ./.[!.]* ./..?*; do [ "$f" = ./dvr ] || rm -rf "$f" || exit 1; done; '
                 "cd .. && { rmdir odji 2>/dev/null || test -d odji/dvr; }",
                 timeout=15.0,
@@ -1021,16 +1177,16 @@ class AnalogController:
         if not removed:
             return (
                 True,
-                "Your goggles are already 100% stock — no OpenN3Display files were found.\n\n"
+                f"Nothing of OpenN3Display is left on your goggles.{kept}\n\n"
                 "You can safely disconnect USB and reboot your goggles to clear the temporary ADB session.",
             )
 
         items_txt = "\n".join(f"• {x}" for x in removed)
-        self.on_log("Uninstall Everything complete — goggles restored to 100% stock.")
+        self.on_log("Uninstall Everything complete.")
         return (
             True,
-            f"Successfully removed all OpenN3Display components:\n\n{items_txt}\n\n"
-            "Next step: Disconnect USB and reboot your goggles to complete restoration to 100% stock.",
+            f"Successfully removed all OpenN3Display components:\n\n{items_txt}{kept}\n\n"
+            "Next step: Disconnect USB and reboot your goggles.",
         )
 
     def is_installed(self) -> bool:
@@ -1307,9 +1463,10 @@ class AnalogController:
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
             )
             # avc.status keeps the last recording's result: say so when there is none to stop now.
+            # djirec.active alone: DJI's recorder failed and is being ended, before our own takes over.
             + (
                 "" if act == "start"
-                else "[ -f avc.request ] || grep -q -e '^recording=1' -e '^state=starting' avc.status 2>/dev/null "
+                else "[ -f avc.request ] || [ -f djirec.active ] || grep -q -E '^recording=1|^state=starting' avc.status 2>/dev/null "
                 "|| echo IDLE=1; "
             )
             + f"echo '{act}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
@@ -1326,7 +1483,7 @@ class AnalogController:
                 if act == "start"
                 # DJI's recorder that still starts cannot be stopped before it records.
                 else "while [ ! -f avc.request ] "
-                "&& grep -q -e '^recording=1' -e '^state=starting' avc.status 2>/dev/null "
+                "&& grep -q -E '^recording=1|^state=starting' avc.status 2>/dev/null "
                 "&& [ $i -lt 64 ]; do sleep 0.1; i=$((i+1)); done; "
             )
             + _show_avc_status("avc.status")

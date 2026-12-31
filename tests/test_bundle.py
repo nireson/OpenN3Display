@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import shutil
 
@@ -10,7 +11,8 @@ import pytest
 
 from fake_goggles import FakeGoggles
 from openn3display import bundle
-from openn3display.analog import MENU_FILES, VENDOR_STAMP_NAME, AnalogController
+from openn3display.analog import MENU_FILES, VENDOR_STAMP_NAME, AnalogController, _menu_transaction
+from openn3display.device import DEVICE_HEAD_RX
 from openn3display.paths import bundled_analog_dir
 
 HOME = bundle.DEVICE_ANALOG_HOME
@@ -188,6 +190,49 @@ def test_older_menu_asks_for_an_update(ctl: AnalogController, goggles: FakeGoggl
     assert ctl.install_bundle()[0]
     found = ctl.inspect()
     assert (found.data, found.menu, found.state) == ("same", "older", "older")
+
+
+def test_a_menu_from_before_the_head_tracking_reader_is_older_not_damaged(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    """As v0.7.0 left it: every file but the reader, in both places, and lists that don't name it."""
+    assert ctl.install_bundle()[0]
+    put_current_menu(goggles)
+    home, stamp_name = goggles.path(HOME), "analog.stamp"
+    (home / "n3_head_rx").unlink()
+    goggles.path(f"/vendor/{MENU_FILES['n3_head_rx']}").unlink()
+    stamp = b"".join(
+        ln for ln in (home / stamp_name).read_bytes().splitlines(True) if not ln.startswith(b"n3_head_rx=")
+    )
+    (home / stamp_name).write_bytes(stamp)
+    goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_bytes(stamp)
+    installed = bundle.sums((home / bundle.SUMS_NAME).read_text())
+    del installed["n3_head_rx"]
+    installed[stamp_name] = hashlib.sha256(stamp).hexdigest()
+    (home / bundle.SUMS_NAME).write_bytes("".join(f"{h}  {n}\n" for n, h in installed.items()).encode())
+    found = ctl.inspect()
+    assert (found.data, found.menu, found.state) == ("older", "older", "older")
+    assert found.detail == () and not found.head_reader
+
+    assert ctl.install_bundle()[0]
+    for phase in ("apply", "finish"):  # the real menu change: it also writes the file that was missing
+        r = goggles.shell(f"set -- {phase}\n{_menu_transaction()}")
+        assert r.returncode == 0, r.stderr
+    found = ctl.inspect()
+    assert (found.data, found.menu, found.state) == ("same", "same", "same")
+    assert found.head_reader
+
+
+def test_an_older_menu_can_have_the_head_tracking_reader(ctl: AnalogController, goggles: FakeGoggles) -> None:
+    put_old_install(goggles, menu=True)
+    assert not ctl.inspect().head_reader
+    reader = b"older reader"
+    goggles.path(DEVICE_HEAD_RX).write_bytes(reader)  # the path that a stream asks for
+    found = ctl.inspect()
+    assert found.menu == "older" and not found.head_reader  # left over: the app of v0.7.0 doesn't know the file
+    goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_text(f"n3_head_rx={hashlib.sha256(reader).hexdigest()}\n")
+    found = ctl.inspect()
+    assert found.menu == "older" and found.head_reader
 
 
 def test_menu_without_the_analog_files_is_damaged(ctl: AnalogController, goggles: FakeGoggles) -> None:

@@ -147,6 +147,7 @@ def _cold_boot(tmp: Path, *, ctx: str, bootmode: str, binds_after: int) -> subpr
     (tmp / "menu.so").write_text("x")
     (tmp / "pid").write_text("")
     script = _STUBS + f"""
+RUN_DIR=.
 NO_MENU=./no_menu
 PIDFILE=./pid
 echo "$$" > ./pid

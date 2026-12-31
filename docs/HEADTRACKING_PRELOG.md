@@ -1,7 +1,18 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # DJI Goggles N3 pre-log head tracking
 
-**Status — research paused, 2026-12-19.** The [harness](#harness) decodes
+**Status — history since 2026-12-28.** Head tracking now works with another
+source: DJI's orientation stream, 100 poses a second, read on the goggles by
+`n3_head_rx`. See
+[HARDWARE_AND_HEADTRACKING.md, §5.4](HARDWARE_AND_HEADTRACKING.md#54-the-working-source-orientation-stream-to-0x1e03-2026-12-28)
+and, for users, [HEAD_TRACKING.md](HEAD_TRACKING.md).
+
+This page keeps the research by NatasFX (pull request 18) as it was written.
+Nobody captured the six-byte message, so its decoder
+(`src/openn3display/headtracking.py`, `tools/read_headtracking.py`) was removed
+and the commands below no longer run. What is called open here was not pursued.
+
+**Status then — research paused, 2026-12-19.** The [harness](#harness) decodes
 copies of six-byte messages supplied by the caller. Live capture and Fast
 integration remain open. See the
 [`dji_blackbox` proposal for `burst_size: 0`](#gfly-burst-size-zero)
@@ -197,6 +208,8 @@ running against the 16 ms target, and verify stock recording after the trial.
 
 ## Harness
 
+> Removed on 2026-12-28 together with its tests. Kept here as a record.
+
 Use the Python package from the checkout with `PYTHONPATH` pointing to `src`.
 Pass an aligned binary capture containing only copies of the six-byte messages.
 
@@ -223,6 +236,9 @@ frames. File replay measures parsing and output timing. Live pipe timing
 also includes USB and producer buffering.
 
 ## Live capture and app integration (OPEN)
+
+> Not pursued. `openn3display.headtracking` in step 3 no longer exists.
+> The app's part is `src/openn3display/head_tracker.py` now, with another source.
 
 The stock topic list marks `cam_imu_motion` and `cam_imu_calib_info`
 disabled. The `imu_data` block of `dji.json` is a camera-index-6 routing

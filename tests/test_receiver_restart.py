@@ -2,7 +2,7 @@
 """A receiver that ends in the middle of a session (issue 81): the launcher logs how, and starts it again.
 
 The launcher's own functions run in a real POSIX shell. The receiver and the renderer are background processes of that
-shell; only the clock is short. No hardware."""
+shell and end with it; only the clock is short. No hardware."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -23,32 +24,53 @@ FUNCS = (SRC[SRC.index("receiver_expected() {"):SRC.index("# Menu sessions run /
          + BLOCK + _func(SRC, "lockdir_stale") + _func(SRC, "start_daemon_and_tune")).replace(
     "/proc/sys/kernel/random/boot_id", "./boot_id").replace("/system/bin/sh", "sh")
 
+# Every process that still works in the test's folder, except this shell. "kill" ends them as well.
+LEFT = r"""
+for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    [ "$p" != "$$" ] && [ "$d/cwd" -ef . ] || continue
+    echo "$p"
+    [ "${1:-}" != kill ] || kill -9 "$p"
+done
+"""
+
+
+def _left(tmp: Path, *args: str) -> list[str]:
+    return _run_sh(LEFT, tmp, *args).stdout.decode().split()
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_running(tmp_path: Path) -> Iterator[None]:
+    """A process that a test leaves behind slows down every later test on this PC."""
+    yield
+    until = time.monotonic() + 10
+    while _left(tmp_path):
+        if time.monotonic() > until:
+            pytest.fail(f"still running after the test: {_left(tmp_path, 'kill')}")
+        time.sleep(0.2)
+
+
 WORLD = r"""
 set -u
 RUN_DIR=.; START_LOCK=./start.lock; BAND=R; CH=5; FREQ=5806; DAEMON_BIN=receiver; T=0
 echo bootA > ./boot_id
+# $$ is this shell, in its background processes too: they end when it does, however that happens. It has a limit of its own:
+# when _run_sh gives up (60 s), it ends only Git's sh.exe on Windows, not the shell which that started.
+here() { kill -0 $$ 2>/dev/null; }
+limit() {
+    end=$(($(date +%s) + $LIMIT))
+    while here; do
+        [ "$(date +%s)" -lt "$end" ] || { echo "the test's shell ran into its limit" >&2; kill -9 $$; }
+        command sleep 0.5
+    done
+}
+limit >/dev/null &
 media_watch() { :; }
 daemon_running() { p="$(cat ./sdr_daemon.pid 2>/dev/null)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 daemon_has_ready_marker() { return 0; }
 flock() { echo "flock $*" >> ./locks; [ "$1" != -n ] || [ ! -e ./lock_held ]; }
-sleep() { T=$((T + 1)); echo "$1" >> ./naps; note_child "${RX_PID:-}"; world; command sleep 0.02; }
+sleep() { T=$((T + 1)); echo "$1" >> ./naps; world; command sleep 0.02; }
 world() { :; }
-SAID=
-note_child() { [ -z "$1" ] || [ "$1" = "$SAID" ] || { SAID=$1; echo "$1" >> ./pids; }; }
-# Whatever ended the test, its background processes end too. If this shell is killed, they see that themselves.
-cleanup() {
-    : > ./leave
-    last=$(($(cat ./count 2>/dev/null || echo 0) + 1)); i=1
-    while [ "$i" -le "$last" ]; do echo 0 > "./end$i"; i=$((i + 1)); done
-    for p in "${REND:-}" "${RX_PID:-}"; do
-        [ -n "$p" ] || continue
-        i=0
-        while [ "$i" -lt 250 ] && kill -0 "$p" 2>/dev/null; do command sleep 0.02; i=$((i + 1)); done
-        ! kill -0 "$p" 2>/dev/null || kill -9 "$p" 2>/dev/null
-    done
-    REND=; RX_PID=      # the numbers may belong to others from now on
-}
-trap cleanup EXIT
 # In world: the clock stands still until the receiver has ended. How long that takes depends on how busy the PC is.
 gone() { while [ -n "$RX_PID" ] && kill -0 "$RX_PID" 2>/dev/null; do command sleep 0.02; done; }
 reset_radio() { echo RESET >> ./resets; }
@@ -62,34 +84,32 @@ receiver() {
     : > ./sdr-shm.bin
     if [ "${how#stay}" != "$how" ]; then
         f=0
-        while [ ! -s "./end$n" ]; do kill -0 $$ 2>/dev/null || break; f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
-        how="$(cat "./end$n" 2>/dev/null)"
+        while [ ! -s "./end$n" ]; do here || exit 0; f=$((f + 16)); printf 'frames=%s\nbw=20\n' "$f" > ./st.$n; mv ./st.$n ./analog.status; command sleep 0.02; done
+        how="$(cat "./end$n")"
     fi
     exit "${how:-0}"
 }
-renderer() { while [ ! -e ./leave ]; do kill -0 $$ 2>/dev/null || break; command sleep 0.02; done; }
+renderer() { while [ ! -e ./leave ] && here; do command sleep 0.02; done; }
 """
 # As start-menu does it. The renderer does not hold our output: pytest waits for the end of that before it reaps a
 # killed shell, and until then the shell's number still answers.
 START = r"""
 renderer >/dev/null 2>&1 & REND=$!
-note_child "$REND"
 start_daemon_and_tune fg F 3 5765
 [ -z "$RX_PID" ] || rx_state_set watched || RX_WATCHED_SET=0
 wait_renderer "$REND"
-REND=
 echo "END T=$T TRIES=$RX_TRIES"
-cleanup
 """
 
 
-def _run(tmp: Path, plan: str, world: str, extra: str = "") -> subprocess.CompletedProcess[bytes]:
+def _run_session(tmp: Path, plan: str, world: str, extra: str = "", limit: int = 90) -> subprocess.CompletedProcess[bytes]:
     (tmp / "plan").write_bytes(plan.encode())
-    return _run_sh(WORLD + FUNCS + extra + f"\nworld() {{\n{world}\n[ $T -lt 900 ] || : > ./leave\n}}\n" + START, tmp)
+    return _run_sh(f"LIMIT={limit}\n" + WORLD + FUNCS + extra
+                   + f"\nworld() {{\n{world}\n[ $T -lt 900 ] || : > ./leave\n}}\n" + START, tmp)
 
 
 def _session(tmp: Path, plan: str, world: str, extra: str = "") -> tuple[str, str]:
-    res = _run(tmp, plan, world, extra)
+    res = _run_session(tmp, plan, world, extra)
     assert res.returncode == 0, res.stderr.decode()
     return res.stdout.decode(), res.stderr.decode()
 
@@ -104,28 +124,21 @@ def _starts(tmp: Path) -> list[tuple[int, str]]:
 
 @pytest.mark.parametrize(("ending", "to_the_end"), [(": > ./leave", True), ("exit 3", False), ("kill -9 $$", False)])
 def test_nothing_of_a_session_is_left_running(tmp_path: Path, ending: str, to_the_end: bool) -> None:
-    """The fake receiver used to write analog.status for ever in a folder that pytest had already given up."""
-    res = _run(tmp_path, "stay\nstay\n", f"""
+    """The fake receiver used to write analog.status for ever. nothing_left_running looks for what is left."""
+    res = _run_session(tmp_path, "stay\nstay\n", f"""
         [ $T != 10 ] || {{ echo 165 > ./end1; gone; }}
         [ $T != 40 ] || {{ {ending}; }}""")
     assert (b"END T=" in res.stdout) is to_the_end, res.stderr.decode()
     assert len(_starts(tmp_path)) == 2                  # the second one was still at work
-    pids = _text(tmp_path, "pids").split()
-    assert len(set(pids)) == 3, pids                    # the renderer and both receivers
-    left = _run_sh("""
-i=0
-while [ "$i" -lt 100 ]; do
-    left=
-    for p in "$@"; do ! kill -0 "$p" 2>/dev/null || left="$left $p"; done
-    [ -n "$left" ] || break
-    sleep 0.05; i=$((i + 1))
-done
-echo "LEFT:$left"
-""", tmp_path, *pids)
-    assert left.stdout.strip() == b"LEFT:", left.stdout
-    before = (_text(tmp_path, "analog.status"), (tmp_path / "analog.status").stat().st_mtime_ns)
-    time.sleep(0.3)
-    assert before == (_text(tmp_path, "analog.status"), (tmp_path / "analog.status").stat().st_mtime_ns)
+
+
+def test_a_session_that_hangs_ends_with_all_its_processes(tmp_path: Path) -> None:
+    """The receiver and the renderer never end by themselves here, and the shell waits for ever. nothing_left_running looks after it."""
+    start = time.monotonic()
+    res = _run_session(tmp_path, "stay\n", "[ $T != 5 ] || { : > ./hangs; gone; }", limit=6)
+    assert res.returncode != 0 and b"ran into its limit" in res.stderr, (res.returncode, res.stderr)
+    assert (tmp_path / "hangs").exists() and b"END T=" not in res.stdout
+    assert time.monotonic() - start < 40
 
 
 def test_signal_37_is_logged_and_the_receiver_starts_again(tmp_path: Path) -> None:

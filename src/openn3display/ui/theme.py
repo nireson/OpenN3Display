@@ -63,7 +63,7 @@ class Theme:
         self.title = (display, -self.px(28))
         self.channel = (display, -self.px(44))
         self.mono = (mono, -self.px(13))
-        self._corners: dict[tuple[int, str, str, str], tk.PhotoImage] = {}
+        self._corners: dict[tuple[int, str, str, str, str, int], tk.PhotoImage] = {}
         self._pictures: dict[str, tk.PhotoImage] = {}
         self._sheet: tk.PhotoImage | None = None
         want = round(self.scale * 100)
@@ -72,12 +72,17 @@ class Theme:
     def px(self, value: float) -> int:
         return round(value * self.scale)
 
-    def corner(self, radius: int, inside: str, outside: str, where: str) -> tk.PhotoImage:
-        """A smooth quarter circle. ``radius`` is in real pixels, ``where`` is nw, ne, sw or se."""
-        key = (radius, inside, outside, where)
+    def corner(self, radius: int, inside: str, outside: str, where: str, frame: str = "", ring: int = 0) -> tk.PhotoImage:
+        """A smooth quarter circle. ``radius`` is in real pixels, ``where`` is nw, ne, sw or se.
+
+        ``frame`` is the colour of a line ``ring`` pixels wide along the edge.
+        """
+        frame = frame or inside
+        key = (radius, inside, outside, where, frame, ring)
         img = self._corners.get(key)
         if img is None:
-            ramp = [blend(outside, inside, i / 16) for i in range(17)]
+            edge = [blend(outside, frame, i / 16) for i in range(17)]
+            ground = [blend(frame, inside, i / 16) for i in range(17)]
             rows = []
             for y in range(radius):
                 dy = radius - y - 0.5 if where[0] == "n" else y + 0.5
@@ -85,6 +90,7 @@ class Theme:
                 for x in range(radius):
                     dx = radius - x - 0.5 if where[1] == "w" else x + 0.5
                     cover = radius + 0.5 - (dx * dx + dy * dy) ** 0.5
+                    ramp, cover = (edge, cover) if cover < 1 else (ground, cover - ring)
                     row.append(ramp[round(16 * min(1.0, max(0.0, cover)))])
                 rows.append("{" + " ".join(row) + "}")
             img = tk.PhotoImage(master=self.root, width=radius, height=radius)

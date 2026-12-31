@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from typing import Callable, Sequence
+from typing import Callable, Container, Sequence
 
 from . import sprites
 from .theme import BG, BLUE, CARD, FG, INK, INK_BLUE, INK_RED, LINE, MUTED, RAISE, RED, SOFT, SUB, Theme, blend
@@ -18,11 +18,11 @@ class Box(tk.Frame):
     def __init__(self, parent: tk.Misc, theme: Theme, *, bg: str = CARD, outside: str = BG, radius: int = 20) -> None:
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
         self.theme = theme
-        r = theme.px(radius)
-        for where, relx, rely in (("nw", 0, 0), ("ne", 1, 0), ("sw", 0, 1), ("se", 1, 1)):
-            tk.Label(self, image=theme.corner(r, bg, outside, where), bd=0, bg=bg, highlightthickness=0).place(
-                relx=relx, rely=rely, anchor=where  # type: ignore[arg-type]
-            )
+        self._radius = theme.px(radius)
+        self._corners = {where: tk.Label(self, bd=0, highlightthickness=0) for where in ("nw", "ne", "sw", "se")}
+        for where, label in self._corners.items():
+            label.place(relx=int(where[1] == "e"), rely=int(where[0] == "s"), anchor=where)  # type: ignore[arg-type]
+            label.configure(image=theme.corner(self._radius, bg, outside, where), bg=bg)
 
 
 def frame(parent: tk.Misc) -> tk.Frame:
@@ -181,6 +181,81 @@ class Choice(tk.Frame):
             chip.update_button(kind="chip_on" if v == value else "chip", enabled=enabled)
 
 
+class Toggles(Choice):
+    """A row of chips, each on or off by itself."""
+
+    def __init__(self, parent: tk.Misc, theme: Theme, options: Sequence[tuple[str, str]],
+                 command: Callable[[str, bool], None]) -> None:
+        super().__init__(parent, theme, [(value, text, "") for value, text in options],
+                         lambda v: command(v, self.chips[v].kind != "chip_on"))
+
+    def show(self, on: Container[str]) -> None:
+        for value, chip in self.chips.items():
+            chip.update_button(kind="chip_on" if value in on else "chip")
+
+
+class Field(Box):
+    """One line of text that looks like a chip. ``command`` gets it on Enter and when the field is left.
+
+    Another program in front doesn't count as leaving it: people look the address up there.
+    """
+
+    def __init__(self, parent: tk.Misc, theme: Theme, command: Callable[[str], None]) -> None:
+        super().__init__(parent, theme, bg=SOFT, outside=parent["bg"], radius=12)
+        self._command = command
+        self._saved = ""
+        self.configure(height=theme.px(44))
+        self.pack_propagate(False)
+        self._ring = ring = theme.px(2)
+        ground = tk.Frame(self, bg=SOFT, bd=0, highlightthickness=0)  # what is left around it is the focus frame
+        ground.pack(fill="both", expand=True, padx=ring, pady=ring)
+        for label in self._corners.values():
+            label.lift()  # above the ground, which has square corners
+        self.entry = tk.Entry(ground, font=theme.bold, bg=SOFT, fg=FG, insertbackground=FG, selectbackground=BLUE,
+                              selectforeground=INK_BLUE, bd=0, relief="flat", highlightthickness=0)
+        self.entry.pack(fill="both", expand=True, padx=theme.px(14) - ring, pady=theme.px(8) - ring)
+        for event in ("<Return>", "<KP_Enter>"):
+            self.entry.bind(event, lambda _e: self.commit())
+        self.entry.bind("<FocusIn>", lambda _e: self._frame(BLUE))
+        self.entry.bind("<FocusOut>", self._left)
+        # A click on one of our own buttons doesn't move the focus, so the field would never be left. On release, after
+        # the button has acted: a message about a wrong address moves the page, and the button away from the mouse.
+        self.winfo_toplevel().bind("<ButtonRelease-1>", self._clicked, add="+")
+
+    def _frame(self, colour: str) -> None:
+        self.configure(bg=colour)
+        for where, label in self._corners.items():
+            label.configure(image=self.theme.corner(self._radius, SOFT, self.master["bg"], where, colour, self._ring))
+
+    def _left(self, _event: tk.Event) -> None:
+        self._frame(SOFT)
+        if str(self.tk.call("focus")) not in ("", str(self.entry)):  # "": the whole app lost the focus
+            self.commit()
+
+    def _clicked(self, event: tk.Event) -> None:
+        if event.widget is not self.entry and str(self.tk.call("focus")) == str(self.entry):
+            self.commit()
+            self.winfo_toplevel().focus_set()
+
+    def commit(self) -> None:
+        """Hand over what was typed. The field shows the saved text again until show() brings a new one."""
+        text = self.entry.get()
+        if text != self._saved:
+            self._put(self._saved)
+            self._command(text)
+
+    def show(self, saved: str) -> None:
+        typing = self.entry.get() != self._saved
+        self._saved = saved
+        if not typing:
+            self._put(saved)
+
+    def _put(self, text: str) -> None:
+        if self.entry.get() != text:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, text)
+
+
 class Select(tk.Frame):
     """A drop-down list that looks like a chip."""
 
@@ -193,7 +268,7 @@ class Select(tk.Frame):
         arrow = tk.Canvas(self, width=w, height=h, bg=SOFT, bd=0, highlightthickness=0, cursor="hand2")
         arrow.create_line(1, 1, w // 2, h - 1, w - 1, 1, fill=SUB, width=theme.px(2))
         arrow.place(relx=1.0, rely=0.5, x=-theme.px(16), anchor="e")
-        arrow.bind("<Button-1>", lambda _e: self.button.invoke())
+        arrow.bind("<ButtonRelease-1>", lambda _e: self.button.invoke())  # as the button; the menu swallows a release
         self.menu = tk.Menu(self, tearoff=False, bg=SOFT, fg=FG, activebackground=BLUE, activeforeground=INK_BLUE,
                             font=theme.body, bd=0, relief="flat", activeborderwidth=0)
 
@@ -329,13 +404,19 @@ class Scroller(tk.Frame):
         self.canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0, width=10, height=10,
                                 yscrollincrement=theme.px(24))
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.body = tk.Frame(self.canvas, bg=BG, bd=0, highlightthickness=0)
-        self._win = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        # The body lies in a frame that is as high as the body needs, but fills the canvas (minsize in fit()). It gets no
+        # fixed height: then Tk would send no event when the content grows, and its last row could stay cut off.
+        self._holder = tk.Frame(self.canvas, bg=BG, bd=0, highlightthickness=0)
+        self._holder.grid_columnconfigure(0, weight=1)
+        self._holder.grid_rowconfigure(0, weight=1)
+        self.body = tk.Frame(self._holder, bg=BG, bd=0, highlightthickness=0)
+        self.body.grid(sticky="nsew")
+        self._win = self.canvas.create_window(0, 0, window=self._holder, anchor="nw")
         self._bar = tk.Canvas(self, width=theme.px(10), bg=BG, bd=0, highlightthickness=0)
         self._shown = False
         self.canvas.configure(yscrollcommand=self._moved)
         self.canvas.bind("<Configure>", lambda _e: self.fit_soon())
-        self.body.bind("<Configure>", lambda _e: self.fit_soon())
+        self._holder.bind("<Configure>", lambda _e: self._fit_later())
         self._fit_job = ""
         self._bar.bind("<B1-Motion>", self._drag)
         self._bar.bind("<Button-1>", self._drag)
@@ -344,7 +425,14 @@ class Scroller(tk.Frame):
         """Fit now, and once more when wrapped texts have settled."""
         self.fit()
         if not self._fit_job:
-            self._fit_job = self.after(40, self._fit_again)
+            self._fit_later()
+
+    def _fit_later(self) -> None:
+        """Fit when the height has been the same for a moment. The bar makes texts wrap anew, and that changes the height:
+        judged at once, on the height from before, the bar could come and go without end."""
+        if self._fit_job:
+            self.after_cancel(self._fit_job)
+        self._fit_job = self.after(40, self._fit_again)
 
     def _fit_again(self) -> None:
         self._fit_job = ""
@@ -354,7 +442,8 @@ class Scroller(tk.Frame):
         w, h, need = self.canvas.winfo_width(), self.canvas.winfo_height(), self.body.winfo_reqheight()
         if w <= 10:
             return
-        self.canvas.itemconfigure(self._win, width=w, height=max(h, need))
+        self.canvas.itemconfigure(self._win, width=w)
+        self._holder.grid_rowconfigure(0, minsize=h)
         self.canvas.configure(scrollregion=(0, 0, w, max(h, need)))
         if (need > h + 1) != self._shown:
             self._shown = not self._shown

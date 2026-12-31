@@ -33,6 +33,7 @@ ANALOG_FILES = (
     "n3_menu_supervisor.sh",
     "mod_n3_menu.so",
     "n3_lk_load",
+    "n3_head_rx",
     "analog.stamp",
 )
 # Every bundle since v0.3.4 has these. An install without one of them is damaged;
@@ -234,6 +235,7 @@ class Installed:
     interrupted: bool = False  # an earlier install or update was cut off
     hook_current: bool = True  # the boot hook is the one this app writes
     detail: tuple[str, ...] = field(default=())
+    head_reader: bool = False  # this menu comes with the file that head tracking needs
 
     @property
     def newer(self) -> bool:
@@ -294,8 +296,9 @@ def classify(out: str, menu_files: dict[str, str], stamp: str) -> Installed:
     del want[SUMS_NAME]  # its line endings depend on the checkout; the files themselves decide
     data, bad = _compare(sums(part("D")), want, sums(part("S")), CORE_FILES)
     stamped = dict(re.findall(r"^(\S+)=([0-9a-f]{64})$", part("T"), re.M))
+    vendor = sums(part("V"))
     menu, menu_bad = _compare(
-        sums(part("V")),
+        vendor,
         {dst: want[src] for src, dst in menu_files.items()},
         {menu_files[n]: h for n, h in stamped.items() if n in menu_files},
         tuple(dst for src, dst in menu_files.items() if src in CORE_FILES),
@@ -304,5 +307,7 @@ def classify(out: str, menu_files: dict[str, str], stamp: str) -> Installed:
     hook = sums(part("H")).get(BOOT_HOOK.rsplit("/", 1)[-1], "")
     hook_current = hook == hashlib.sha256(BOOT_HOOK_TEXT.encode("ascii")).hexdigest()
     return Installed(
-        data, menu, info[1] if info else "", "CUT=1" in out, hook_current or menu == "none", (*bad, *menu_bad)
+        data, menu, info[1] if info else "", "CUT=1" in out, hook_current or menu == "none", (*bad, *menu_bad),
+        # The app of v0.7.0 doesn't know the file and leaves it behind, so the menu's own list must name it too.
+        head_reader=menu_files["n3_head_rx"] in vendor and "n3_head_rx" in stamped,
     )

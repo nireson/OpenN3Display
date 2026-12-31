@@ -70,8 +70,8 @@ def test_vendor_guard_owns_rw_window_and_remounts_ro_on_done(tmp_path: Path) -> 
     _guard_script(tmp_path)
     r = _run(
         tmp_path,
-        "sh guard.sh 20 & g=$!; i=0; while [ ! -e lock/ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; "
-        "grep -q ' rw,' mounts && echo RW_OPEN; : > lock/done; wait $g; echo rc=$?",
+        "sh guard.sh 20 me & g=$!; i=0; while [ ! -e lock/ready ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; "
+        "grep -q ' rw,' mounts && echo RW_OPEN; echo me > lock/done; wait $g; echo rc=$?",
     )
     assert "RW_OPEN" in r.stdout and "rc=0" in r.stdout, r.stdout + r.stderr
     assert (tmp_path / "mount.log").read_text().split() == ["remount,rw", "remount,ro"]
@@ -82,7 +82,7 @@ def test_vendor_guard_owns_rw_window_and_remounts_ro_on_done(tmp_path: Path) -> 
 def test_vendor_guard_remounts_ro_at_deadline_and_ignores_hangup(tmp_path: Path) -> None:
     # No host ever says "done" (USB unplugged): /vendor must still go back to ro.
     _guard_script(tmp_path)
-    r = _run(tmp_path, "sh guard.sh 1 & g=$!; sleep 0.3; kill -HUP $g 2>/dev/null; wait $g; echo rc=$?")
+    r = _run(tmp_path, "sh guard.sh 1 me & g=$!; sleep 0.3; kill -HUP $g 2>/dev/null; wait $g; echo rc=$?")
     assert "rc=0" in r.stdout, r.stdout + r.stderr
     assert (tmp_path / "mount.log").read_text().split() == ["remount,rw", "remount,ro"]
     assert not (tmp_path / "lock").exists()
@@ -93,7 +93,7 @@ def test_vendor_guard_refuses_a_live_lock_and_reclaims_a_stale_one(tmp_path: Pat
     r = _run(
         tmp_path,
         "sleep 30 & sp=$!; mkdir lock; echo boot-a > lock/boot_id; echo $sp > lock/pid; "
-        "sh guard.sh 1; echo rc=$?; kill $sp",
+        "sh guard.sh 1 me; echo rc=$?; kill $sp",
     )
     assert "BUSY" in r.stdout and "rc=3" in r.stdout, r.stdout + r.stderr
     assert not (tmp_path / "mount.log").exists()
@@ -101,7 +101,7 @@ def test_vendor_guard_refuses_a_live_lock_and_reclaims_a_stale_one(tmp_path: Pat
 
     # A lock from before a reboot (other boot_id) is stale and reclaimed.
     (tmp_path / "lock" / "boot_id").write_text("boot-old\n")
-    r = _run(tmp_path, "sh guard.sh 1; echo rc=$?")
+    r = _run(tmp_path, "sh guard.sh 1 me; echo rc=$?")
     assert "rc=0" in r.stdout, r.stdout + r.stderr
     assert (tmp_path / "mount.log").read_text().split() == ["remount,rw", "remount,ro"]
     assert not (tmp_path / "lock").exists()
@@ -112,7 +112,7 @@ def test_vendor_guard_treats_a_fresh_pidless_lock_as_busy(tmp_path: Path) -> Non
     _guard_script(tmp_path)
     (tmp_path / "lock").mkdir()
     (tmp_path / "lock" / "boot_id").write_text("boot-a\n")
-    r = _run(tmp_path, "sh guard.sh 1; echo rc=$?")
+    r = _run(tmp_path, "sh guard.sh 1 me; echo rc=$?")
     assert "BUSY" in r.stdout and "rc=3" in r.stdout
 
 
@@ -150,6 +150,7 @@ def _ctl() -> Any:
     ctl = AnalogController(StreamConfig())
     ctl.dev = MagicMock()
     ctl.dev.shell.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    ctl.dev.stop_head_reader.return_value = (True, "")
     ctl._stop_glasses_clean = MagicMock()  # type: ignore[method-assign]
     ctl._menu_phase = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     return ctl
@@ -199,6 +200,7 @@ def _menu_change_controller(finish_ok: bool) -> tuple[Any, list[str]]:
         return MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
 
     ctl.dev.shell = MagicMock(side_effect=shell)  # type: ignore[method-assign]
+    ctl.dev.stop_head_reader = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
     ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
