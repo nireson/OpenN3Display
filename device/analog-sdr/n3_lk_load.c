@@ -136,9 +136,12 @@ static int firmware_version(char out[11])
 
 static int check_profile(void)
 {
-    char dev[PROP_VALUE_MAX] = "", fw[11] = "";
+    char dev[PROP_VALUE_MAX] = "", build[PROP_VALUE_MAX] = "", fw[11] = "";
     __system_property_get("ro.product.device", dev);
     if (strcmp(dev, "e3t_zv300")) return fail(LK_E_PROFILE, "device '%s' is not e3t_zv300", dev);
+    __system_property_get("ro.build.version.incremental", build);
+    if (!lk_build_ok(build))
+        return fail(LK_E_PROFILE, "firmware %s (build '%s') is not 01.00.0900", lk_build_name(build), build);
     if (!firmware_version(fw) || strcmp(fw, "01.00.0900"))
         return fail(LK_E_PROFILE, "firmware '%s' is not 01.00.0900", fw);
     return LK_OK;

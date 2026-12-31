@@ -71,7 +71,7 @@ Expected output: `1` and `running`. If the PC link drops, the receiver brings th
 - **Persistent Root (privileged opt-in):** Writes self-rearming `/cache/upgrade_test/persist.sh` + trigger files (`UP_INFO_BLK_UP_TEST_SAVED_CMD`, `upgrade_info`) verified specifically for **DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)** — **zero `/vendor` or `/system` writes and zero `devmem`**.
 
 **Safety & Verification:**
-1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
+1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility (the build number `29024` decides; the version text can be out of date) and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
 2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or click **Check again** on the **Device** page) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
 3. **Uninstall:** the app removes Persistent Root together with Analog (**Uninstall** on the **Device** page). To remove only Persistent Root, run:
 ```powershell

@@ -439,6 +439,11 @@ static const char *pll_follow_try(void *disp_inst, int8_t plane)
     if (!prop_is("ro.product.device", "e3t_zv300") || !prop_is("dji.prop.external_version", "01.00.09.00")) {
         return "other_goggles_or_firmware";
     }
+    /* On an N3 with 01.00.1000 (build 32056) the version text still said 01.00.09.00. */
+    char build[PROP_VALUE_MAX] = "";
+    if (__system_property_get("ro.build.version.incremental", build) > 0 && strcmp(build, "29024") != 0) {
+        return "other_goggles_or_firmware";
+    }
     int (*reg_vsync)(void *, int8_t, void *, void *) =
         (int (*)(void *, int8_t, void *, void *))dlsym(RTLD_DEFAULT, "duss_hal_display_register_vsync_callback");
     if (!reg_vsync) return "no_vsync_callback";

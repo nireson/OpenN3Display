@@ -25,7 +25,8 @@ def _posix_shell() -> str:
 def test_gfsk_lifecycle(tmp_path: Path) -> None:
     shell = _posix_shell()
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    functions = launcher[launcher.index("GFSK_MARK="):launcher.index("\nstop_daemons() {")]
+    is_0900 = launcher[launcher.index("is_n3_0900() {"):launcher.index("PERF_MARK=")]
+    functions = is_0900 + launcher[launcher.index("GFSK_MARK="):launcher.index("\nstop_daemons() {")]
     # Use only the two functions, with no access to device properties.
     script = r"""
 set -eu
@@ -87,7 +88,7 @@ gfsk_restore
 def test_bg_services_lifecycle(tmp_path: Path) -> None:
     shell = _posix_shell()
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    functions = launcher[launcher.index("PERF_MARK="):launcher.index("\n# Only sessions that actually paused")]
+    functions = launcher[launcher.index("is_n3_0900() {"):launcher.index("\n# Only sessions that actually paused")]
     script = r"""
 set -eu
 RUN_DIR=.
@@ -293,6 +294,7 @@ def test_debug_memory_commands_never_touch_l1c_itcm() -> None:
 def test_guard_requires_matching_ack_and_releases(tmp_path: Path) -> None:
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
     functions = launcher[launcher.index('LEASE="'):launcher.index('\nwait_glasses_stopped() {')]
+    functions = launcher[launcher.index("is_n3_0900() {"):launcher.index("PERF_MARK=")] + functions
     prepare = functions[functions.index("prepare_live() {"):functions.index("\nstream_healthy() {")]
     attach = functions[functions.index("guarded_attach() {"):]
     # The radio is reset with the UI stopped. The UI and guard come back only

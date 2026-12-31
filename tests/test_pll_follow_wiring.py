@@ -96,7 +96,7 @@ static int sigactions, bad_set, bad_get, fail_requeue, raised, requeued, opens, 
 static void (*exit_fn[2])(void);
 static int exits, fail_exit;
 static int fail_open, fail_map, fail_sym, fail_cb, fail_thread;
-static const char *device = "e3t_zv300", *firmware = "01.00.09.00";
+static const char *device = "e3t_zv300", *firmware = "01.00.09.00", *build = "29024";
 static _Alignas(4096) uint32_t page[1024], page0[1024];
 static uint64_t clock_us = 5000000;
 static int (*vsync_cb)(void *, void *, void *);
@@ -150,7 +150,8 @@ static void *f_dlsym(void *lib, const char *name)
 }
 static int f_prop(const char *name, char *out)
 {
-    const char *v = !strcmp(name, "ro.product.device") ? device : !strcmp(name, "dji.prop.external_version") ? firmware : NULL;
+    const char *v = !strcmp(name, "ro.product.device") ? device : !strcmp(name, "dji.prop.external_version") ? firmware :
+                    !strcmp(name, "ro.build.version.incremental") ? build : NULL;
     CHECK(v);
     strcpy(out, v);
     return (int)strlen(v);
@@ -498,6 +499,7 @@ int main(int argc, char **argv)
         if (!strcmp(b, "device")) device = "e3t_zv300x";
         else if (!strcmp(b, "nodevice")) device = "";
         else if (!strcmp(b, "firmware")) firmware = "01.00.10.00";
+        else if (!strcmp(b, "build")) build = "32056";      /* with the old version text */
         else if (!strcmp(b, "open")) fail_open = 1;
         else if (!strcmp(b, "map")) fail_map = 1;
         else if (!strcmp(b, "sym")) fail_sym = 1;
@@ -520,7 +522,7 @@ int main(int argc, char **argv)
             return 0;
         }
         refused(why);
-        if (!strcmp(b, "device") || !strcmp(b, "nodevice") || !strcmp(b, "firmware")) CHECK(!opens && !dlsyms);
+        if (!strcmp(b, "device") || !strcmp(b, "nodevice") || !strcmp(b, "firmware") || !strcmp(b, "build")) CHECK(!opens && !dlsyms);
         if (strcmp(b, "thread")) CHECK(!threads);
         if (strcmp(b, "thread") && strcmp(b, "atexit") && strcmp(b, "quick") && strncmp(b, "set", 3) && strncmp(b, "get", 3)) CHECK(!sigactions);
     } else if (!strcmp(what, "late")) {          /* the signal came before the start */
@@ -565,6 +567,7 @@ def test_without_the_option_nothing_is_opened_registered_or_written(glue: Path) 
 
 @pytest.mark.parametrize("why, fault", [
     ("other_goggles_or_firmware", "device"), ("other_goggles_or_firmware", "nodevice"), ("other_goggles_or_firmware", "firmware"),
+    ("other_goggles_or_firmware", "build"),
     ("no_vsync_callback", "sym"), ("dev_mem_open", "open"), ("dev_mem_map", "map"),
     ("registers", "0x124"), ("registers", "0x12c"), ("registers", "0x1dc"), ("vsync_callback", "cb"), ("thread", "thread"),
     ("signals", "set3"), ("signals", "set37"), ("signals", "get64"), ("exit_handler", "atexit"), ("exit_handler", "quick")])

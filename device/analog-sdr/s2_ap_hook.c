@@ -16,6 +16,11 @@
  *  - F4: CMD_BENCH_TX (bench builds) reads only the capture ring, else it answers 0xe0000002
  *  - F5: opens usb0bulk10 cleanly with stock pool settings (zero unverified struct pokes)
  *  - F6: receive-only write guard blocks TXDFE (0x52080000..0x5209ffff) and CP/TX release regs
+ *
+ * -DTARGET_N3_1000 (build_hooks.ps1 -TargetN3_1000) is a bench build for N3 01.00.1000, and for 01.00.1300, whose
+ * decrypted AP and L1C images are the same. Every address in it comes from OpenDJI 804ef69 (sdr/s2_ap_hook.c, MIT),
+ * which read them from live dumps and used them on goggles. We have not run it. What has no address there is left
+ * out: the CP offload, RFIC gain, the USB request pool, slot hold, zero-seize, 4R and the antenna path table.
  */
 
 #include <stdint.h>
@@ -23,7 +28,26 @@
 #include "s2_ring_snap.h"
 #include "s2_bw5_v2.h"
 #include "sdr/s2_rate.h"
+#if defined(TARGET_N3_1000) && defined(TARGET_G3_1400)
+#error Choose one target: TARGET_N3_1000 or TARGET_G3_1400
+#endif
+#if defined(TARGET_N3_1000) && defined(ENABLE_CP_OFFLOAD)
+#error TARGET_N3_1000 has no CP hook: its addresses on 01.00.1000 are not known
+#endif
+#if defined(TARGET_N3_1000) && (defined(ODJI_QUAD_OLD_WEIGHTS) || defined(ODJI_QUAD_POWER_WEIGHTS))
+#error TARGET_N3_1000 has no QUAD: it needs the CP hook
+#endif
+/* N3_0900_LAYOUT: code with addresses that are known for N3 01.00.0900 only.
+ * HOOK_N3_1000: the same question for rules without addresses. */
+#ifdef TARGET_N3_1000
+#define HOOK_N3_1000 1
+#else
+#define HOOK_N3_1000 0
 #ifndef TARGET_G3_1400
+#define N3_0900_LAYOUT 1
+#endif
+#endif
+#ifdef N3_0900_LAYOUT
 #include "sdr/n3_path_align.h"
 #include "sdr/n3_scan_slot.h"
 #include "sdr/n3_gain_map.h"
@@ -55,6 +79,17 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #ifdef TARGET_G3_1400
 /* ---- Verified G3 (e3t_zv902, fw 01.00.1400) AP Thumb-2 symbols (bit0 = 1) ---- */
 #define STOCK_OMC_INIT   ((omc_init_fn)0x0000a625u)
+#define AP_LOG           ((ap_log_fn)0x00006409u)
+#define KAL_TASK_CREATE  ((kal_task_create_fn)0x0001e3d1u)
+#define VTASK_DELAY      ((vtask_delay_fn)0x00031809u)
+#define XTASK_GET_TICK   ((xtask_tick_fn)0x000350edu)
+#define DEV_FIND_NAME    ((dev_find_name_fn)0x0000e311u)
+#define DEV_OPEN_ID      ((dev_open_id_fn)0x0000e36du)
+#define DEV_READ         ((dev_read_fn)0x0000e399u)
+#define DEV_WRITE        ((dev_write_fn)0x0000e425u)
+#elif defined(TARGET_N3_1000)
+/* ---- N3 01.00.1000 (build 32056) and 01.00.1300 (build 38448), from OpenDJI. Only omc_init is not where G3 has it ---- */
+#define STOCK_OMC_INIT   ((omc_init_fn)0x00022d91u)
 #define AP_LOG           ((ap_log_fn)0x00006409u)
 #define KAL_TASK_CREATE  ((kal_task_create_fn)0x0001e3d1u)
 #define VTASK_DELAY      ((vtask_delay_fn)0x00031809u)
@@ -96,6 +131,13 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * and 0x733c0000+ is live DMA Ch0). */
 #define IQ_DUMP_DST        0x73280000u
 #define IQ_DUMP_MAX        0x00135000u  /* 1,265,664 B (0x73280000..0x733b4fff: 44 KiB clear below Ch0 & in CP R10!) */
+#elif defined(TARGET_N3_1000)
+/* The ring is in 0x73340000..0x733bffff, the 512 KiB that OpenDJI saw quiet on 01.00.1000. It has OpenDJI's size:
+ * 4 ms at 8 B a sample, 2 ms when every sample comes twice, so the rules for a short ring apply (IQ_RING_SHORT). */
+#define L1C_DUMP_BASE_PTR  0x712020e8u
+#define L1C_RXDFE_DUMP_CTL 0x71202f9cu
+#define IQ_DUMP_DST        0x73340000u
+#define IQ_DUMP_MAX        0x00078000u
 #else
 /* Live L1C dump base pointer (AP view of L1C DTCM 0x20001ddc), RXDFE_DUMP_CTRL & I/Q DMA buffer */
 #define L1C_DUMP_BASE_PTR  0x71201ddcu
@@ -116,6 +158,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define IQ_BW5X4_MAX       0x000b4000u
 #endif
 #define IQ_DUMP_FALLBACK   0x50020000u
+#define IQ_RING_SHORT      HOOK_N3_1000
 /* Tuning, gain tables and the command loop: size before speed (76 B of the 24 KiB). The last option keeps GCC from
  * calling memset(). Nothing on the way of the samples has it. */
 #define HOOK_SLOW __attribute__((noinline, optimize("no-move-loop-invariants", "no-schedule-insns2", \
@@ -165,6 +208,15 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define L1C_RF_CUR_NF        0x71248f7cu  /* cur_bw << 16 | cur_nf */
 #define L1C_RF_DWELL_MS      0x71248f48u  /* low16 = elapsed ms in 160 ms dwell window */
 #define L1C_RF_RX_STATE      0x71248f4cu  /* byte2 (bits 23:16): 0=deaf/muted (-30 dB), 1/2=live 5.8 GHz RX */
+#elif defined(TARGET_N3_1000)
+/* The packed scan record: G3's form at other addresses. */
+#define N3K_SCAN_SLOT0_A     0x712863a0u  /* bw0 << 16 | nf0 (stock 0x00040a00) */
+#define N3K_SCAN_SLOT1_A     0x712863a8u  /* nf1 << 16 | flag (stock 0x08560001) */
+#define N3K_SCAN_SLOT1_BW    0x712863acu  /* bw1 (stock 0x00000005) */
+#define N3K_SCAN_SLOT0_B     0x712863b4u  /* bw0 << 16 | nf0 mirror (stock 0x00040a00) */
+#define N3K_SCAN_SLOT1_B     0x712863b8u  /* bw1 << 16 | nf1 mirror (stock 0x00050856) */
+#define L1C_SCAN_BW          N3K_SCAN_SLOT0_A
+#define L1C_RF_CUR_NF        0x7124888cu  /* cur_nf in the low half; nobody has checked what the high half is */
 #else
 #define L1C_SCAN_BW          0x7125331cu
 #define L1C_SCAN_SLOT0       0x71253324u
@@ -214,7 +266,7 @@ static uint8_t  g_rx_buf[2048];
  * 8192): [5] gaps filled, [6] output bytes of the last fill, [7] last measured ring rate, unfiltered
  * (B / 2^20 DWT cycles, readmem 6118001c 4: ~206,488 = 15.36 MSPS x 8 B, ~412,977 = twice that). */
 static uint32_t g_diag[8 + 16 * 16] __attribute__((section(".bss.odji_diag")));
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
 /* Right behind g_diag (s2_ap_hook.ld): "readmem 61180420 4" is its report word. */
 static path_align_t g_path_align __attribute__((section(".bss.odji_path_align")));
 #endif
@@ -222,13 +274,21 @@ static path_align_t g_path_align __attribute__((section(".bss.odji_path_align"))
 static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM */
 #endif
 #define FM_FIELD_MAX_BYTES 327680u   /* 320 KiB = 21.33 ms @ 15.36 MSPS = full 288-line PAL / 240-line NTSC field */
+#ifdef TARGET_N3_1000
+static uint8_t  g_fm_field[131072];  /* the TX ring and no more: .bss must end inside OpenDJI's 256 KiB (0x611c0000) */
+#else
 static uint8_t  g_fm_field[FM_FIELD_MAX_BYTES];
+#endif
 
 /* Async ping-pong USB 3.0 TX ring (32 x 8 KiB = 256 KiB aliased inside g_fm_field -> ZERO extra BSS!).
  * 8 KiB slots (0.533 ms @ 15.36 MSPS, exact 4 x 2048 B CherryUSB packets) align cleanly with the
  * 1.000 ms FreeRTOS tick so odji_usb_tx_task NEVER misses a tick waiting for 32 KiB, batches up to
  * 32 KiB contiguous ready slots in one DWC3 DMA call, and slashes tail drain from ~3 ms to ~0.3 ms! */
+#ifdef TARGET_N3_1000
+#define TX_RING_SLOTS 16u
+#else
 #define TX_RING_SLOTS 32u
+#endif
 #define TX_RING_MASK  (TX_RING_SLOTS - 1u)
 #define TX_SLOT_BYTES 8192u
 static uint32_t          g_tx_len[TX_RING_SLOTS];
@@ -311,6 +371,10 @@ static uint32_t get_live_dump_base(void);
 static inline int      iq_bw5(void)       { return 0; }
 static inline uint32_t iq_ring_base(void) { return IQ_DUMP_DST; }
 static inline uint32_t iq_ring_max(void)  { return IQ_DUMP_MAX; }
+#elif defined(TARGET_N3_1000)
+static int             iq_bw5(void)       { return REG32(N3K_SCAN_SLOT1_BW) == 5u; }   /* asked for, not yet proof */
+static inline uint32_t iq_ring_base(void) { return IQ_DUMP_DST; }
+static inline uint32_t iq_ring_max(void)  { return IQ_DUMP_MAX; }
 #else
 /* 4R request word (L1C DTCM 0x2004fff4 == AP 0x7124fff4, cleared by the LK stage). The 4R wakeup stub at
  * 0x73068040 (n3_lk_load.h) reads it when L1C maps its RX chains, i.e. at a tune: not 0 = all 4 chains on
@@ -383,7 +447,7 @@ static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
     return old_wr;
 }
 
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
 /* Uncached L1C DTCM gate flag (L1C 0x2004fff0 == AP 0x7124fff0) read by our 48B
  * zero-seize + SHARERAM ring-isolation stub at 0x73068000 (0x73052e1e -> 0x7305bbf8):
  *   0 = stock pass-through (boot, tune, digital O4 restore)
@@ -451,7 +515,7 @@ static void stop_warm_dma_if_active(void)
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     cp_idle_hint();
 #endif
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
     n3_set_seize_suppress(0);
 #endif
 }
@@ -578,6 +642,9 @@ static uint32_t get_live_dump_base(void)
 /* Receive-only 5 GHz NF band validator (5.13-5.249 GHz & expanded Band 4: 5.4705-5.9695 GHz) */
 static int is_valid_n3_5g_nf(uint32_t nf)
 {
+#ifdef TARGET_N3_1000
+    if (nf < 0x0824u) return 0;                   /* where OpenDJI's range for 01.00.1000 begins */
+#endif
     if (nf >= 0x0810u && nf <= 0x0887u) return 1; /* 5130.0 .. 5249.0 MHz */
     if (nf >= 0x08ecu && nf <= 0x0adfu) return 1; /* 5470.5 .. 5969.5 MHz (all 48 analog FPV ch) */
     return 0;
@@ -989,6 +1056,16 @@ static uint32_t set_bw_code(uint32_t bw)
         (void)tune_5g_sync(cur_nf, NULL);
     }
     return REG32(L1C_RF_CUR_NF);
+#elif defined(TARGET_N3_1000)
+    /* 10 MHz only: this build cannot decode 20 MHz. L1C takes the words at its next real switch. */
+    if (bw == 4u) {
+        REG32(N3K_SCAN_SLOT0_A)  = (REG32(N3K_SCAN_SLOT0_A) & 0x0000ffffu) | (bw << 16);
+        REG32(N3K_SCAN_SLOT1_BW) = bw;
+        REG32(N3K_SCAN_SLOT0_B)  = (REG32(N3K_SCAN_SLOT0_B) & 0x0000ffffu) | (bw << 16);
+        REG32(N3K_SCAN_SLOT1_B)  = (REG32(N3K_SCAN_SLOT1_B) & 0x0000ffffu) | (bw << 16);
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
+    }
+    return REG32(L1C_SCAN_BW);
 #else
     n3_set_seize_suppress(0);
     uint32_t cur = REG32(L1C_SCAN_BW);
@@ -1002,7 +1079,9 @@ static uint32_t set_bw_code(uint32_t bw)
 static void restore_digital_stock(void)
 {
     stop_warm_dma_if_active();
+#ifndef TARGET_N3_1000
     g3_set_rx_gain_restore();
+#endif
 #ifdef TARGET_G3_1400
     g3_set_continuous_rx(0, 0);
     REG32(G3_SCAN_SLOT0_A)  = 0x00040a00u;
@@ -1010,6 +1089,12 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT1_BW) = 0x00000005u;
     REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
+#elif defined(TARGET_N3_1000)
+    REG32(N3K_SCAN_SLOT0_A)  = 0x00040a00u;
+    REG32(N3K_SCAN_SLOT1_A)  = 0x08560001u;
+    REG32(N3K_SCAN_SLOT1_BW) = 0x00000005u;
+    REG32(N3K_SCAN_SLOT0_B)  = 0x00040a00u;
+    REG32(N3K_SCAN_SLOT1_B)  = 0x00050856u;
 #else
     n3_set_seize_suppress(0);
     n3_request_4r(0u);   /* 4R request off: DJI's next tune maps its stock 2 chains */
@@ -1045,6 +1130,15 @@ static HOOK_SLOW uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT1_A) = flg | (nf << 16);
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
+#elif defined(TARGET_N3_1000)
+    const uint32_t wait_ms = 800u;
+    const uint32_t bw0 = REG32(N3K_SCAN_SLOT0_A) & 0xffff0000u;
+    const uint32_t bw1 = REG32(N3K_SCAN_SLOT1_B) & 0xffff0000u;
+    const uint32_t flg = REG32(N3K_SCAN_SLOT1_A) & 0x0000ffffu;
+    REG32(N3K_SCAN_SLOT0_A) = bw0 | nf;
+    REG32(N3K_SCAN_SLOT1_A) = flg | (nf << 16);
+    REG32(N3K_SCAN_SLOT0_B) = bw0 | nf;
+    REG32(N3K_SCAN_SLOT1_B) = bw1 | nf;
 #else
     n3_set_seize_suppress(0);
     /* Briefly unlock N3 L1C2 slot-hold (0x73029db0: b -> beq) so L1C2 tunes to the new channel! */
@@ -1066,7 +1160,7 @@ static HOOK_SLOW uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     uint32_t cur = 0u;
     uint32_t ms = 0u;
     for (; ms < wait_ms; ms++) {
-#ifdef TARGET_G3_1400
+#ifndef N3_0900_LAYOUT
         cur = REG32(L1C_RF_CUR_NF) & 0xffffu;
 #else
         cur = (REG32(L1C_RF_CUR_NF) >> 16) & 0xffffu;
@@ -1084,7 +1178,7 @@ static HOOK_SLOW uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
             g3_rfic_apply_live_spi(g_rfic_cur_r21, g_rfic_cur_r25, 0u);
         }
     }
-#else
+#elif defined(N3_0900_LAYOUT)
     if (nf0 != nf) {   /* a released hold must not leave the channel: back to nf in both slots */
         REG32(L1C_SCAN_SLOT0) = (w0 & 0x0000ffffu) | (nf << 16);
         __asm__ volatile("dsb sy\n\t" ::: "memory");
@@ -2189,7 +2283,7 @@ static void dwt_enable(void)
     REG32(0xE0001000u) |= 1u;         /* DWT_CTRL.CYCCNTENA */
 }
 
-#if defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)
+#if (defined(ENABLE_CP_OFFLOAD) && !defined(TARGET_G3_1400)) || defined(TARGET_N3_1000)
 /* Ring rate right after a cold arm at bw=5: what L1C delivers there is not known in advance.
  * Times the write pointer from its first to its last move over 3 ms, so a coarse pointer step does
  * not bias it, and leaves *io_wr_off at the newest offset. 0 = no flow. */
@@ -2299,13 +2393,24 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     /* s2_bw5_v2.h (FM flag 0x10000): its loop rules run only at 16 ring bytes per output on a ring of 2.3 or 3 ms
      * (short_ring below). 10 MHz QUAD is 8 B/sample, 4.6 ms on the same ring, and takes the normal loop although the
      * daemon sends the flag for it. */
-    const int      v2_req     = (flags & BW5V2_FM_FLAG) != 0u;
+    const int      v2_req     = !HOOK_N3_1000 && (flags & BW5V2_FM_FLAG) != 0u;
     uint32_t       sweep_left = 0u;                  /* v2: template words still to sweep in this request */
 #ifdef TARGET_G3_1400
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
     if (wait_win) {
         wait_g3_rx_active(550u);
     }
+#elif defined(TARGET_N3_1000)
+    (void)wait_win;
+    /* What this build cannot decode is refused before the radio is touched: 20 MHz, int8 I/Q, a gain in a2, and any
+     * number of antennas but one or two. */
+    const uint32_t n_ant = popcount4(ant_sel_to_mask(ant_sel));
+    if ((bw_code != 4u && (bw_code != 0u || iq_bw5())) || (flags & FM_FLG_IQ_OUT) || (n_ant != 1u && n_ant != 2u)) {
+        stop_warm_dma_if_active();
+        send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
+        return;
+    }
+    if (bw_code == 4u) (void)set_bw_code(4u);
 #else
     (void)wait_win;
     const uint32_t gain = n3_gain_unpack(bw_code);   /* a2 is a gain (n3_gain_map.h) or a bandwidth */
@@ -2366,6 +2471,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
     uint32_t cp_inflight = 0u;   /* seq of the CP job in flight (dc_fit pipeline), 0 = none */
     uint32_t cp_pub      = 0u;   /* g_tx_wr to publish once it is done, 0 = nothing */
     uint32_t stg[CP_MAX_SEG][3]; /* next job's DC segments, staged while the CP still reads seg[] */
+#else
+    const int dc_fit = 0;
 #endif
     int      dc_seeded   = 0;
     int      warm_ok     = 0;
@@ -2399,7 +2506,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             dma_total = lag;
             /* The high ring is short for the +2-tick coarse bound above (2.3 ms at 20 MHz, 4.6 ms for 10 MHz
              * QUAD4R at 8 B/sample), so time the gap with the cycle counter for both. */
-            const int lapped = (el > 31u) || ((bw5 || quad_mrc)
+            const int lapped = (el > 31u) || ((IQ_RING_SHORT || bw5 || quad_mrc)
                 ? rate_ring_lapped(end_lag, rate_bytes(DWT_CYCCNT_REG - g_warm_gf[4], g_warm_gf[6]), ring_len)
                 : (end_lag + el * (122880u << dup2) >= ring_len));
             if (lapped) {
@@ -2407,6 +2514,10 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 start_lag_b = ring_len;
                 rd_off      = wr_off;
                 dma_total   = 0u;
+                if (HOOK_N3_1000) {   /* a start for the 12-sample packers, as after a cold arm */
+                    dma_total = rd_off % RING_SNAP_ALIGN;
+                    rd_off   -= dma_total;
+                }
             }
             dc_seeded = 1;
             for (uint32_t i = 0u; i < 5u; i++) fm_state[i]  = g_warm_fm_state[i];
@@ -2430,7 +2541,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             }
         }
         g_warm_ctl = 0u;
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
         n3_set_seize_suppress(0);
 #endif
         uint32_t start_wr = 0u;
@@ -2440,7 +2551,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
             return;
         }
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
         n3_set_seize_suppress(1);
 #endif
         /* Wait 2 ms on dual_mrc / quad_mrc cold start so L1C's 1 ms ISR latches the 0x0c/0x0f mux into HW
@@ -2498,6 +2609,29 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             n3_set_seize_suppress(0);
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
             return;
+        }
+#endif
+#ifdef TARGET_N3_1000
+        {   /* The scan word says 10 MHz, but L1C changes only at its next switch: the ring's own rate decides. Only
+             * 15.36 MSPS may start, with two antennas also as repeated beats. Those fill the ring in 2 ms, so after the
+             * 3 ms of the probe its end is newer than the arm too. */
+            uint32_t meas, cls, done = 0u;
+            do {
+                meas = iq_probe_rate(base, ring_base, ring_len, &prev_wr);
+                cls  = rate_class(meas);
+            } while (bw5v2_probe_again(cls, ++done));
+            g_diag[7] = meas;
+            rd_off    = (prev_wr >= 4096u) ? prev_wr - 4096u : 0u;
+            rd_off   -= rd_off % RING_SNAP_ALIGN;   /* the AP packers take 12 samples: 256 B would tear one at every wrap */
+            dma_total = prev_wr - rd_off;
+            if (cls == 2u && dual_mrc && detect_dual_dup2((const uint32_t *)(uintptr_t)(ring_base +
+                    (((prev_wr >= 4096u ? prev_wr : ring_len) - 4096u) & ~31u))))
+                cls = 1u;
+            if (cls != 1u) {
+                rxdfe_stop_dma(base);
+                send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000006u, NULL, 0u);
+                return;
+            }
         }
 #endif
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
@@ -2575,7 +2709,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
 #endif
                 } else if (dual_mrc) {
                     dup2 = detect_dual_dup2(psrc);
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
                     if (dup2) path_align_arm(&g_path_align); /* the daemon's retune then fixes it */
 #endif
                     uint32_t ws    = dup2 ? 4u : 2u;
@@ -2660,13 +2794,13 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
      * 10 MHz dup2 DUAL start while L1C may still run 4 chains (a 4R tune that did not switch keeps the ring up).
      * 10 MHz QUAD is 8 B/sample there, 4.6 ms deep: the normal threshold, 2.5 ms of backlog and 2.1 ms left to a
      * lap. */
-    const int      short_ring = wide && ring_len != IQ_DUMP_MAX;
+    const int      short_ring = wide && (IQ_RING_SHORT || ring_len != IQ_DUMP_MAX);
     const int      bw5v2      = v2_req && short_ring;   /* s2_bw5_v2.h rules 1, 2 and 4 */
     const uint32_t snap_at = short_ring ? (bw5v2 ? ring_snap_short_v2(ring_len) : ring_snap_short(ring_len))
                                         : ring_snap_threshold(ring_len, samp_shift);
     int            v2_due     = 0;                     /* v2: a 1-tick sleep is due at the top of the loop */
     uint32_t       tx_wait    = 0u;                    /* ticks waited for a free TX slot, over all passes */
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
     if (sweep_left && !bw5v2) { n3_gain_sweep(gain, N3_GAIN_TPL_SLICE); sweep_left = 0u; }
 #endif
     int32_t  off_env = 0;
@@ -2854,7 +2988,8 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
         /* QUAD: 2048 outputs a job, so DC and weights stay fresh. At 20 MHz the CP has 40.6 cycles an output, its
          * fixed cost a job included: a reader that is a whole long job behind takes that one, to catch up. */
         const int quad_short = quad_mrc && dc_fit && !(x2 && avail_samps >= RING_SHORT_CHUNK);
-        uint32_t max_take = use_cp ? (quad_short ? 2048u : (short_ring ? RING_SHORT_CHUNK : 8192u)) : 8184u;
+        uint32_t max_take = use_cp ? (quad_short ? 2048u : (short_ring ? RING_SHORT_CHUNK : 8192u))
+                                   : (IQ_RING_SHORT && short_ring ? 4092u : 8184u);
         if (take > max_take) take = max_take;
         {
             uint32_t slot_rem_out = tx_target - tx_fill;
@@ -3048,7 +3183,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
                 last_yield_tick = XTASK_GET_TICK();
             } else if (act == BW5V2_YIELD_DUE) {
                 v2_due = 1;
-#ifndef TARGET_G3_1400
+#ifdef N3_0900_LAYOUT
             } else if (act == BW5V2_SWEEP) {
                 n3_gain_sweep(gain, BW5V2_SWEEP_STEP);
                 sweep_left -= BW5V2_SWEEP_STEP;
@@ -3072,7 +3207,7 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             g_rate_q20[rsh] = rate_ema(g_rate_q20[rsh], meas, rate_nom_q20);
             g_diag[7] = meas;
             /* bw=5 only: L1C changed the rate under a warm stream. Re-arm cold and classify again. */
-            if (bw5 && !dual_mrc && !rate_in_band(meas, rate_nom_q20)) rate_changed = 1;
+            if ((HOOK_N3_1000 || (bw5 && !dual_mrc)) && !rate_in_band(meas, rate_nom_q20)) rate_changed = 1;
         }
     }
     g_last_stream_overruns = overruns;
@@ -3221,6 +3356,12 @@ static __attribute__((noinline)) void run_iq_stream_raw(void *dev, uint32_t tota
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
     wait_g3_rx_active(1500u);
 #else
+#ifdef TARGET_N3_1000
+    if (bw_code == 5u) {   /* never hand out 10 MHz samples for a 20 MHz request */
+        send_rsp(dev, CMD_IQ_STREAM_RAW, 0xe0000004u, NULL, 0u);
+        return;
+    }
+#endif
     /* Only bw 4 (10 MHz) and 5 (20 MHz) are proven on N3; bw=3 and others hard-fault the radio. */
     if (bw_code == 4u || bw_code == 5u) (void)set_bw_code(bw_code);
 #endif
@@ -3669,7 +3810,11 @@ static HOOK_SLOW void odji_sdr_task(void *arg)
         }
         case CMD_SET_BW: {
             uint32_t bw = req->a0 & 0xffffu;
+#ifdef TARGET_N3_1000
+            if (bw != 4u) {
+#else
             if (bw != 4u && bw != 5u) {
+#endif
                 uint32_t err = 0xe0000004u;
                 send_rsp(opened, CMD_SET_BW, err, &err, 4u);
                 break;
@@ -3784,6 +3929,7 @@ static HOOK_SLOW void odji_sdr_task(void *arg)
             run_iq_field_fm(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
+#ifndef TARGET_N3_1000   /* there: 0xdead0001, never a claim that a gain was set */
         case CMD_SET_RX_GAIN: {
 #if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
             uint32_t res[4];
@@ -3802,6 +3948,7 @@ static HOOK_SLOW void odji_sdr_task(void *arg)
 #endif
             break;
         }
+#endif
         default:
             send_rsp(opened, req->cmd, 0xdead0001u, NULL, 0u);
             break;

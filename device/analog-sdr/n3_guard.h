@@ -422,10 +422,14 @@ static int guard_resolve(void) {
     return ok;
 }
 static void guard_arm(void) {
-    char model[PROP_VALUE_MAX], fw[PROP_VALUE_MAX];
+    char model[PROP_VALUE_MAX] = "", fw[PROP_VALUE_MAX] = "", build[PROP_VALUE_MAX] = "";
     __system_property_get("ro.product.device", model);
     __system_property_get("dji.prop.external_version", fw);
+    __system_property_get("ro.build.version.incremental", build);
     if (strcmp(model, "e3t_zv300") || strcmp(fw, "01.00.09.00"))
+        return;
+    /* The text can be old, the build number is not (n3_lk_load.h). */
+    if (build[0] && strcmp(build, "29024"))
         return;
     pthread_t thread;
     if (!pthread_create(&thread, NULL, guard_loop, NULL)) {

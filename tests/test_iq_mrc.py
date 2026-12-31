@@ -542,6 +542,7 @@ def test_ap_hook_job_length_of_quad(tmp_path: Path) -> None:
 #include <stdio.h>
 #include <stdint.h>
 #define RING_SHORT_CHUNK 4096u
+#define IQ_RING_SHORT 0
 int main(void)
 {
     const uint32_t behind[4] = { 2048u, 4095u, 4096u, 40000u };

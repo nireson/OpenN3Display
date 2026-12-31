@@ -538,6 +538,25 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
+            # The build number decides: on an N3 with 01.00.1000 the version text still said 01.00.09.00. All the
+            # addresses below are those of 0900, so no option opens this check. n3_lk_load.h pins the same number.
+            build="$(getprop ro.build.version.incremental 2>/dev/null || true)"
+            case "$build" in
+                ''|29024) ;;
+                *)
+                    case "$build" in
+                        32056) build_fw=01.00.1000 ;;
+                        35808) build_fw=01.00.1100 ;;
+                        38448) build_fw=01.00.1300 ;;
+                        *) build_fw=UNKNOWN ;;
+                    esac
+                    log_msg "ABORT: unsupported N3 firmware $build_fw, build $build (verified: 01.00.0900 build 29024); refusing to touch Sparrow2 RF"
+                    popup_set "ERROR" "0" "UNSUPPORTED FIRMWARE ($build_fw)" "VERIFIED: N3 01.00.0900 ONLY"
+                    popup_dwell 2000
+                    popup_clear
+                    return 1
+                    ;;
+            esac
             # A version that cannot be read is not a verified one (audit S10): the
             # compiled loader refuses it too, and its failure must not open the shell path.
             if [ "$fw_ver" != "01.00.0900" ] && [ "${ALLOW_UNVERIFIED_FW:-0}" != "1" ]; then

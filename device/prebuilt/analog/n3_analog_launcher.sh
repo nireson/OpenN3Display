@@ -270,6 +270,17 @@ restore_cpu_dvfs() {
 # sys_perf_log keeps running. Starting it again restarts DJI's DDR trace, and all four
 # kernel panics on record came 0.09-0.41 s after that (docs/ANALOG_RESEARCH.md 32.2).
 # PERF_MARK is only left by older versions, which did stop it.
+# What was tried on N3 01.00.0900 only runs there. The build number decides: on an N3 with 01.00.1000 the
+# version text still said 01.00.09.00. No build number: the text alone, as before. n3_lk_load.h pins the same number.
+is_n3_0900() {
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1
+    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 1
+    case "$(getprop ro.build.version.incremental)" in
+        ''|29024) return 0 ;;
+    esac
+    return 1
+}
+
 PERF_MARK="$RUN_DIR/sys_perf_log.saved"
 MEDIA_MARK="$RUN_DIR/media_server.saved"
 bg_services_restore() {
@@ -351,8 +362,7 @@ media_wanted() {
 MEDIA_KEPT=0
 MEDIA_PID=""
 bg_services_pause() {
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    is_n3_0900 || return 0
     [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ "$(getprop init.svc.dji_media_server)" = running ] || return 0
     if media_wanted; then
         MEDIA_KEPT=1
@@ -567,8 +577,7 @@ gfsk_restore() {
 GFSK_MIN_BOOT_SEC=20
 gfsk_pause() {
     [ "${N3_KEEP_GFSK:-0}" != 1 ] || return 0
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    is_n3_0900 || return 0
     [ "$(getprop init.svc.dji_gfsk_agent)" = running ] || return 0
     [ "$(getprop dji.gfsk_agent_service)" = 1 ] || return 0
     up_s="$(boot_age_s)"
@@ -728,8 +737,7 @@ guard_eligible() {
     # menu runs guarded too; there the receiver asks for the reset (guard_reset) and waits for guard_reset_watch.
     [ ! -e "$RUN_DIR/bw5_experimental" ] || return 1
     [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ] || return 1
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 1
+    is_n3_0900 || return 1
 }
 
 # $1: acknowledgement wait in 0.1 s ticks. A freshly started dji_glasses
