@@ -416,6 +416,60 @@ def stop_bundled_adb_server(
     return True
 
 
+# DJI's service takes one length byte: "foo;" and the command, in bytes. Older versions of the helper did not check it
+# and sent a cut-off command.
+DJI_COMMAND_MAX = 254
+
+
+def _dji_command_problem(command: str) -> str:
+    """Why DJI's service cannot run this command, or ''."""
+    try:
+        size = len(f"foo;{command}".encode())
+    except UnicodeEncodeError:
+        return "The command for the goggles contains text that cannot be sent."
+    if not command.strip() or "\0" in command:
+        return "The command for the goggles is empty or contains a zero byte."
+    if size > DJI_COMMAND_MAX:
+        return f"The command for the goggles is too long ({size} bytes, at most {DJI_COMMAND_MAX})."
+    return ""
+
+
+def _usb_choice_problem(product_prefix: object, bus: object, address: object) -> str:
+    """Why these cannot name a USB device, or ''. A wrong value must not turn into "any device"."""
+    if product_prefix is not None and not (isinstance(product_prefix, str) and product_prefix):
+        return "product_prefix must be the start of a USB product name."
+    for name, value in (("bus", bus), ("address", address)):
+        if value is not None and not (type(value) is int and 0 <= value <= 255):
+            return f"{name} must be a number from 0 to 255."
+    return ""
+
+
+class _NoSingleUsbDevice(LookupError):
+    """Not exactly one USB device matches the caller's choice."""
+
+
+def _choose_usb_device(devices, product_prefix: str | None, bus: int | None, address: int | None) -> list:
+    """The entries of the one device that matches. Windows can list a device once for each interface."""
+    chosen = []
+    for d in devices:
+        if (bus is not None and d.bus != bus) or (address is not None and d.address != address):
+            continue
+        if product_prefix is not None:
+            try:
+                product = d.product
+            except Exception:  # noqa: BLE001 - no driver or no string: not known to be the one
+                continue
+            if not isinstance(product, str) or not product.startswith(product_prefix):
+                continue
+        chosen.append(d)
+    count = len({id(d) if None in (d.bus, d.address) else (d.bus, d.address) for d in chosen})
+    if count != 1:
+        wanted = ", ".join(f"{k}={v!r}" for k, v in (("product", product_prefix), ("bus", bus), ("address", address)) if v is not None)
+        raise _NoSingleUsbDevice(f"{count} DJI devices on USB match {wanted}; nothing was sent." if count
+                                 else f"No DJI device on USB matches {wanted}.")
+    return chosen
+
+
 class DeviceController:
     """Manages ADB commands, RNDIS health, safe UI start/stop sequencing, and launcher execution."""
 
@@ -601,9 +655,26 @@ class DeviceController:
                     st.battery_percent = int(m.group(1))
         return st
 
-    def run_in_dji_services(self, command: str, timeout: float = 45.0) -> tuple[int, str]:
-        """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper."""
+    def run_in_dji_services(
+        self,
+        command: str,
+        timeout: float = 45.0,
+        *,
+        product_prefix: str | None = None,
+        bus: int | None = None,
+        address: int | None = None,
+    ) -> tuple[int, str]:
+        """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper.
+
+        Goggles, air units and remotes can share one USB ID. With ``product_prefix`` (the start of the USB product
+        name), ``bus`` or ``address`` the command goes to the one device that matches all of them; without exactly one
+        match nothing is sent and the code is 4. Without them the helper takes the first device, as before.
+        Code 2: the command or the choice cannot be sent like this, and adb was left alone.
+        """
         global _LAST_ADB_RESTART_AT
+        why = _dji_command_problem(command) or _usb_choice_problem(product_prefix, bus, address)
+        if why:
+            return 2, why
         opendji_root = find_opendji_root(self.cfg.opendji_root)
         tools_root = Path(opendji_root) / "tools" / "root"
         if not package_check.complete(opendji_root):
@@ -626,11 +697,23 @@ class DeviceController:
 
             backend = libusb_package.get_libusb1_backend()
             orig_find = usb.core.find
-            usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
+
+            def find(*a, **kw):
+                # The helper looks for its device without a way to name one, so the choice is made here.
+                kw["backend"] = kw.get("backend") or backend
+                if product_prefix is None and bus is None and address is None:
+                    return orig_find(*a, **kw)
+                every = kw.pop("find_all", False)
+                chosen = _choose_usb_device(orig_find(*a, find_all=True, **kw) or (), product_prefix, bus, address)
+                return iter(chosen) if every else chosen[0]
+
+            usb.core.find = find
 
             self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
+            except _NoSingleUsbDevice as exc:  # today's helper returns 4 for it by itself
+                rc, err = 4, str(exc)
             finally:
                 usb.core.find = orig_find
                 self.adb("start-server", timeout=20.0)

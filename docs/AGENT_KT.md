@@ -498,6 +498,13 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
     - [ ] **Receiver replaced before the first picture**: a menu session with settings other than the defaults, `kill -9` of the receiver before the picture is up. `analog_disp.log` has either `settings sent again` or `settings sent to the new receiver`, and the picture has those settings and the start's channel.
     - [ ] **After a restart**: `rx_state` reads `watched` once the picture is back, `Receiver fine for 60 s after its restart` comes only after an unbroken minute, and no `rx_state.tmp` is left at the end.
 
+26. **OpenDJI `804ef69`, phase 1** (branch `feat/opendji-integration`; `sdr/usb_async.*`, `sdr/usb_bulk.*`, `sdr/soc_temp.h`, `sdr/n3_usb_async.h`, `ua_*()` and `read_soc_temp_c()` in `s2_sdr_daemon_n3.c`, `run_in_dji_services()` in `device.py`; `tests/test_usb_async_wiring.py`, `test_dji_services_usb.py`, `test_bench_tx_bounds.py`). **Nothing of it has run on goggles.** The shipped AP hook is byte-identical.
+    - [ ] **must: the default start is as before.** 5 minutes of Analog at 20 MHz QUAD with the new receiver and no option: `analog.status` has no `usb_async` line, 60 fps, `ovr=0`, no `stream USB error` in the log.
+    - [ ] **Temperature.** `analog.status` has `temp_valid=1`, and `temp_c` lies between the lowest and the highest value of `cat /sys/devices/platform/soc/f8100000.apb/f8046000.omc/temp*` read at the same time. `[ASSUMPTION]` to check: the receiver may read `/sys/bus/platform/drivers/omc-v1/f8046000.omc/` in both ways it is started (over adb and from the menu).
+    - [ ] **`--usb-async`.** The launcher starts the receiver without options, so change that line in the copy under `/data/dji/analog` for the test and put it back afterwards. 5 minutes each at 10 and 20 MHz, QUAD: `usb_async=1`, `usb_errors=0`, `usb_fallbacks=0`, `usb_high_water` equal to `usb_depth`, no `site=18`. Compare `ovr`, `holes`, `m7lag_us`, `usb%` and `sig37` with a run without it. It may become a default only if it is better there and `usb%` stays under the limit of item 22.
+    - [ ] **`--usb-async` while the radio is reset** (a channel change, then 20 MHz to 10 MHz): the picture comes back. After a failed read the log has `--usb-async failed` once and `analog.status` has `usb_async=0`.
+    - Two DJI devices on one PC, and a transfer that never comes back, stay `[OFFLINE]`.
+
 ### 7.3 The v0.7.1 hotfix release (2026-12-29)
 
 `fix/v0.7.1-issue81-83`: `f54eabe` (issue 83) and `3807c2b` (issue 81) on `main` `b5589e7` (v0.7.0), shipped as `v0.7.1`. Branched from `main` (not `dev`) so head tracking (`n3_head_rx`) and uninstall stay out until ready. Full measurements: ANALOG_RESEARCH §56.

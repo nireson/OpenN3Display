@@ -116,12 +116,12 @@ jobs:
           if (Test-Path $odjiDir) { Remove-Item $odjiDir -Recurse -Force }
           git clone --no-checkout https://github.com/LAP87/OpenDJI.git $odjiDir
           if ($LASTEXITCODE -ne 0) { throw "Failed to clone OpenDJI" }
-          git -C $odjiDir checkout df7329008bcc5aa7f85f3a077b347ce949a42c9b
+          git -C $odjiDir checkout 804ef697a6eadf9945c5aa1c72784eb4aa00ed6d
           if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned OpenDJI commit" }
           if (-not (Test-Path (Join-Path $odjiDir "tools\root\vendor_push.py"))) {
             throw "vendor_push.py missing from OpenDJI checkout"
           }
-          Write-Host "Staged OpenDJI (df73290) at $odjiDir"
+          Write-Host "Staged OpenDJI (804ef69) at $odjiDir"
 
       - name: Build SingleExe and Portable Windows ZIPs + SHA256SUMS.txt
         shell: pwsh

@@ -787,6 +787,10 @@ def test_status_fits_and_the_menu_reads_it_back(tmp_path: Path) -> None:
 #include <stdio.h>
 #include <string.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int32_t s32; typedef unsigned long long u64; typedef long long s64;
+#include "usb_async.h"
+static struct usb_async_config g_usb_async_cfg = { 1u, 65536u, 32u };
+static struct usb_async_stats g_usb_async_stats = { ~0ULL, ~0ULL, ~0u, ~0u, ~0ULL, ~0u, 0 };
+static int g_usb_async_off;
 #define PATH_ANALOG_TMP "a"
 #define PATH_ANALOG_ST "b"
 #define ANALG3N_VERSION "10.10.10-longer"
@@ -795,7 +799,8 @@ static u32 g_rf_bw = 5u, g_rt_drops = ~0u, g_usb_halt_clears = ~0u, g_bb_band = 
 static int g_rf_hooked = 1;
 static char g_scan_mask_hex[24] = "ffffffffffffffffffffff";
 static volatile u32 g_st_on_time;
-static s32 read_soc_temp_c(void) { return -100; }
+static int temp_ok = 1;
+static int read_soc_temp_c(s32 *c) { if (temp_ok) *c = -20; return temp_ok; }
 static const char *note = "ok";
 static size_t longest; static char status[2048];
 static int write_file_atomic(const char *t, const char *p, const void *b, size_t n)
@@ -826,10 +831,18 @@ int main(void)
     g_rt_drops = 12345u;
     write_analog_status_now(1, 0, 0, 0);
     printf("%d\n", status_int(status, "rt_drops=", &drops) && drops == 12345);  /* for the renderer's give-up rule */
+    printf("%d%d ", strstr(status, "temp_valid=1\ntemp_c=-20\n") != NULL, strstr(status, "\nusb_async=1\n") != NULL);
+    temp_ok = 0; g_usb_async_off = 1;                    /* no invented temperature; the reader that failed says so */
+    write_analog_status_now(1, 0, 0, 0);
+    printf("%d%d", strstr(status, "temp_valid=0\ntemp_c=unknown\n") != NULL, strstr(status, "\nusb_async=0\n") != NULL);
+    g_usb_async_cfg.enabled = 0u;
+    write_analog_status_now(1, 0, 0, 0);
+    printf("%d\n", !strstr(status, "usb_async") && !strstr(status, "usb_chunk"));
     return 0;
 }''').split()
     assert out[:4] == ["1", "1", "16", "0"]
     assert int(out[4]) + 32 < size, (out[4], size)
+    assert out[6:] == ["11", "111"]
     assert out[5] == "1" and 'status_int(text, "rt_drops=", &r.rt_drops)' in _read("n3_analog_disp.c")
     # every word of bw_note() is known to the menu
     notes = set(re.findall(r'"([a-z_]+)"', _func("static const char *bw_note(void)\n{"))) | set(

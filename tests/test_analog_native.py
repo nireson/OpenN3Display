@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head", "usb_async", "usb_bulk", "soc_temp", "n3_usb_async"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -253,6 +253,14 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_n3_mem_guard.c"]
     elif suite == "vsync":  # exp_vsync timeline estimate + exp_race beam-race rule of the renderer (n3_vsync.h)
         sources = [ROOT / "test_n3_vsync.c"]
+    elif suite == "usb_async":  # OpenDJI's tests of the depth-N USB reader (--usb-async)
+        sources = [sdr / f"{name}.c" for name in ("test_usb_async", "usb_async", "usb_bulk")]
+    elif suite == "usb_bulk":  # and of the ordered transfer queue under it
+        sources = [sdr / f"{name}.c" for name in ("test_usb_bulk", "usb_bulk")]
+    elif suite == "soc_temp":  # temperature values of the goggles' files (soc_temp.h)
+        sources = [sdr / "test_soc_temp.c"]
+    elif suite == "n3_usb_async":  # the receiver's --usb-async options and when it uses the reader
+        sources = [sdr / f"{name}.c" for name in ("test_n3_usb_async", "usb_async", "usb_bulk")]
     elif suite == "head":  # rules of the head tracking reader: messages, records, start and stop (n3_head.h)
         sources = [ROOT / "test_n3_head.c"]
     elif suite == "iq_pipeline":  # QUAD I/Q: coherent MRC weights (n3_mrc4_iq.h) + A55 IF LPF / FM detector (n3_iq_demod.h)

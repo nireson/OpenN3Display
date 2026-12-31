@@ -56,6 +56,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pytest -v tests/test_analog_native.py -k native_replay
+          # The receiver around --usb-async, its status text and its temperature, over a usbfs that fails.
+          pytest -v tests/test_usb_async_wiring.py
           # The VIDEO0 receiver's framing loop over real loopback sockets.
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
           # Threads of the decoder and the renderer (pthreads, futexes, ThreadSanitizer): skipped on Windows.

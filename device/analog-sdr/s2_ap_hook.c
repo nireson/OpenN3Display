@@ -13,7 +13,7 @@
  *  - F1: reads live dump engine base pointer from L1C DTCM *(0x71201ddc) (fallback 0x50020000)
  *  - F2/F3: uses verified stock clock/reset sequence (base+0x34=1, 0x4000504c..0xb4=0x40060)
  *           and stock Mode A default cfg=0x00130001 (bit8=0)
- *  - F4: bounds CMD_BENCH_TX reads strictly within 0x1e8000 (no OOB past I/Q buffer)
+ *  - F4: CMD_BENCH_TX (bench builds) reads only the capture ring, else it answers 0xe0000002
  *  - F5: opens usb0bulk10 cleanly with stock pool settings (zero unverified struct pokes)
  *  - F6: receive-only write guard blocks TXDFE (0x52080000..0x5209ffff) and CP/TX release regs
  */
@@ -82,6 +82,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define MPU_RNR   0xe000ed98u
 #define MPU_RBAR  0xe000ed9cu
 #define MPU_RASR  0xe000eda0u
+/* The window that map_shareram_mpu_r12() opens; every capture ring is inside it. */
+#define SHARERAM_MPU_BASE 0x73000000u
+#define SHARERAM_MPU_END  (SHARERAM_MPU_BASE + 0x00400000u)
 
 #ifdef TARGET_G3_1400
 /* Live L1C dump base pointer (AP view of L1C DTCM 0x20002780), RXDFE_DUMP_CTRL & I/Q DMA buffer */
@@ -549,7 +552,7 @@ static void odji_usb_tx_task(void *arg)
 static void map_shareram_mpu_r12(void)
 {
     REG32(MPU_RNR)  = 12u;
-    REG32(MPU_RBAR) = 0x73000000u | 0x10u | 12u;
+    REG32(MPU_RBAR) = SHARERAM_MPU_BASE | 0x10u | 12u;
     /* XN=1, AP=3 full RW, TEX=1 C=0 B=0 S=0 (Normal Non-Cacheable), SIZE=21 (4 MiB), EN=1 */
     REG32(MPU_RASR) = 0x1308002bu;
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
@@ -3593,17 +3596,20 @@ static HOOK_SLOW void odji_sdr_task(void *arg)
         }
 #ifdef ODJI_BENCH_CMDS
         case CMD_BENCH_TX: {
-            /* Stream a0 total bytes in <=1 MiB chunks strictly inside the capture ring (adv25 F4) */
-            uint32_t total = req->a0 ? req->a0 : 0x00400000u;
-            uint32_t src   = req->a1 ? req->a1 : iq_ring_base();
-            uint32_t t0 = XTASK_GET_TICK();
-            (void)send_rsp(opened, CMD_BENCH_TX, t0, NULL, total);
-            uint32_t rem = total;
-            while (rem > 0u) {
-                uint32_t blk = rem > 0x00100000u ? 0x00100000u : rem;
-                if (usb_send_all(opened, (const uint8_t *)(uintptr_t)src, blk) < 0) break;
-                rem -= blk;
+            /* a0 bytes (0 = all there are) from a1 (0 = the start of the capture ring), only from the ring and only
+             * from what the MPU maps: a read outside stops the AP (adv25 F4). After OpenDJI ccee12c (MIT). */
+            const uint32_t ring = iq_ring_base();
+            const uint32_t src  = req->a1 ? req->a1 : ring;
+            uint32_t end = ring + iq_ring_max();
+            if (end > SHARERAM_MPU_END) end = SHARERAM_MPU_END;
+            if (src < ring || src >= end || req->a0 > end - src) {
+                uint32_t err = 0xe0000002u;
+                send_rsp(opened, CMD_BENCH_TX, err, &err, 4u);
+                break;
             }
+            const uint32_t total = req->a0 ? req->a0 : end - src;
+            if (send_rsp(opened, CMD_BENCH_TX, XTASK_GET_TICK(), NULL, total) < 0) break;
+            (void)usb_send_all(opened, (const uint8_t *)(uintptr_t)src, total);
             break;
         }
         case CMD_IQ_ARM_ONLY: {
