@@ -137,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("install-persist", help="Install self-rearming /cache/upgrade_test persistent root ADB + /data/dji/on_boot.sh hook (zero /vendor writes)")
     sub.add_parser("uninstall-persist", help="Remove /cache/upgrade_test persistence so goggles boot 100%% stock")
     sub.add_parser("persist-status", help="Check whether /cache/upgrade_test persistent root is armed")
+    p_sel = sub.add_parser("selinux", help="Inspect or switch opt-in RAM-only SELinux policy on N3 01.00.0900 (resets on reboot)")
+    p_sel.add_argument("action", choices=["status", "enable", "disable"])
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
     p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
@@ -215,6 +217,17 @@ def main(argv: list[str] | None = None) -> int:
         armed, msg = DeviceController(cfg, on_log=print).check_persistent_root()
         print(f"Persistent Root: {msg}")
         return 0 if armed else 1
+
+    if args.cmd == "selinux":
+        dev = DeviceController(cfg, on_log=print)
+        if args.action == "status":
+            ok, mode, detail = dev.query_selinux_mode()
+            print(f"SELinux: {mode} — {detail}" if ok else f"FAILED: {detail}")
+            return 0 if ok else 1
+        fn = dev.enable_runtime_permissive if args.action == "enable" else dev.disable_runtime_permissive
+        ok, msg = fn()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
 
     if args.cmd == "restore":
         ok, msg = DeviceController(cfg, on_log=print).restore_stock_ui()

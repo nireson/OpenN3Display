@@ -15,6 +15,7 @@ def main() -> int:
         "install-persist",
         "uninstall-persist",
         "persist-status",
+        "selinux",
         "restore",
         "verify-backups",
         "backup-vendor",

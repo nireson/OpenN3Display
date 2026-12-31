@@ -15,9 +15,16 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 3. **Never load the OMX mod at boot.** `/vendor/mod_pc_display_exp.so` is a flat file that sits dormant until explicitly launched on demand via `run_pcd_exp.sh`.
 4. **Never leave `/vendor` mounted `rw`**, and never disconnect USB or power during a `/vendor` write.
 5. **Verify backups and battery (`>= 40%` or charging)** before any `/vendor` write.
-6. **Never run `setenforce 0`** or relabel `/vendor` or `/data` directories.
+6. **Never write persistent SELinux changes** or relabel `/vendor` directories. Default paths keep SELinux **Enforcing**; only the opt-in command `openn3display selinux` switches SELinux in RAM (cleared on `disable` or reboot).
 
 ---
+
+### Opt-in RAM-only SELinux switch (`openn3display selinux`)
+
+Default PC streaming, Analog, **Settings > Analog**, and Persistent Root all run with SELinux **Enforcing** and never call this feature. `openn3display selinux <status|enable|disable>` is an opt-in developer/bench command for `e3t_zv300` on `01.00.0900` (build `29024`) only (`[OFFLINE]` in OpenN3Display; live checklist in [AGENT_KT.md](AGENT_KT.md) §7.2 item 29):
+
+- **Zero partition writes:** It reads `/vendor/etc/selinux/precompiled_sepolicy`, validates the v30 binary policy to exact EOF in Python, adds only the three `su` rules for `setenforce` and `selinuxfs`, stages the result temporarily in `/data/local/tmp/odji/selinux_stage` (`0700` dir, `0600` files, LF-only `.rc` with a one-time hex nonce, SHA-256 verified), loads it into kernel RAM via `init` (`ctl.loadrc`), and deletes the staged files in `finally`.
+- **Clean way back:** `openn3display selinux disable` switches back to Enforcing first (`setenforce 1`, confirming the mode changed so `su` cannot lock itself out while still Permissive) and then reloads the stock `/vendor` policy into RAM. A normal reboot always restores both stock Enforcing and the stock policy.
 
 ### LCD timing
 
