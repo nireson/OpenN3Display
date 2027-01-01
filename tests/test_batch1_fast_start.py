@@ -149,9 +149,9 @@ def _cold_boot(tmp: Path, *, ctx: str, bootmode: str, binds_after: int,
     (tmp / "pid").write_text("")
     (tmp / "analog").mkdir(exist_ok=True)
     if choice is not None:   # Start in Analog: switched off in Analog with the setting on
-        (tmp / "analog" / "boot_analog").write_text("")
-        (tmp / "analog" / "choice.conf").write_text(choice)
-        (tmp / "analog" / "analog.conf").write_text("boot_analog=1\n")
+        (tmp / "analog" / "boot_analog").write_text("", newline="\n")
+        (tmp / "analog" / "choice.conf").write_text(choice, newline="\n")
+        (tmp / "analog" / "analog.conf").write_text("boot_analog=1\n", newline="\n")
     script = _STUBS + f"""
 RUN_DIR=.
 NO_MENU=./no_menu

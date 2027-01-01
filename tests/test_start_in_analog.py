@@ -49,16 +49,16 @@ def _boot(tmp_path, *, mark=True, choice="0 7\n", conf="boot_analog=1\n", bound=
     home.mkdir()
     fake = home / "n3_analog_disp"
     mode = "" if old_renderer else "--back-held\n"   # the string as it stands in the binary (after exit: never run)
-    fake.write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path}/disp_args"\nexit {back_rc}\n{mode}')
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path}/disp_args"\nexit {back_rc}\n{mode}', newline="\n")
     fake.chmod(0o755)
     if mark:
-        (home / "boot_analog").write_text("")
+        (home / "boot_analog").write_text("", newline="\n")
     if choice is not None:
-        (home / "choice.conf").write_text(choice)
+        (home / "choice.conf").write_text(choice, newline="\n")
     if conf is not None:
-        (home / "analog.conf").write_text("conf_v=4\nband=R\nch=8\n" + conf)
+        (home / "analog.conf").write_text("conf_v=4\nband=R\nch=8\n" + conf, newline="\n")
     unix = tmp_path / "unix"
-    unix.write_text("00000000: 00000002 00000000 00010000 0001 01 1234 @/duss/mb/0x1c00\n" * int(bound))
+    unix.write_text("00000000: 00000002 00000000 00010000 0001 01 1234 @/duss/mb/0x1c00\n" * int(bound), newline="\n")
     func = "".join(_shell_func(SUP, f) for f in ("back_window_ms", "has_back_check", "back_held", "boot_band", "boot_mhz"))
     func += _shell_func(SUP, "boot_analog_start").replace("/proc/net/unix", str(unix))
     consts = "\n".join(re.search(rf"^{k}=.*$", SUP, re.M).group(0)
@@ -71,7 +71,7 @@ def _boot(tmp_path, *, mark=True, choice="0 7\n", conf="boot_analog=1\n", bound=
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     for name in glob_bait or ():
-        (cwd / name).write_text("")   # what a pattern in the file would expand to
+        (cwd / name).write_text("", newline="\n")   # what a pattern in the file would expand to
     out = subprocess.run([_posix_shell(), "-c", script], capture_output=True, text=True, check=True, cwd=cwd).stdout
     trig = tmp_path / "menu_trigger"
     log = tmp_path / "log"
@@ -342,7 +342,7 @@ def hold_bin(tmp_path_factory):
         pytest.skip("no C compiler")
     d = tmp_path_factory.mktemp("hold")
     src = d / "h.c"
-    src.write_text("#define N3_BACK_HOLD_NO_DEVICE\n#include <stdlib.h>\n" + HOLD_HARNESS)
+    src.write_text("#define N3_BACK_HOLD_NO_DEVICE\n#include <stdlib.h>\n" + HOLD_HARNESS, newline="\n")
     out = d / "h"
     subprocess.run([cc, "-std=c99", "-Wall", "-Werror", "-I", str(SDR), str(src), "-o", str(out)], check=True)
     return out
@@ -411,7 +411,7 @@ def _drop(tmp_path, *, mark=True):
     home = tmp_path / "analog"
     home.mkdir()
     if mark:
-        (home / "boot_analog").write_text("")
+        (home / "boot_analog").write_text("", newline="\n")
     script = (f'ANALOG_HOME="{home}"\nBOOT_MARK="$ANALOG_HOME/boot_analog"\n'
               f'log() {{ echo "$1" >> "{tmp_path}/log"; }}\n' + _shell_func(SUP, "boot_mark_drop") +
               'boot_mark_drop "the receiver gave up"\n')
