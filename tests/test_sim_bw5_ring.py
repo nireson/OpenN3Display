@@ -94,7 +94,7 @@ def test_opt_in_wiring() -> None:
     assert "#define ODJI_CAP_BW5_V2     (1u << 3)" in offload
     assert "#define ODJI_CAP_BW5_V2      (1u << 3)" in daemon
     # the hook acts only on the flag, and only on the short ring (the high ring at 16 B a sample, not QUAD4R's 8 B)
-    assert "const int      v2_req     = (flags & BW5V2_FM_FLAG) != 0u;" in hook
+    assert "const int      v2_req     = !HOOK_N3_1000 && (flags & BW5V2_FM_FLAG) != 0u;" in hook
     assert "const int      bw5v2      = v2_req && short_ring;" in hook
     # the daemon: on by default since v0.6.0 (off with no_bw5_v2 or set-bw5-v2 0), sent at 20 MHz or for QUAD,
     # only to a hook that reports the bit

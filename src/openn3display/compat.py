@@ -10,6 +10,11 @@ Everything the check uses comes from ``device/compatibility.json``:
   order of preference), ``firmware_version_files`` (files whose first line names the firmware,
   tried after the properties) and ``memory_signatures`` (read by ``n3_lk_load.h``; the parity
   is pinned by ``tests/test_batch2_native_loader.py``).
+- ``targets.<...>.firmware_profiles``: the build number of every firmware we know, and how far it is
+  supported. The build number decides which firmware runs: on an N3 with 01.00.1000 (build 32056)
+  ``dji.prop.external_version`` still said 01.00.09.00 (OpenDJI, 2026-12-23). A version text can only
+  add a "no". The radio addresses of an ``experimental`` firmware are for the bench; no code of ours
+  writes them.
 
 Unknown keys are rejected, so no field in the profile can be silently ignored.
 """
@@ -32,11 +37,23 @@ _FW_TAG_RE = re.compile(r"FW(\d+)=(.*)")
 _PROP_KEY_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _FILE_RE = re.compile(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 _SUPPORTED_FW_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
+_BUILD_RE = re.compile(r"[1-9][0-9]*")
+_ADDR_RE = re.compile(r"0x[0-9a-f]+")
+_WORD_RE = re.compile(r"[0-9a-f]{8}")
+_HEX_WORD_RE = re.compile(r"0x[0-9a-f]{8}")
+_MD5_RE = re.compile(r"[0-9a-f]{32}")
+
+BUILD_PROP = "ro.build.version.incremental"
 
 SCHEMA_VERSION = 1
 _TOP_KEYS = {"schema_version", "min_app_version", "max_app_version", "targets"}
 _TARGET_KEYS = {"product_name", "supported_firmware", "firmware_prop_keys", "firmware_version_files",
-                "memory_signatures"}
+                "memory_signatures", "firmware_profiles"}
+_PROFILE_KEYS = {"build", "status", "live_verified"}
+# Only an experimental profile has these, and it has all of them. The addresses of the supported
+# firmware are the target's own memory_signatures.
+_RADIO_KEYS = {"ap_hook_target", "omc_slot", "memory_signatures", "l1c_band4_patches", "radio_images"}
+_PROFILE_STATUS = {"supported": _PROFILE_KEYS, "experimental": _PROFILE_KEYS | _RADIO_KEYS, "unmapped": _PROFILE_KEYS}
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,69 @@ def _str_list(value: Any, where: str, pattern: re.Pattern[str], *, empty_ok: boo
     return value
 
 
+def _match(value: Any, where: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"{where} has an invalid value {value!r}")
+    return value
+
+
+def _keys(value: Any, where: str, keys: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ValueError(f"{where} must have exactly these keys: {', '.join(sorted(keys))}")
+    return value
+
+
+def _validate_radio(where: str, p: dict[str, Any]) -> None:
+    _match(p["ap_hook_target"], f"{where}.ap_hook_target", re.compile(r"TARGET_[A-Z0-9_]+"))
+    _match(p["omc_slot"], f"{where}.omc_slot", _ADDR_RE)
+    for name, sig in _keys(p["memory_signatures"], f"{where}.memory_signatures",
+                           {"omc_check", "l1c_band4_check"}).items():
+        at = f"{where}.memory_signatures.{name}"
+        _keys(sig, at, {"addr", "expected"})
+        _match(sig["addr"], f"{at}.addr", _ADDR_RE)
+        _match(sig["expected"], f"{at}.expected", _WORD_RE)
+    patches = p["l1c_band4_patches"]
+    if not isinstance(patches, list) or not patches:
+        raise ValueError(f"{where}.l1c_band4_patches must be a non-empty list")
+    for pair in patches:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError(f"{where}.l1c_band4_patches has an invalid entry {pair!r}")
+        for word in pair:
+            _match(word, f"{where}.l1c_band4_patches", _HEX_WORD_RE)
+    for name, image in _keys(p["radio_images"], f"{where}.radio_images", {"ap.img", "l1c.img"}).items():
+        at = f"{where}.radio_images.{name}"
+        _keys(image, at, {"size", "md5"})
+        if type(image["size"]) is not int or image["size"] <= 0:
+            raise ValueError(f"{at}.size must be a positive number")
+        _match(image["md5"], f"{at}.md5", _MD5_RE)
+
+
+def _validate_profiles(where: str, profiles: Any, supported: list[str]) -> None:
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError(f"{where} must be a non-empty object")
+    builds: set[str] = set()
+    usable: set[str] = set()
+    for fw, p in profiles.items():
+        at = f"{where}.{fw}"
+        _match(fw, where, _SUPPORTED_FW_RE)
+        status = p.get("status") if isinstance(p, dict) else None
+        if not isinstance(status, str) or status not in _PROFILE_STATUS:
+            raise ValueError(f"{at}.status must be one of: {', '.join(sorted(_PROFILE_STATUS))}")
+        _keys(p, at, _PROFILE_STATUS[status])
+        build = _match(p["build"], f"{at}.build", _BUILD_RE)
+        if build in builds:
+            raise ValueError(f"{where} has build {build} twice")
+        builds.add(build)
+        if p["live_verified"] is not (status == "supported"):
+            raise ValueError(f"{at}.live_verified must be true for a supported firmware and false for any other")
+        if status == "supported":
+            usable.add(fw)
+        if status == "experimental":
+            _validate_radio(at, p)
+    if usable != set(supported):
+        raise ValueError(f"{where} and supported_firmware must name the same supported firmwares")
+
+
 def _validate_target(name: str, target: Any) -> None:
     where = f"targets.{name}"
     if not isinstance(target, dict):
@@ -81,6 +161,7 @@ def _validate_target(name: str, target: Any) -> None:
         for s in sigs.values()
     ):
         raise ValueError(f"{where}.memory_signatures must map names to {{addr, expected}}")
+    _validate_profiles(f"{where}.firmware_profiles", target.get("firmware_profiles"), target["supported_firmware"])
 
 
 def validate_compatibility_manifest(data: Any) -> dict[str, Any]:
@@ -131,12 +212,15 @@ def firmware_probe_sources(manifest: dict[str, Any]) -> list[tuple[str, str]]:
     """Every target's firmware sources, each once, in manifest order.
 
     The hardware ID is not known before the probe runs, so one ADB call reads all of them.
+    The build number is always among them, also when no target names it.
     """
     out: list[tuple[str, str]] = []
     for target in manifest["targets"].values():
         for src in target_firmware_sources(target):
             if src not in out:
                 out.append(src)
+    if ("prop", BUILD_PROP) not in out:
+        out.append(("prop", BUILD_PROP))
     return out
 
 
@@ -170,7 +254,8 @@ def check_device_compatibility(
     - An invalid compatibility manifest, or an app version outside its min/max range
     - ADB error or missing `ro.product.device`
     - Unsupported hardware ID (anything other than manifest targets, e.g. `e3t_zv300`)
-    - Detected firmware version not in the target's `supported_firmware` list
+    - A build number that is not the one of a supported firmware, whatever the version text says
+    - Detected firmware version not in the target's `supported_firmware` list, or not the one the build number means
     """
     try:
         manifest = load_compatibility_manifest(manifest_path)
@@ -217,12 +302,28 @@ def check_device_compatibility(
         )
 
     supported_fw = [str(v) for v in target["supported_firmware"]]
-    detected_fw = ""
+    detected_fw = text_source = ""
     for src in target_firmware_sources(target):  # only this target's sources, in its order
         v = extract_firmware_version(values.get(src, ""))
         if v:
-            detected_fw = v
+            detected_fw, text_source = v, src[1]
             break
+
+    build = values.get(("prop", BUILD_PROP), "")
+    if build:
+        build_fw = next((fw for fw, p in target["firmware_profiles"].items() if p["build"] == build), "")
+        if build_fw not in supported_fw or (detected_fw and detected_fw != build_fw):
+            found = (f"Unsupported firmware {build_fw} build {build}" if build_fw
+                     else f"Unknown firmware build {build[:40]!r}")
+            text = f"; it says {detected_fw} in {text_source}" if detected_fw and detected_fw != build_fw else ""
+            return CompatibilityResult(
+                False,
+                dev_id,
+                build_fw,
+                f"{found} on {dev_id}{text} "
+                f"(verified: {', '.join(supported_fw)}). Aborting before any device or memory changes.",
+            )
+        detected_fw = build_fw
 
     if detected_fw:
         if detected_fw not in supported_fw:

@@ -67,6 +67,7 @@ static int g_spec_pending, g_spec_urb_live, g_spec_sent_ok;
 static int storm, left, reaps, eintrs, discards, sleeps;
 static struct usbdevfs_urb *queue[64];
 static int queued_n, fail_urb;
+static int usb_async_poisoned(void) { return 0; }   /* --usb-async: test_usb_async_wiring.py */
 static u64 slept_ns;
 static s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 {
@@ -162,7 +163,8 @@ def test_every_blocking_reap_is_asked_again() -> None:
     for name in ("bulk_read_exact", "spec_reap_out", "bulk_read_stream_to_ring"):
         assert "sys_reap_urb(fd, &" in _body(name), name
     # ppoll and wait4 looked for it before; nothing else calls them
-    assert DAEMON.count("sc6(SYS_ppoll,") == DAEMON.count("if (pr == -4) continue;") == 2
+    assert DAEMON.count("if (pr == -4) continue;") == 2 and DAEMON.count("sc6(SYS_ppoll,") == 3
+    assert "pr == -4 ||" in _body("ua_wait")   # the third: its caller (usb_async.c) looks again in a loop
     assert DAEMON.count("sc6(SYS_wait4,") == DAEMON.count("if (w == -4) continue;") == 1
 
 

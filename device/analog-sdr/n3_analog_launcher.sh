@@ -270,6 +270,17 @@ restore_cpu_dvfs() {
 # sys_perf_log keeps running. Starting it again restarts DJI's DDR trace, and all four
 # kernel panics on record came 0.09-0.41 s after that (docs/ANALOG_RESEARCH.md 32.2).
 # PERF_MARK is only left by older versions, which did stop it.
+# What was tried on N3 01.00.0900 only runs there. The build number decides: on an N3 with 01.00.1000 the
+# version text still said 01.00.09.00. No build number: the text alone, as before. n3_lk_load.h pins the same number.
+is_n3_0900() {
+    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1
+    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 1
+    case "$(getprop ro.build.version.incremental)" in
+        ''|29024) return 0 ;;
+    esac
+    return 1
+}
+
 PERF_MARK="$RUN_DIR/sys_perf_log.saved"
 MEDIA_MARK="$RUN_DIR/media_server.saved"
 bg_services_restore() {
@@ -351,8 +362,7 @@ media_wanted() {
 MEDIA_KEPT=0
 MEDIA_PID=""
 bg_services_pause() {
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    is_n3_0900 || return 0
     [ "${N3_KEEP_MEDIA:-0}" != 1 ] && [ "$(getprop init.svc.dji_media_server)" = running ] || return 0
     if media_wanted; then
         MEDIA_KEPT=1
@@ -567,8 +577,7 @@ gfsk_restore() {
 GFSK_MIN_BOOT_SEC=20
 gfsk_pause() {
     [ "${N3_KEEP_GFSK:-0}" != 1 ] || return 0
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 0
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 0
+    is_n3_0900 || return 0
     [ "$(getprop init.svc.dji_gfsk_agent)" = running ] || return 0
     [ "$(getprop dji.gfsk_agent_service)" = 1 ] || return 0
     up_s="$(boot_age_s)"
@@ -728,8 +737,7 @@ guard_eligible() {
     # menu runs guarded too; there the receiver asks for the reset (guard_reset) and waits for guard_reset_watch.
     [ ! -e "$RUN_DIR/bw5_experimental" ] || return 1
     [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ] || return 1
-    [ "$(getprop ro.product.device)" = e3t_zv300 ] || return 1
-    [ "$(getprop dji.prop.external_version)" = 01.00.09.00 ] || return 1
+    is_n3_0900 || return 1
 }
 
 # $1: acknowledgement wait in 0.1 s ticks. A freshly started dji_glasses
@@ -1224,19 +1232,56 @@ start_lock_release() {
 # directly never matches and every start looked like an old daemon (bench, 2026-12-14).
 daemon_has_ready_marker() { tr '\0' '\n' <"$DAEMON_BIN" 2>/dev/null | grep -q "sdr_daemon.ready"; }
 
+# exp_usb_async: the receiver reads the live stream with several USB transfers in flight (--usb-async, an experiment).
+# The file may hold chunk=N and depth=N, with the limits of sdr/n3_usb_async.h. The receiver ends at once on a value it
+# does not take, so one word that is not understood drops them all: then it gets --usb-async alone.
+usb_async_args() {
+    ua_file="$RUN_DIR/exp_usb_async"
+    [ -e "$ua_file" ] || return 0
+    set -f   # a * in the file is no file name. Only here: this function runs in $( )
+    ua_bad=; ua_chunk=; ua_depth=
+    # The dot shows that the read worked, and keeps the line ends before it. A NUL would vanish and join its neighbours.
+    ua_text=
+    [ ! -f "$ua_file" ] || ua_text="$({ dd if="$ua_file" bs=129 count=1 2>/dev/null && echo .; } | tr '\0\r' '? ')"
+    case "$ua_text" in *.) ua_text="${ua_text%.}" ;; *) ua_bad=1 ;; esac
+    [ "${#ua_text}" -le 128 ] || ua_bad=1
+    for ua_word in $ua_text; do
+        ua_num="${ua_word#*=}"
+        case "$ua_word" in
+            chunk=*) [ -z "$ua_chunk" ] || ua_bad=1; ua_chunk="$ua_num" ;;
+            depth=*) [ -z "$ua_depth" ] || ua_bad=1; ua_depth="$ua_num" ;;
+            *) ua_bad=1 ;;
+        esac
+        case "$ua_num" in ''|0*|*[!0-9]*|??????*) ua_bad=1 ;; esac
+    done
+    if [ -z "$ua_bad" ] && [ -n "$ua_chunk" ]; then
+        [ "$ua_chunk" -ge 1024 ] && [ "$ua_chunk" -le 65536 ] && [ $((ua_chunk % 1024)) -eq 0 ] || ua_bad=1
+    fi
+    if [ -z "$ua_bad" ] && [ -n "$ua_depth" ]; then
+        [ "$ua_depth" -le 32 ] || ua_bad=1
+    fi
+    if [ -n "$ua_bad" ]; then
+        echo "WARN: exp_usb_async is not understood (chunk=1024..65536 in steps of 1024, depth=1..32); using the receiver's defaults" >&2
+        ua_chunk=; ua_depth=
+    fi
+    printf '%s\n' "--usb-async${ua_chunk:+ --usb-async-chunk $ua_chunk}${ua_depth:+ --usb-async-depth $ua_depth}"
+}
+
 # $1: bg (detached from this shell), fg, or fg once more in a running session: resume, or again if that had no
 # picture yet; then $5 is its set-bw value or empty.
 # $2..$4: band, channel, MHz.
 start_daemon_and_tune() {
     rm -f "$RUN_DIR/sdr_daemon.ready"
     RX_PID=
+    rx_args="$(usb_async_args)"   # digits and our own option names only, so it may be split into words below
+    [ -z "$rx_args" ] || echo "Analog RX: receiver options $rx_args (exp_usb_async)"
     # Logs are appended to (>>): every process writes at the end, whoever opened the file, and none over the others.
     if [ "$1" = bg ]; then
         # This shell ends before the receiver, so a small one waits for it and logs how it ended. The paths go in as
         # variables: pkill -f must find the receiver, not that shell.
         rm -f "$RUN_DIR/sdr_daemon.pid"
-        ODJI_RX="$DAEMON_BIN" ODJI_RX_PID="$RUN_DIR/sdr_daemon.pid" nohup /system/bin/sh -c '
-            "$ODJI_RX" &
+        ODJI_RX="$DAEMON_BIN" ODJI_RX_ARGS="$rx_args" ODJI_RX_PID="$RUN_DIR/sdr_daemon.pid" nohup /system/bin/sh -c '
+            "$ODJI_RX" $ODJI_RX_ARGS &
             echo "$!" > "$ODJI_RX_PID"
             wait "$!"
             rc=$?
@@ -1252,7 +1297,7 @@ start_daemon_and_tune() {
         rx_resume=
         [ "$1" != resume ] || rx_resume=--resume
         # Without the recovery lock of a restart: the receiver would keep it for as long as it lives.
-        "$DAEMON_BIN" $rx_resume 9<&- >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        "$DAEMON_BIN" $rx_resume $rx_args 9<&- >>"$RUN_DIR/sdr_daemon.log" 2>&1 &
         RX_PID="$!"
         echo "$RX_PID" > "$RUN_DIR/sdr_daemon.pid"
     fi

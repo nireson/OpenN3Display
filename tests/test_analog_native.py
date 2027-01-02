@@ -25,7 +25,8 @@ def _posix_shell() -> str:
 def test_gfsk_lifecycle(tmp_path: Path) -> None:
     shell = _posix_shell()
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    functions = launcher[launcher.index("GFSK_MARK="):launcher.index("\nstop_daemons() {")]
+    is_0900 = launcher[launcher.index("is_n3_0900() {"):launcher.index("PERF_MARK=")]
+    functions = is_0900 + launcher[launcher.index("GFSK_MARK="):launcher.index("\nstop_daemons() {")]
     # Use only the two functions, with no access to device properties.
     script = r"""
 set -eu
@@ -87,7 +88,7 @@ gfsk_restore
 def test_bg_services_lifecycle(tmp_path: Path) -> None:
     shell = _posix_shell()
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
-    functions = launcher[launcher.index("PERF_MARK="):launcher.index("\n# Only sessions that actually paused")]
+    functions = launcher[launcher.index("is_n3_0900() {"):launcher.index("\n# Only sessions that actually paused")]
     script = r"""
 set -eu
 RUN_DIR=.
@@ -206,7 +207,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head", "usb_async", "usb_bulk", "soc_temp", "n3_usb_async", "v0_pll_follow"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -243,6 +244,8 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT / "test_n3_overlay_yuv.c"]
     elif suite == "video0_rx":
         sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
+    elif suite == "v0_pll_follow":  # --pll-follow of the VIDEO0 receiver: register rules and phase loop, over a simulated LCD
+        sources = [ROOT.parent / "video0-rx" / "test_v0_pll_follow.c"]
     elif suite == "lat_stats":  # lat_us= percentiles and the exp_disp_latest queue rule of the renderer
         sources = [ROOT / "test_n3_lat_stats.c"]
     elif suite == "bw5_v2":  # opt-in 20 MHz read-loop rules of s2_ap_hook.c (s2_bw5_v2.h)
@@ -253,6 +256,14 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [sdr / "test_n3_mem_guard.c"]
     elif suite == "vsync":  # exp_vsync timeline estimate + exp_race beam-race rule of the renderer (n3_vsync.h)
         sources = [ROOT / "test_n3_vsync.c"]
+    elif suite == "usb_async":  # OpenDJI's tests of the depth-N USB reader (--usb-async)
+        sources = [sdr / f"{name}.c" for name in ("test_usb_async", "usb_async", "usb_bulk")]
+    elif suite == "usb_bulk":  # and of the ordered transfer queue under it
+        sources = [sdr / f"{name}.c" for name in ("test_usb_bulk", "usb_bulk")]
+    elif suite == "soc_temp":  # temperature values of the goggles' files (soc_temp.h)
+        sources = [sdr / "test_soc_temp.c"]
+    elif suite == "n3_usb_async":  # the receiver's --usb-async options and when it uses the reader
+        sources = [sdr / f"{name}.c" for name in ("test_n3_usb_async", "usb_async", "usb_bulk")]
     elif suite == "head":  # rules of the head tracking reader: messages, records, start and stop (n3_head.h)
         sources = [ROOT / "test_n3_head.c"]
     elif suite == "iq_pipeline":  # QUAD I/Q: coherent MRC weights (n3_mrc4_iq.h) + A55 IF LPF / FM detector (n3_iq_demod.h)
@@ -283,6 +294,7 @@ def test_debug_memory_commands_never_touch_l1c_itcm() -> None:
 def test_guard_requires_matching_ack_and_releases(tmp_path: Path) -> None:
     launcher = (ROOT / "n3_analog_launcher.sh").read_text(encoding="utf-8")
     functions = launcher[launcher.index('LEASE="'):launcher.index('\nwait_glasses_stopped() {')]
+    functions = launcher[launcher.index("is_n3_0900() {"):launcher.index("PERF_MARK=")] + functions
     prepare = functions[functions.index("prepare_live() {"):functions.index("\nstream_healthy() {")]
     attach = functions[functions.index("guarded_attach() {"):]
     # The radio is reset with the UI stopped. The UI and guard come back only

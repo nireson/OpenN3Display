@@ -45,10 +45,10 @@ corresponding source or a written offer for it (section 5).
 - `device/analog-sdr/s2_ap_hook.c`, `s2_ap_hook.ld`, `s2_ring_snap.h`, `s2_quad_pi.h`,
   `s2_bw5_v2.h`, `test_ring_snap.c`, `test_bw5_v2.c`, `atan2_6x6_itcm.h`
 - `device/analog-sdr/s2_cp_hook_n3.c`, `s2_cp_hook_n3.ld`
-- everything under `device/analog-sdr/sdr/` (`cvbs/*`,
+- everything under `device/analog-sdr/sdr/` except the eight OpenDJI files named under MIT below (`cvbs/*`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
   `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
-  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `n3_rt_sig.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, and the tests)
+  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `n3_rt_sig.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, `n3_usb_async.h`, and the tests)
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from
@@ -66,6 +66,10 @@ From other projects, so their licence stays:
   `device/scripts/`: from OpenDJI (section 4.3)
 - `src/openn3display/elf_validate.py`: adapted from OpenDJI
   `mods/host/elf_validate.py`, commit `f528130` (section 4.3)
+- `device/analog-sdr/sdr/`: `usb_async.h`, `usb_async.c`, `usb_bulk.h`, `usb_bulk.c`,
+  `soc_temp.h`, `test_usb_async.c`, `test_usb_bulk.c`, `test_soc_temp.c`: from OpenDJI
+  `sdr/`, commit `804ef69` (section 4.3). They are built only into the receiver, a separate
+  program, and not into the four programs of section 1.1
 
 ### 1.1 Linking permission (GPL-3.0 section 7)
 
@@ -115,7 +119,7 @@ earlier package count only when they belong to the same version of the program).
 | `device/prebuilt/analog/n3_lk_load` | **GPL-3.0-or-later** | `n3_lk_load.c`, `n3_lk_load.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/n3_head_rx` | **GPL-3.0-or-later** | `n3_head_rx.c`, `n3_head.h`; `build_userspace.ps1` |
 | `device/prebuilt/analog/die_probe`, `s2_usb3_ctl` | MIT | OpenDJI `sdr/` (https://github.com/open-dji/OpenDJI); no source or build script in this repository |
-| `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later** | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |
+| `device/prebuilt/analog/s2_sdr_daemon` | **GPL-3.0-or-later**, with the MIT files `usb_async.*`, `usb_bulk.*` and `soc_temp.h` of OpenDJI (section 1) | `s2_sdr_daemon_n3.c` + `sdr/**`; `build_userspace.ps1` |
 | `device/prebuilt/analog/s2_ap_hook.bin`, `s2_cp_hook_n3.bin` | **GPL-3.0-or-later** | `s2_ap_hook.c`/`.ld`, `s2_cp_hook_n3.c`/`.ld` + `sdr/` headers; `build_hooks.ps1` |
 | `bin/ffmpeg.exe` (Portable ZIP only) | See section 2.1 | https://ffmpeg.org |
 | `bin/adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `libwinpthread-1.dll` (Portable ZIP only) | See section 2.1 | https://developer.android.com/tools/releases/platform-tools |
@@ -246,11 +250,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 4.3 OpenDJI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`; `die_probe` and `s2_usb3_ctl`)
+### 4.3 OpenDJI (`device/pc-display/`, `device/api.h`, `device/scripts/`, `elf_validate.py`; the eight files in `device/analog-sdr/sdr/`; `die_probe` and `s2_usb3_ctl`)
 
 `Copyright (c) 2026 LAP87` (OpenDJI `LICENSE`) and
 `Copyright (c) 2026 OpenDJI contributors` (OpenDJI `mods/LICENSE`), both MIT. The
-permission notice is the same text as in section 4.2.
+permission notice is the same text as in section 4.2. The temperature reading in
+`s2_sdr_daemon_n3.c` and the range check of `CMD_BENCH_TX` in `s2_ap_hook.c` follow
+OpenDJI `804ef69` and `ccee12c`.
 
 ## 5. Distribution obligations
 
