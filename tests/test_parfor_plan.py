@@ -2,9 +2,10 @@
 """Analog CPU / threading latency work of ANALOG_RESEARCH §40 (offline checks only; the dec_us / lat_us effect of
 each change is a goggles bench result, AGENT_KT §7.2):
 
-1. Decode CPU mask and I/Q hand-over: the decode thread and both parfor helpers stay on Cores 0-2 (7u) by default;
-   exp_dec_cores12 moves them to Cores 1-2 (6u) and parfor then splits in two, never three (§11.5: three FIFO
-   threads on two cores took dec_us from 7.5 to 45.5 ms). IQ_SPSC_CHUNK is 8 KiB in the unchanged 1 MiB ring.
+1. Decode CPU mask and I/Q hand-over: the decode thread and one parfor helper stay on Cores 1-2 (6u) by default and
+   parfor splits in two, never three (§11.5: three FIFO threads on two cores took dec_us from 7.5 to 45.5 ms);
+   exp_dec_cores12 was the opt-in until §57, when Core 0's real-time load ended the receiver in flight. The file
+   dec_cores012 puts them back on Cores 0-2 (7u), parfor in three, for comparisons. IQ_SPSC_CHUNK is 8 KiB in the unchanged 1 MiB ring.
 2. parfor_dispatch: three threads from 24 rows on (was 45), so the 30- and 36-row strips of an 8-strip field use
    all three; 8 strips only with the exp_strips8 file (not byte-identical to 4 strips).
 3. exp_prestage_par: try_prestage_yuv splits its chunks like render_yuv_finish (render_yuv_split); the pixels are
@@ -107,7 +108,7 @@ def test_plan_helpers_and_slices(tmp_path: Path) -> None:
 
 
 def test_plan_constants() -> None:
-    assert "#define N3_DEC_CPUS_DEFAULT 0x7u" in PLAN and "#define N3_DEC_CPUS_CORES12 0x6u" in PLAN
+    assert "#define N3_DEC_CPUS_DEFAULT  0x6u" in PLAN and "#define N3_DEC_CPUS_CORES012 0x7u" in PLAN
     assert "#define N3_PARFOR_MIN_ROWS  24" in PLAN
     assert PLAN.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
 
@@ -271,14 +272,54 @@ def test_decode_threads_follow_the_decode_mask_and_the_io_threads_stay_on_core_0
     assert "set_cpu_affinity(1u); /* Core 0 dedicated to USB3 URB reaper */" in DAEMON
 
 
+def test_a_thread_on_other_cores_than_asked_is_in_the_log(tmp_path: Path) -> None:
+    """Threads start with the main thread's mask, Core 0. If their own mask is refused, or a core of it is missing, the
+    decoder is back on Core 0 or has one core, and only this line shows it."""
+    code = r'''
+#include <stdio.h>
+#include <string.h>
+typedef unsigned int u32; typedef unsigned long long u64; typedef long long s64;
+#define SYS_sched_setaffinity 122
+#define SYS_sched_getaffinity 123
+static u64 now = 1, online = 15, refuse, blind;
+static s64 sc6(long n, u64 a, u64 len, u64 p, u64 d, u64 e, u64 f)
+{
+    (void)a; (void)d; (void)e; (void)f;
+    if (len != 8) return -22;
+    if (n == SYS_sched_setaffinity) { u64 m; memcpy(&m, (void *)p, 8); if (refuse || !(m & online)) return -22; now = m & online; return 0; }
+    if (blind) return -1;
+    memcpy((void *)p, &now, 8); return 8;
+}
+static void out_str(const char *s) { fputs(s, stdout); }
+static char *buf_str(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
+static char *buf_u64(char *p, u64 v) { return p + sprintf(p, "%llu", v); }
+@FN@
+int main(void)
+{
+    set_cpu_affinity(6u); set_cpu_affinity(7u); set_cpu_affinity(1u); puts("quiet");
+    refuse = 1; set_cpu_affinity(6u);
+    refuse = 0; online = 11; set_cpu_affinity(6u);
+    online = 15; blind = 1; set_cpu_affinity(6u);
+    return 0;
+}
+'''.replace("@FN@", _between(DAEMON, "static void set_cpu_affinity(u64 cpu_mask)", "\n}\n") + "\n}\n")
+    assert _run(tmp_path, code, "aff").split("\n")[:4] == [
+        "quiet",
+        "[sdr] WARNING: thread asked for core mask 6, runs on 1",
+        "[sdr] WARNING: thread asked for core mask 6, runs on 2",
+        "[sdr] WARNING: thread asked for core mask 6, runs on 0",
+    ]
+
+
 def test_bench_flags_are_opt_in_and_read_before_the_threads_start() -> None:
     assert '#define PATH_EXP_STRIPS8       ODJI_DIR "/exp_strips8"' in DAEMON
-    assert '#define PATH_EXP_DEC_CORES12   ODJI_DIR "/exp_dec_cores12"' in DAEMON
+    assert '#define PATH_DEC_CORES012      ODJI_DIR "/dec_cores012"' in DAEMON
+    assert "exp_dec_cores12" not in DAEMON   # the old opt-in file no longer does anything
     assert re.search(r"^static int g_strips8\s*= 0;", DAEMON, re.M)
     assert re.search(r"^static u32 g_dec_cpus\s*= N3_DEC_CPUS_DEFAULT;", DAEMON, re.M)
     main = _func(DAEMON, "int c_main(")
     a = main.index("g_strips8 = path_exists(PATH_EXP_STRIPS8) ? 1 : 0;")
-    b = main.index("g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;")
+    b = main.index("g_dec_cpus = path_exists(PATH_DEC_CORES012) ? N3_DEC_CPUS_CORES012 : N3_DEC_CPUS_DEFAULT;")
     assert max(a, b) < main.index("spawn_worker_thread(par_helper_0") < main.index("spawn_worker_thread(demod_worker_main")
     cfg = _func(DAEMON, "static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel)")
     assert "c.n_strips   = g_strips8 || (g_rows_ahead && fast) ? CVBS_STRIPS_MAX : fast ? CVBS_STRIPS_LOW : CVBS_STRIPS;" in cfg
@@ -319,3 +360,14 @@ def test_prestage_par_is_opt_in_and_shares_the_finish_split() -> None:
     assert main.index("prestage_par_read();") < main.index("render_helpers_start()")
     scale = (ROOT / "test_n3_scale_yuv.c").read_text(encoding="utf-8")
     assert '"prestage-par"' in scale and "render_split_like_disp(&g, &c, poison, pitch, got, done, y1);" in scale
+
+
+def test_decode_threads_stay_off_core_0_by_default() -> None:
+    """Core 0 carries the USB3 reader (FIFO 45), the I/Q thread (FIFO 38) and the xhci interrupt. With the decode threads
+    also allowed there, its real-time load reached the kernel's 950 ms a second and DJI's kernel sent signal 37 in flight
+    (ANALOG_RESEARCH §57). The default mask leaves Core 0 out, and so splits parfor in two, never three."""
+    m = re.search(r"#define N3_DEC_CPUS_DEFAULT\s+(0x[0-9a-f]+)u", PLAN)
+    mask = int(m.group(1), 16)
+    assert mask & 1 == 0, "Core 0 must not be in the default decode mask"
+    assert mask & 8 == 0, "Core 3 belongs to n3_analog_disp"
+    assert mask == 0x6
