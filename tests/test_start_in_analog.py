@@ -37,6 +37,19 @@ LAUNCHER_CODE = _sh_code(LAUNCHER)
 SUP_CODE = _sh_code(SUP)
 
 
+def _shell_keeps_cr(tmp_path):
+    """Whether this shell keeps a carriage return in $(cat ...), as sh does on Linux and macOS.
+
+    Git for Windows' sh drops it, so there a CRLF choice.conf reads as a valid one and the CR case cannot be tested.
+    """
+    probe = tmp_path / "cr_probe"
+    probe.write_bytes(b"0 7\r\n")
+    out = subprocess.run([_posix_shell(), "-c", 'x="$(cat "$1")"; echo "${#x}"', "sh", probe.as_posix()],
+                         capture_output=True, text=True, check=True).stdout
+    probe.unlink()
+    return out.strip() == "4"
+
+
 def _shell_func(src, name):
     start = src.index(name + "() {")
     end = src.index("\n}\n", start) + 3
@@ -60,7 +73,10 @@ def _boot(tmp_path, *, mark=True, choice="0 7\n", conf="boot_analog=1\n", bound=
     unix = tmp_path / "unix"
     unix.write_text("00000000: 00000002 00000000 00010000 0001 01 1234 @/duss/mb/0x1c00\n" * int(bound), newline="\n")
     func = "".join(_shell_func(SUP, f) for f in ("back_window_ms", "has_back_check", "back_held", "boot_band", "boot_mhz"))
-    func += _shell_func(SUP, "boot_analog_start").replace("/proc/net/unix", str(unix))
+    # The script names /proc/net/unix unquoted: quote the stand-in, or the shell drops a Windows path's backslashes
+    boot_fn = _shell_func(SUP, "boot_analog_start")
+    assert boot_fn.count("/proc/net/unix") == 1
+    func += boot_fn.replace("/proc/net/unix", f'"{unix.as_posix()}"')
     consts = "\n".join(re.search(rf"^{k}=.*$", SUP, re.M).group(0)
                        for k in ("BOOT_MARK", "BACK_WINDOW_MS", "BACK_WINDOW_MAX_MS", "GLASSES_SETTLE_SEC"))
     script = (
@@ -136,6 +152,8 @@ def test_left_on_purpose_means_no_marker_and_no_start(tmp_path):
                                     "0 7 x\n", "a b\n", "0 7\r\n", "0 7\n1 0\n", "$(reboot) 0\n", "0 ;\n",
                                     "0 " + "9" * 5000 + "\n", "x" * 70000 + "\n"])
 def test_a_damaged_choice_never_reaches_the_trigger(tmp_path, choice):
+    if choice == "0 7\r\n" and not _shell_keeps_cr(tmp_path):
+        pytest.skip("this shell drops the CR in $(...), as Git for Windows' sh does")
     r = _boot(tmp_path, choice=choice)
     assert r["rc"] == 1 and r["trigger"] is None
     assert not r["mark_left"], "used up even when choice.conf is damaged"
