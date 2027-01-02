@@ -54,7 +54,7 @@ def _funcs(*names: str) -> str:
     return ("".join(out).replace("/proc/sys/kernel/random/boot_id", "./boot_id").replace("/proc/$MEDIA_PID", "./proc/$MEDIA_PID"))
 
 
-MEDIA = ("media_pause", "disp_has_djirec", "media_wanted", "bg_services_pause", "media_kept_alive", "media_watch",
+MEDIA = ("is_n3_0900", "media_pause", "disp_has_djirec", "media_wanted", "bg_services_pause", "media_kept_alive", "media_watch",
          "wait_renderer")
 
 

@@ -500,7 +500,7 @@ def test_ap_hook_uses_the_bandwidth_ring_everywhere() -> None:
         guard = [g for g in re.findall(r"^#(?:ifdef TARGET_G3_1400|ifndef TARGET_G3_1400|else|endif).*$",
                                        hook[:m.start()], flags=re.M)]
         ok = ("#define" in line or "return l > 1u ? IQ_BW5X4_" in line or "if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;" in line
-              or line == "    const int      short_ring = wide && ring_len != IQ_DUMP_MAX;"
+              or line == "    const int      short_ring = wide && (IQ_RING_SHORT || ring_len != IQ_DUMP_MAX);"
               or guard[-1] == "#ifdef TARGET_G3_1400")
         assert ok, line
 
@@ -510,7 +510,7 @@ def test_ap_hook_classifies_the_rate_before_streaming() -> None:
     fn = hook[hook.rindex("void run_iq_field_fm("):]
     fn = fn[:fn.index("\n}\n")]
     arm, probe = fn.index("rxdfe_arm_dma_wait("), fn.index("iq_probe_rate(")
-    refuse = fn.index("0xe0000006u")
+    refuse = fn.index("0xe0000006u", probe)      # the one before it is in the 01.00.1000 build only
     assert arm < probe < refuse < fn.index("CP_OP_RESET_STATE") < fn.index("CMD_IQ_FIELD_FM;")
     gate = fn[probe:refuse]
     # 30.72 MSPS and 20 MHz I/Q need each other, and 4 chains must not be the ring with every beat twice
@@ -980,7 +980,7 @@ def test_ap_hook_quad_uses_the_8_byte_snap_on_the_high_ring(tmp_path: Path) -> N
     a, b = fn.index("    const int      wide           ="), fn.index("    const int      short_ring =")
     stride = fn[a:fn.index("\n#if", a)]
     snap = fn[b:fn.index("    int            v2_due", b)]
-    ring_max = "\n".join(re.findall(r"#define IQ_BW5(?:X4)?_MAX\s+\w+", hook)) + "\n#define IQ_DUMP_MAX 0x000cc000u"
+    ring_max = "\n".join(re.findall(r"#define IQ_BW5(?:X4)?_MAX\s+\w+", hook)) + "\n#define IQ_DUMP_MAX 0x000cc000u\n#define IQ_RING_SHORT 0"
     src = tmp_path / "snap.c"
     src.write_text('#include <stdio.h>\n#include <stdint.h>\n#include "s2_bw5_v2.h"\n' + ring_max + r'''
 static void run(uint32_t ring_len, int dup2, int x2, int v2_req)
@@ -1532,7 +1532,8 @@ def test_ap_hook_streams_iq_through_the_cp_ops() -> None:
     assert "static uint32_t g_rate_q20[2];" in hook
     # QUAD i8x4 is 8 B a sample like one chain, so its rate is classified as measured
     assert "cls  = rate_class(meas);" in fn and "meas >> quad_mrc" not in fn
-    assert "if (bw5 && !dual_mrc && !rate_in_band(meas, rate_nom_q20)) rate_changed = 1;" in fn
+    assert "if ((HOOK_N3_1000 || (bw5 && !dual_mrc)) && !rate_in_band(meas, rate_nom_q20)) rate_changed = 1;" in fn
+    assert "#else\n#define HOOK_N3_1000 0\n" in hook and "#define IQ_RING_SHORT      HOOK_N3_1000\n" in hook
     # the 20 MHz DC fit probes the even 30.72 MSPS slots: 4 words per output, as dup2
     assert "const uint32_t ws = wide ? 4u : 2u, b_off = dup2 ? 3u : 1u;" in fn
     # warm resume only into the same output format
@@ -1540,7 +1541,7 @@ def test_ap_hook_streams_iq_through_the_cp_ops() -> None:
     # the next epoch takes the ring format over, and at 20 MHz a gap is timed with the cycle counter, not in ticks
     warm = fn[fn.index("g_warm_ctl == warm_key"):fn.index("    if (!warm_ok) {")]
     assert "x2      = (int)g_warm_x2;" in warm
-    assert re.search(r"\(\(bw5 \|\| quad_mrc\)\s*\? rate_ring_lapped\(end_lag, rate_bytes\(DWT_CYCCNT_REG - g_warm_gf\[4\], "
+    assert re.search(r"\(\(IQ_RING_SHORT \|\| bw5 \|\| quad_mrc\)\s*\? rate_ring_lapped\(end_lag, rate_bytes\(DWT_CYCCNT_REG - g_warm_gf\[4\], "
                      r"g_warm_gf\[6\]\), ring_len\)", warm)
     assert "g_warm_x2        = (uint8_t)x2;" in fn[fn.index("g_warm_ctl       = warm_key;"):]
     # a timed-out I/Q job (op 8 or 9) is marked over its 2 bytes a sample

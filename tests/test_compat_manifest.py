@@ -86,7 +86,8 @@ def test_probe_command_is_built_from_a_changed_manifest(tmp_path: Path) -> None:
     res = check_device_compatibility(dev, manifest_path=path, allow_unknown_firmware=False)
     assert res.ok and res.firmware_version == "01.00.0900"
     cmd = dev.shell.call_args.args[0]
-    assert cmd == "echo DEV=$(getprop ro.product.device); echo FW0=$(getprop ro.vendor.fw_custom)"
+    assert cmd == ("echo DEV=$(getprop ro.product.device); echo FW0=$(getprop ro.vendor.fw_custom); "
+                   "echo FW1=$(getprop ro.build.version.incremental)")      # the build is asked in any case
     assert "dji.prop.external_version" not in cmd and "/etc/dji_version" not in cmd
 
     # A tag the probe never asked for is ignored.

@@ -12,6 +12,10 @@ REPO = Path(__file__).resolve().parents[1]
 MIT, GPL = "MIT", "GPL-3.0-or-later"
 SOURCES = {".py", ".c", ".h", ".cpp", ".inc", ".ld", ".sh", ".ps1"}
 OTHERS = {"nvEncodeAPI.h", "n3_ui_font.h"}  # NVIDIA and the Barlow font
+# From OpenDJI, between our GPL files: by name, so a new file there has to be GPL.
+OPENDJI_SDR = {f"device/analog-sdr/sdr/{n}" for n in (
+    "soc_temp.h", "usb_async.h", "usb_async.c", "usb_bulk.h", "usb_bulk.c",
+    "test_soc_temp.c", "test_usb_async.c", "test_usb_bulk.c")}
 
 
 def _files() -> dict[Path, str]:
@@ -70,9 +74,23 @@ def test_the_search_for_analg3n_code_finds_it() -> None:
 
 def test_only_code_from_other_projects_is_mit() -> None:
     mit = {p.relative_to(REPO).as_posix() for p, lic in _files().items() if lic == MIT}
-    other = {"device/api.h", "src/openn3display/elf_validate.py"}
+    other = {"device/api.h", "src/openn3display/elf_validate.py"} | OPENDJI_SDR
     assert other <= mit
     assert [f for f in mit - other if not f.startswith(("device/pc-display/", "device/scripts/"))] == []
+
+
+def test_opendji_files_in_the_receiver_keep_their_notice() -> None:
+    notices = (REPO / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    mit = notices[notices.index("### MIT (`LICENSE-MIT`)"):notices.index("### 1.1 Linking permission")]
+    gpl = notices[notices.index("### GPL-3.0-or-later: the receiver"):notices.index("### MIT (`LICENSE-MIT`)")]
+    for name in OPENDJI_SDR:
+        path = REPO / name
+        head = path.read_text(encoding="utf-8")[:400]
+        assert "Copyright (c) 2026 LAP87" in head and "OpenDJI" in head, name
+        assert f"`{path.name}`" in mit and f"`{path.name}`" not in gpl, name
+        assert _from_analg3n(path)  # they stay out of the programs with closed libraries, like their folder
+        # MIT code must not need our GPL headers, or it would not be MIT any more
+        assert {p.name for p in _with_includes(path)} <= {Path(n).name for n in OPENDJI_SDR}, name
 
 
 def test_packages_carry_every_licence_text() -> None:

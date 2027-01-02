@@ -346,6 +346,21 @@ static int lk_fw_version(const char *s, char out[11])
     return 0;
 }
 
+/* The build number (ro.build.version.incremental) decides which firmware runs. The version text can be old:
+ * on an N3 with 01.00.1000 it still said 01.00.09.00 (OpenDJI, 2026-12-23), and every address in this file is
+ * one of 01.00.0900. The same numbers are in device/compatibility.json. */
+#define LK_BUILD "29024"
+static const char *lk_build_name(const char *build)
+{
+    static const char *const LK_BUILDS[][2] = {
+        { "29024", "01.00.0900" }, { "32056", "01.00.1000" }, { "35808", "01.00.1100" }, { "38448", "01.00.1300" } };
+    for (unsigned i = 0; i < sizeof(LK_BUILDS) / sizeof(LK_BUILDS[0]); i++)
+        if (!strcmp(build, LK_BUILDS[i][0])) return LK_BUILDS[i][1];
+    return "unknown";
+}
+/* No build number leaves the decision to the version text, and then to the words in the radio's memory. */
+static int lk_build_ok(const char *build) { return !*build || !strcmp(build, LK_BUILD); }
+
 /* Bulk pair of the fastboot interface (ff/42/03), or of the first interface that has one. */
 static int lk_find_bulk(const uint8_t *d, int n, unsigned *iface, uint8_t *ep_out, uint8_t *ep_in)
 {

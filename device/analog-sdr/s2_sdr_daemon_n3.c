@@ -41,6 +41,8 @@ static int fast_fault, fast_active;
 #include "n3_agc_step.h"
 #include "n3_lscma_ctrl.h"
 #include "n3_rt_budget.h"
+#include "n3_usb_async.h"     /* --usb-async: several bulk reads in flight (off by default) */
+#include "soc_temp.h"
 #include "n3_rt_sig.h"        /* signal 37 of the kernel's real-time monitor */
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
@@ -607,6 +609,12 @@ static u64 g_spec_miss_us;       /* the last miss (0: L2 is not off for a miss) 
 static int g_spec_sent_ok  = 0; /* the queued request's OUT transfer completed in full */
 #define SPEC_HDR_TMO_MS 500u     /* a queued epoch's header normally follows within a few ms */
 
+/* --usb-async: the live stream read with several transfers in flight (usb_async.c). Off by default, not tried on
+ * goggles yet. USB thread only; the status thread reads the numbers. */
+static struct usb_async_config g_usb_async_cfg;
+static struct usb_async_stats  g_usb_async_stats;
+static int g_usb_async_off;     /* it failed once: synchronous reads until the receiver is started again */
+
 /* Returns 1 if `u` is the pipelined OUT URB (accounted for here, not an IN packet). */
 static int spec_urb_reaped(struct usbdevfs_urb *u)
 {
@@ -647,12 +655,14 @@ static void close_sparrow2_bulk10(int fd)
     u32 iface = IFACE_BULK10;
     sys_ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
     sys_close(fd);
+    usb_async_reset(); /* no transfer is left: the kernel ended them with the interface and the handle */
 }
 
 /* Not repeated on -EINTR: this kernel waits uninterruptibly here, and a command sent twice would put the protocol
  * one reply out of step. */
 static s64 bulk_xfer(int fd, u32 ep, void *buf, u32 len, u32 timeout_ms)
 {
+    if (usb_async_poisoned()) return -16; /* the kernel may still own a transfer of ours: close the handle first */
     struct usbdevfs_bulktransfer bt = { ep, len, timeout_ms, 0, buf };
     return sys_ioctl(fd, USBDEVFS_BULK, &bt);
 }
@@ -1277,16 +1287,28 @@ static int n3_tune_and_clock(int fd, u32 nf)
     }
 }
 
-/* ---- Read E3T CPU/SoC temperature in Celsius ---- */
-static s32 read_soc_temp_c(void)
+/* ---- Read E3T CPU/SoC temperature in Celsius (follows OpenDJI sdr/s2_sdr_daemon.c, 804ef69, MIT) ----
+ * The median of the five sensors of DJI's monitor (of an even number: the mean of the middle two). 0: no temperature could be read, *out_c is unchanged. */
+static int read_soc_temp_c(s32 *out_c)
 {
+#define OMC_DIR "/sys/bus/platform/drivers/omc-v1/f8046000.omc/"
+    static const char *const sensors[5] = { OMC_DIR "temp0", OMC_DIR "temp1", OMC_DIR "temp2", OMC_DIR "temp3", OMC_DIR "temp4" };
     char tmp[32];
-    if (read_sys_str("/sys/class/thermal/thermal_zone0/temp", tmp, sizeof(tmp)) == 0) {
-        s32 v = parse_dec(tmp);
-        if (v > 1000) v /= 1000;
-        if (v >= 0 && v <= 125) return v;
+    int c = 0;
+    if (read_sys_str(OMC_DIR "start", tmp, sizeof(tmp)) == 0) {
+        int running = 0, got[5], n = 0;
+        if (!odji_parse_omc_start(tmp, &running) || !running) return 0; /* stopped: its values are old */
+        for (int i = 0; i < 5; i++) {
+            if (read_sys_str(sensors[i], tmp, sizeof(tmp)) == 0 && odji_parse_soc_temp_c(tmp, &c)) got[n++] = c;
+        }
+        if (!odji_median_soc_temp_c(got, n, &c)) return 0;
+    } else if (read_sys_str("/sys/class/thermal/thermal_zone0/temp", tmp, sizeof(tmp)) != 0 ||
+               !odji_parse_soc_temp_c(tmp, &c)) {
+        return 0;
     }
-    return 42;
+#undef OMC_DIR
+    *out_c = c;
+    return 1;
 }
 
 /* ---- Atomic file writer ---- */
@@ -2420,13 +2442,15 @@ static volatile u32 g_st_freezes = 0u, g_st_freeze_max = 0u;   /* n3_freeze.h: s
 
 static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
-    char buf[928], *p = buf;
-    s32 tc = read_soc_temp_c();
+    char buf[1536], *p = buf;
+    s32 tc = 0;
+    const int tc_ok = read_soc_temp_c(&tc);
     int rf_hk = __atomic_load_n(&g_rf_hooked, __ATOMIC_RELAXED);
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "armed=0\n");
     p = buf_str(p, "signal_db="); p = buf_s64(p, signal_db);           p = buf_str(p, "\n");
-    p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
+    p = buf_str(p, tc_ok ? "temp_valid=1\n" : "temp_valid=0\n");
+    p = buf_str(p, "temp_c=");    p = tc_ok ? buf_s64(p, tc) : buf_str(p, "unknown"); p = buf_str(p, "\n");
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "usb_halt_clears="); p = buf_u64(p, (u64)g_usb_halt_clears); p = buf_str(p, "\n");
@@ -2462,6 +2486,18 @@ static void write_analog_status_now(int link, s32 signal_db, u32 frames, u32 upt
         p = buf_str(p, "rt_drops=");      p = buf_u64(p, (u64)__atomic_load_n(&g_rt_drops, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freezes=");       p = buf_u64(p, (u64)__atomic_load_n(&g_st_freezes, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
         p = buf_str(p, "freeze_max_ms="); p = buf_u64(p, (u64)__atomic_load_n(&g_st_freeze_max, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+    }
+    if (g_usb_async_cfg.enabled) {   /* usb_async=0: it failed and the synchronous reads run */
+        const struct usb_async_stats *const u = &g_usb_async_stats;
+        p = buf_str(p, __atomic_load_n(&g_usb_async_off, __ATOMIC_RELAXED) ? "usb_async=0\n" : "usb_async=1\n");
+        p = buf_str(p, "usb_chunk=");      p = buf_u64(p, g_usb_async_cfg.chunk);                            p = buf_str(p, "\n");
+        p = buf_str(p, "usb_depth=");      p = buf_u64(p, g_usb_async_cfg.depth);                            p = buf_str(p, "\n");
+        p = buf_str(p, "usb_calls=");      p = buf_u64(p, __atomic_load_n(&u->calls, __ATOMIC_RELAXED));     p = buf_str(p, "\n");
+        p = buf_str(p, "usb_bytes=");      p = buf_u64(p, __atomic_load_n(&u->bytes, __ATOMIC_RELAXED));     p = buf_str(p, "\n");
+        p = buf_str(p, "usb_high_water="); p = buf_u64(p, __atomic_load_n(&u->high_water, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "usb_fallbacks=");  p = buf_u64(p, __atomic_load_n(&u->fallbacks, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "usb_fallback_bytes="); p = buf_u64(p, __atomic_load_n(&u->fallback_bytes, __ATOMIC_RELAXED)); p = buf_str(p, "\n");
+        p = buf_str(p, "usb_errors=");     p = buf_u64(p, __atomic_load_n(&u->errors, __ATOMIC_RELAXED));    p = buf_str(p, "\n");
     }
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
@@ -4487,6 +4523,7 @@ static void spec_submit(int fd, const struct odji_req *next)
 {
     if (next && g_spec_disabled && g_spec_miss_us) spec_retry_check(now_us());
     if (!next || g_spec_disabled || g_spec_pending || g_spec_urb_live) return;
+    if (usb_async_poisoned()) return;
     g_spec_req = *next;
     g_spec_sent_ok = 0;
     mset(&g_spec_urb, 0, sizeof(g_spec_urb));
@@ -4552,9 +4589,91 @@ static void pipe_epoch_fallback(void)
     err_str("s2_sdr_daemon: stream read failed with L2 epoch pipelining -> pipelining off until the link reopens\n");
 }
 
+/* ---- What usb_async.c needs from the receiver ---- */
+static int g_ua_fd = -1;
+static u32 g_ua_empty;          /* empty reads in a row in ua_bulk */
+static int g_ua_halt;           /* ua_bulk saw -EPROTO or -EPIPE, which the reader does not pass on */
+
+/* The queued request's OUT transfer completes on the same handle. Its usercontext is 0, like the first buffer of the
+ * reader, so it is taken out here, by address. */
+static long ua_ioctl(int fd, unsigned long req, void *arg)
+{
+    for (;;) {
+        const s64 rc = sys_ioctl(fd, req, arg);
+        if (rc != 0 || req != USBDEVFS_REAPURBNDELAY) return (long)rc;
+        struct usbdevfs_urb **u = (struct usbdevfs_urb **)arg;
+        if (!*u || !spec_urb_reaped(*u)) return 0;
+        *u = NULL;
+    }
+}
+
+/* Until a transfer has finished, 5 ms at most: the reader looks at its own time limit in between. A handle whose
+ * device is gone makes ppoll return at once, so then it sleeps. This thread is FIFO 45 and must never spin. */
+static void ua_wait(ub_u32 us)
+{
+    struct pollfd pfd = { g_ua_fd, POLLOUT, 0 };
+    struct timespec ts = { 0, 5000000 };
+    const s64 pr = sc6(SYS_ppoll, (u64)&pfd, 1u, (u64)&ts, 0u, 8u, 0u);
+    if (pr == 0 || pr == -4 || (pr > 0 && (pfd.revents & POLLOUT) && !(pfd.revents & (POLLERR | POLLHUP)))) return;
+    ts.tv_sec = 0;
+    ts.tv_nsec = (s64)us * 1000;
+    (void)sc6(SYS_nanosleep, (u64)&ts, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* The rest of an epoch after a refused transfer: the reads of the synchronous path, and its limit of empty ones. */
+static long ua_bulk(int fd, ub_u32 ep, void *buf, ub_u32 len, ub_u32 timeout_ms)
+{
+    const s64 n = bulk_xfer(fd, ep, buf, len > 16384u ? 16384u : len, timeout_ms);
+    if (n == -71 || n == -32) g_ua_halt = 1;
+    g_ua_empty = n == 0 ? g_ua_empty + 1u : 0u;
+    return g_ua_empty > 16u ? -5 : (long)n;
+}
+
+static const struct usb_async_io g_ua_io = { ua_ioctl, now_us, ua_wait, ua_bulk };
+
+struct ua_epoch { int fd; u32 left; const struct odji_req *next; };
+
+static int ua_push(void *ctx, const ub_u8 *data, ub_u32 len)
+{
+    struct ua_epoch *e = (struct ua_epoch *)ctx;
+    if (len > e->left) return -1;
+    e->left -= len;
+    if (e->next && e->left <= 16384u) {   /* as on the synchronous path: before the last 16 KiB */
+        spec_submit(e->fd, e->next);
+        e->next = NULL;
+    }
+    bb_stream_push(data, len);
+    return 0;
+}
+
+static int ua_read_stream(int fd, u32 total, u32 timeout_ms, const struct odji_req *next)
+{
+    const int pipe = g_pipe_epoch && next;
+    struct ua_epoch e = { fd, total, pipe ? next : NULL };
+    g_ua_fd = fd;
+    g_ua_empty = 0u;
+    g_ua_halt = 0;
+    const int rc = usb_async_stream(fd, &g_usb_async_cfg, total, timeout_ms, &g_ua_io, ua_push, &e, &g_usb_async_stats);
+    if (rc == 0) return 0;
+    STREAM_FAIL(18u, rc);
+    g_stream_err_got = total - e.left;
+    /* As on the synchronous path. A stalled endpoint stays so when the handle is closed: the reads after it would fail. */
+    if ((rc == -71 || rc == -32 || g_ua_halt) && !usb_async_poisoned()) {
+        u32 ep = EP_IN;
+        g_usb_halt_clears++;
+        (void)sys_ioctl(fd, USBDEVFS_CLEAR_HALT, &ep);
+    }
+    __atomic_store_n(&g_usb_async_off, 1, __ATOMIC_RELAXED);
+    if (pipe) pipe_epoch_fallback();
+    err_str("s2_sdr_daemon: --usb-async failed -> synchronous USB reads until the receiver is started again\n");
+    return -1;
+}
+
 static int bulk_read_stream_to_ring(int fd, u32 total, u32 timeout_ms, const struct odji_req *next)
 {
     g_stream_err_total = total;
+    if (usb_async_poisoned()) { STREAM_FAIL(18u, -16); g_stream_err_got = 0u; return -1; }
+    if (!g_usb_2k_framing && n3_ua_use(&g_usb_async_cfg, g_usb_async_off, total)) return ua_read_stream(fd, total, timeout_ms, next);
     u32 got = 0u;
     if (total >= 32768u && (total & 2047u) == 0u) {
         if (!g_usb_2k_framing) {
@@ -5451,8 +5570,13 @@ int c_main(int argc, char **argv)
     int scan_all = 0;
     int resumed = 0;   /* --resume: the launcher started us again in a running session */
     const char *ppm_out = NULL;
+    const char *ua_why = NULL;
+    usb_async_config_init(&g_usb_async_cfg);
+    int ua_left = n3_ua_options(argc, argv, &g_usb_async_cfg, &ua_why);
+    if (ua_left < 0) { err_str(ua_why); return 2; }
 
     for (int i = 1; i < argc; i++) {
+        if (n3_ua_skip(argv, &i)) { ua_left--; continue; }
         if (streq(argv[i], "--scan-once")) {
             mode_scan_once = 1;
             if (i + 1 < argc && streq(argv[i + 1], "all")) { scan_all = 1; i++; }
@@ -5470,11 +5594,21 @@ int c_main(int argc, char **argv)
             out_str("AnalG3N v" ANALG3N_VERSION "\n");
             return 0;
         } else if (streq(argv[i], "--help") || streq(argv[i], "-h")) {
-            out_str("Usage: s2_sdr_daemon [--daemon | --resume | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n");
+            out_str("Usage: s2_sdr_daemon [--daemon | --resume | --scan-once [common|all]] [--aspect 4:3|16:9] [--invert 0|1] [--ppm file] [--version]\n"
+                    "       [--usb-async [--usb-async-chunk 1024..65536] [--usb-async-depth 1..32]]  (experimental)\n");
             return 0;
         }
     }
+    if (ua_left) { err_str("ERROR: the option before --usb-async is missing its value\n"); return 2; }
     out_str("[sdr] AnalG3N v" ANALG3N_VERSION " s2_sdr_daemon\n");
+    if (g_usb_async_cfg.enabled) {
+        char ab[96], *ap = ab;
+        ap = buf_str(ap, "[sdr] --usb-async: chunk="); ap = buf_u64(ap, g_usb_async_cfg.chunk);
+        ap = buf_str(ap, " depth=");                   ap = buf_u64(ap, g_usb_async_cfg.depth);
+        ap = buf_str(ap, " (experimental)\n");
+        *ap = 0;
+        out_str(ab);
+    }
     /* L2 epoch pipelining: on unless the opt-out file exists (analog.cmd set-pipe-epoch can change it later). */
     n3_iq_demod_init(&g_iq_dem);   /* FM_FLG_IQ_OUT: builds the 64x64 atan2 table once (~4 KiB) */
     g_pipe_epoch = path_exists(PATH_NO_PIPE_EPOCH) ? 0 : 1;

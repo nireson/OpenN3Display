@@ -19,6 +19,52 @@
         "l1c2_mute_lock_check": { "addr": "0x73029d94", "expected": "09122217" },
         "l1c2_zero_seize_check": { "addr": "0x73052e1c", "expected": "f0084620" },
         "cp_idle_check": { "addr": "0x70003bc4", "expected": "f7fdb000" }
+      },
+      "firmware_profiles": {
+        "01.00.0900": { "build": "29024", "status": "supported", "live_verified": true },
+        "01.00.1000": {
+          "build": "32056",
+          "status": "experimental",
+          "live_verified": false,
+          "ap_hook_target": "TARGET_N3_1000",
+          "omc_slot": "0x8a0",
+          "memory_signatures": {
+            "omc_check": { "addr": "0x89c", "expected": "00022d91" },
+            "l1c_band4_check": { "addr": "0x71047430", "expected": "0a8009eb" }
+          },
+          "l1c_band4_patches": [
+            ["0x71047424", "0x00000000"], ["0x71047430", "0x0adf08ec"],
+            ["0x71047434", "0x00537924"], ["0x7104743c", "0x00000000"],
+            ["0x7104979c", "0x00000888"], ["0x710497a0", "0x000008ec"],
+            ["0x710497b0", "0x01f40000"], ["0x710497b4", "0x02270000"]
+          ],
+          "radio_images": {
+            "ap.img": { "size": 317344, "md5": "9c06b4b14ab9c16457282adfa83f15cf" },
+            "l1c.img": { "size": 647072, "md5": "ceb95f5db98fdb40628295b1e0ab5659" }
+          }
+        },
+        "01.00.1100": { "build": "35808", "status": "unmapped", "live_verified": false },
+        "01.00.1300": {
+          "build": "38448",
+          "status": "experimental",
+          "live_verified": false,
+          "ap_hook_target": "TARGET_N3_1000",
+          "omc_slot": "0x8a0",
+          "memory_signatures": {
+            "omc_check": { "addr": "0x89c", "expected": "00022d91" },
+            "l1c_band4_check": { "addr": "0x71047430", "expected": "0a8009eb" }
+          },
+          "l1c_band4_patches": [
+            ["0x71047424", "0x00000000"], ["0x71047430", "0x0adf08ec"],
+            ["0x71047434", "0x00537924"], ["0x7104743c", "0x00000000"],
+            ["0x7104979c", "0x00000888"], ["0x710497a0", "0x000008ec"],
+            ["0x710497b0", "0x01f40000"], ["0x710497b4", "0x02270000"]
+          ],
+          "radio_images": {
+            "ap.img": { "size": 317344, "md5": "fd48d1548bf3c4db636fd6114f100e86" },
+            "l1c.img": { "size": 647072, "md5": "1d3c9e2b2aaa2ddb7c53164fa2484ab8" }
+          }
+        }
       }
     }
   }

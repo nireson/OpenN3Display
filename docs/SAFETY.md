@@ -15,14 +15,30 @@ The rules below apply to everything that does write to `/vendor`: the optional *
 3. **Never load the OMX mod at boot.** `/vendor/mod_pc_display_exp.so` is a flat file that sits dormant until explicitly launched on demand via `run_pcd_exp.sh`.
 4. **Never leave `/vendor` mounted `rw`**, and never disconnect USB or power during a `/vendor` write.
 5. **Verify backups and battery (`>= 40%` or charging)** before any `/vendor` write.
-6. **Never run `setenforce 0`** or relabel `/vendor` or `/data` directories.
+6. **Never write persistent SELinux changes** or relabel `/vendor` directories. Default paths keep SELinux **Enforcing**; only the opt-in command `openn3display selinux` switches SELinux in RAM (cleared on `disable` or reboot).
 
 ---
 
+### Opt-in RAM-only SELinux switch (`openn3display selinux`)
+
+Default PC streaming, Analog, **Settings > Analog**, and Persistent Root all run with SELinux **Enforcing** and never call this feature. `openn3display selinux <status|enable|disable>` is an opt-in developer/bench command for `e3t_zv300` on `01.00.0900` (build `29024`) only (`[OFFLINE]` in OpenN3Display; live checklist in [AGENT_KT.md](AGENT_KT.md) §7.2 item 29):
+
+- **Zero partition writes:** It reads `/vendor/etc/selinux/precompiled_sepolicy`, validates the v30 binary policy to exact EOF in Python, adds only the three `su` rules for `setenforce` and `selinuxfs`, stages the result temporarily in `/data/local/tmp/odji/selinux_stage` (`0700` dir, `0600` files, LF-only `.rc` with a one-time hex nonce, SHA-256 verified), loads it into kernel RAM via `init` (`ctl.loadrc`), and deletes the staged files in `finally`.
+- **Clean way back:** `openn3display selinux disable` switches back to Enforcing first (`setenforce 1`, confirming the mode changed so `su` cannot lock itself out while still Permissive) and then reloads the stock `/vendor` policy into RAM. A normal reboot always restores both stock Enforcing and the stock policy.
+
 ### LCD timing
 
-**Nothing changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
+**Nothing that is on by default changes the LCD's timing**, neither through the display driver nor through its registers: it runs as DJI set it, at 60 or 59.94 Hz. Analog only pushes pictures to `VIDEO0` and reads when its VSYNCs come. Do not write the timing or the pixel clock:
 an unreleased build did, and about 1 change in 100 left the panel's link failing, which hangs the goggles after some three minutes ([ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md#removed-the-lcd-in-step-with-the-camera)).
+
+**One experiment is the exception: `--pll-follow` of the PC receiver** (or the file `/data/local/tmp/odji/exp_pll_follow`). It is off, the app never asks for it, and it **has never run on goggles** `[OFFLINE]`. Do not switch it on before the checks of [AGENT_KT.md](AGENT_KT.md) §7.2 item 27 and the owner's word.
+
+- It doesn't touch the timing that broke the link. It writes one register, the fraction of the pixel clock's PLL (`0xf5e4412c`), by at most 100 ppm in steps of at most 4 ppm per 50 ms.
+- It writes nothing unless the goggles are `e3t_zv300` with `01.00.09.00` and three PLL registers hold exactly the known values.
+- The original value comes back when the PC goes away or pauses, and when the receiver ends, also by a crash or any other signal that can be caught.
+- It is written back only over a value of ours. If one of the three registers was changed by somebody else, for example by DJI's own display code, nothing is written over that, and following stays off.
+- **What it can't do:** after a `SIGKILL` that no `SIGTERM` came before, or a kernel crash, the last value stays, at most 100 ppm off, until the goggles restart. So does a library in the receiver that calls `_exit()`. A receiver that is only stopped (`SIGSTOP`) keeps its trim until it goes on. The next start then refuses, because the register is not the known one. The same goes for a register that stores something else than what was written: one step of about 4 ppm stays.
+- **What we don't know:** which other clocks hang on that PLL. The eMMC's and the DSU's may.
 
 ### Head tracking
 
@@ -62,7 +78,7 @@ Expected output: `1` and `running`. If the PC link drops, the receiver brings th
 - **Persistent Root (privileged opt-in):** Writes self-rearming `/cache/upgrade_test/persist.sh` + trigger files (`UP_INFO_BLK_UP_TEST_SAVED_CMD`, `upgrade_info`) verified specifically for **DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)** — **zero `/vendor` or `/system` writes and zero `devmem`**.
 
 **Safety & Verification:**
-1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
+1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility (the build number `29024` decides; the version text can be out of date) and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
 2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or click **Check again** on the **Device** page) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
 3. **Uninstall:** the app removes Persistent Root together with Analog (**Uninstall** on the **Device** page). To remove only Persistent Root, run:
 ```powershell

@@ -405,6 +405,14 @@ static void test_bounds_and_files(void)
     CHECK(lk_fw_version("V01.00.0900-user", fw) && !strcmp(fw, "01.00.0900"));
     CHECK(lk_fw_version("01.00.10.00", fw) && strcmp(fw, "01.00.0900"));
     CHECK(!lk_fw_version("", fw) && !lk_fw_version("1.0.9", fw));
+
+    CHECK(lk_build_ok("") && lk_build_ok("29024") && !strcmp(lk_build_name("29024"), "01.00.0900"));
+    CHECK(!lk_build_ok("32056") && !strcmp(lk_build_name("32056"), "01.00.1000"));
+    CHECK(!lk_build_ok("35808") && !strcmp(lk_build_name("35808"), "01.00.1100"));
+    CHECK(!lk_build_ok("38448") && !strcmp(lk_build_name("38448"), "01.00.1300"));
+    static const char *const other[] = { "2902", "290240", "29024 ", " 29024", "029024", "29024x", "0", "user" };
+    for (unsigned i = 0; i < sizeof(other) / sizeof(other[0]); i++)
+        CHECK(!lk_build_ok(other[i]) && !strcmp(lk_build_name(other[i]), "unknown"));
 }
 
 static void test_parsers(void)

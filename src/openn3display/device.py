@@ -20,6 +20,13 @@ from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_adb, bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
+from .selinux_policy import (
+    PolicyFormatError,
+    SEPOLICY_MAX_BYTES,
+    SEPOLICY_MIN_BYTES,
+    extend_sepolicy,
+    validate_sepolicy,
+)
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 # The PC's address on the goggles' USB (RNDIS) network, and how its adapter is recognised:
@@ -416,6 +423,60 @@ def stop_bundled_adb_server(
     return True
 
 
+# DJI's service takes one length byte: "foo;" and the command, in bytes. Older versions of the helper did not check it
+# and sent a cut-off command.
+DJI_COMMAND_MAX = 254
+
+
+def _dji_command_problem(command: str) -> str:
+    """Why DJI's service cannot run this command, or ''."""
+    try:
+        size = len(f"foo;{command}".encode())
+    except UnicodeEncodeError:
+        return "The command for the goggles contains text that cannot be sent."
+    if not command.strip() or "\0" in command:
+        return "The command for the goggles is empty or contains a zero byte."
+    if size > DJI_COMMAND_MAX:
+        return f"The command for the goggles is too long ({size} bytes, at most {DJI_COMMAND_MAX})."
+    return ""
+
+
+def _usb_choice_problem(product_prefix: object, bus: object, address: object) -> str:
+    """Why these cannot name a USB device, or ''. A wrong value must not turn into "any device"."""
+    if product_prefix is not None and not (isinstance(product_prefix, str) and product_prefix):
+        return "product_prefix must be the start of a USB product name."
+    for name, value in (("bus", bus), ("address", address)):
+        if value is not None and not (type(value) is int and 0 <= value <= 255):
+            return f"{name} must be a number from 0 to 255."
+    return ""
+
+
+class _NoSingleUsbDevice(LookupError):
+    """Not exactly one USB device matches the caller's choice."""
+
+
+def _choose_usb_device(devices, product_prefix: str | None, bus: int | None, address: int | None) -> list:
+    """The entries of the one device that matches. Windows can list a device once for each interface."""
+    chosen = []
+    for d in devices:
+        if (bus is not None and d.bus != bus) or (address is not None and d.address != address):
+            continue
+        if product_prefix is not None:
+            try:
+                product = d.product
+            except Exception:  # noqa: BLE001 - no driver or no string: not known to be the one
+                continue
+            if not isinstance(product, str) or not product.startswith(product_prefix):
+                continue
+        chosen.append(d)
+    count = len({id(d) if None in (d.bus, d.address) else (d.bus, d.address) for d in chosen})
+    if count != 1:
+        wanted = ", ".join(f"{k}={v!r}" for k, v in (("product", product_prefix), ("bus", bus), ("address", address)) if v is not None)
+        raise _NoSingleUsbDevice(f"{count} DJI devices on USB match {wanted}; nothing was sent." if count
+                                 else f"No DJI device on USB matches {wanted}.")
+    return chosen
+
+
 class DeviceController:
     """Manages ADB commands, RNDIS health, safe UI start/stop sequencing, and launcher execution."""
 
@@ -601,9 +662,26 @@ class DeviceController:
                     st.battery_percent = int(m.group(1))
         return st
 
-    def run_in_dji_services(self, command: str, timeout: float = 45.0) -> tuple[int, str]:
-        """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper."""
+    def run_in_dji_services(
+        self,
+        command: str,
+        timeout: float = 45.0,
+        *,
+        product_prefix: str | None = None,
+        bus: int | None = None,
+        address: int | None = None,
+    ) -> tuple[int, str]:
+        """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper.
+
+        Goggles, air units and remotes can share one USB ID. With ``product_prefix`` (the start of the USB product
+        name), ``bus`` or ``address`` the command goes to the one device that matches all of them; without exactly one
+        match nothing is sent and the code is 4. Without them the helper takes the first device, as before.
+        Code 2: the command or the choice cannot be sent like this, and adb was left alone.
+        """
         global _LAST_ADB_RESTART_AT
+        why = _dji_command_problem(command) or _usb_choice_problem(product_prefix, bus, address)
+        if why:
+            return 2, why
         opendji_root = find_opendji_root(self.cfg.opendji_root)
         tools_root = Path(opendji_root) / "tools" / "root"
         if not package_check.complete(opendji_root):
@@ -626,11 +704,23 @@ class DeviceController:
 
             backend = libusb_package.get_libusb1_backend()
             orig_find = usb.core.find
-            usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
+
+            def find(*a, **kw):
+                # The helper looks for its device without a way to name one, so the choice is made here.
+                kw["backend"] = kw.get("backend") or backend
+                if product_prefix is None and bus is None and address is None:
+                    return orig_find(*a, **kw)
+                every = kw.pop("find_all", False)
+                chosen = _choose_usb_device(orig_find(*a, find_all=True, **kw) or (), product_prefix, bus, address)
+                return iter(chosen) if every else chosen[0]
+
+            usb.core.find = find
 
             self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
+            except _NoSingleUsbDevice as exc:  # today's helper returns 4 for it by itself
+                rc, err = 4, str(exc)
             finally:
                 usb.core.find = orig_find
                 self.adb("start-server", timeout=20.0)
@@ -1622,3 +1712,282 @@ class DeviceController:
             return False, f"Could not confirm that Persistent Root is gone: {detail}"
         self._log("Persistent Root is removed.")
         return True, "Persistent Root is removed. It no longer runs at the next start."
+
+    def query_selinux_mode(self) -> tuple[bool, str, str]:
+        """Inspect the runtime SELinux state over root ADB without altering device state.
+
+        Returns ``(ok, mode, detail)`` where ``mode`` is one of:
+        - ``"Permissive"``: extended RAM policy active and enforcing is off
+        - ``"Enforcing (extended)"``: extended RAM policy loaded and enforcing is on
+        - ``"Enforcing"``: stock policy active (``su`` is denied read access on ``selinuxfs``)
+        - ``"unknown"``: ``ok`` is ``False`` (ADB failure, non-root shell, or missing ``selinuxfs``)
+        """
+        probe = (
+            'if [ "$(id -u)" != "0" ]; then echo NOT_ROOT; '
+            'elif [ ! -f /sys/fs/selinux/enforce ] || [ -L /sys/fs/selinux/enforce ] || '
+            '[ ! -f /sys/fs/selinux/load ] || [ -L /sys/fs/selinux/load ]; then echo NO_SELINUXFS; '
+            'elif V=$(cat /sys/fs/selinux/enforce 2>&1); then printf "VAL:%s\\n" "$V"; '
+            'else printf "ERR:%s\\n" "$V"; fi'
+        )
+        try:
+            r = self.shell(probe, timeout=8.0)
+        except Exception as exc:
+            return False, "unknown", f"ADB query failed: {exc}"
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or f"exit code {r.returncode}").strip()
+            return False, "unknown", f"ADB query failed: {detail}"
+        out = (r.stdout or "").strip()
+        if out == "VAL:0":
+            return True, "Permissive", "SELinux is Permissive (RAM policy active; resets on reboot)."
+        if out == "VAL:1":
+            return True, "Enforcing (extended)", "SELinux is Enforcing (extended RAM policy loaded)."
+        if out.startswith("ERR:") and "permission denied" in out.lower():
+            return True, "Enforcing", "SELinux is Enforcing (stock policy; su read denied)."
+        if out == "NOT_ROOT":
+            return False, "unknown", "ADB shell is not root (uid != 0). Run 'openn3display enable-adb' first."
+        if out == "NO_SELINUXFS":
+            return False, "unknown", "SELinux control files (/sys/fs/selinux/enforce or load) are missing."
+        if out.startswith("ERR:"):
+            return False, "unknown", f"Failed reading /sys/fs/selinux/enforce: {out[4:].strip()}"
+        return False, "unknown", f"Unexpected SELinux probe output: {out!r}"
+
+    def _pull_stock_sepolicy(self) -> tuple[bool, bytes, str]:
+        """Read and verify `/vendor/etc/selinux/precompiled_sepolicy` without modifying the device."""
+        stock_path = "/vendor/etc/selinux/precompiled_sepolicy"
+        stat_cmd = (
+            f"if [ ! -f {stock_path} ] || [ -L {stock_path} ]; then echo BAD_FILE; "
+            f"else SZ=$(wc -c < {stock_path}) && H=$(sha256sum {stock_path}) && "
+            'printf "OK:%s:%s\\n" "$SZ" "$H"; fi'
+        )
+        r = self.shell(stat_cmd, timeout=10.0)
+        if r.returncode != 0:
+            return False, b"", f"Failed reading {stock_path} metadata: {(r.stderr or r.stdout).strip()}"
+        line = (r.stdout or "").strip()
+        if line == "BAD_FILE" or not line.startswith("OK:"):
+            return False, b"", f"{stock_path} is missing or is a symbolic link."
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            return False, b"", f"Unexpected metadata response for {stock_path}: {line!r}"
+        try:
+            expected_size = int(parts[1].strip())
+        except ValueError:
+            return False, b"", f"Invalid byte size reported for {stock_path}: {parts[1]!r}"
+        if not (SEPOLICY_MIN_BYTES <= expected_size <= SEPOLICY_MAX_BYTES):
+            return False, b"", (
+                f"{stock_path} size {expected_size} B is outside allowed range "
+                f"({SEPOLICY_MIN_BYTES}..{SEPOLICY_MAX_BYTES} B)."
+            )
+        digest_tokens = parts[2].strip().split()
+        expected_sha = digest_tokens[0].lower() if digest_tokens else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            return False, b"", f"Invalid SHA-256 reported for {stock_path}: {parts[2]!r}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_file = Path(tmp) / "stock_sepolicy"
+            rp = self.adb("pull", stock_path, str(local_file), timeout=20.0)
+            if rp.returncode != 0 or not local_file.is_file():
+                return False, b"", f"adb pull {stock_path} failed: {(rp.stderr or rp.stdout).strip()}"
+            raw = local_file.read_bytes()
+        if len(raw) != expected_size:
+            return False, b"", f"Pulled {stock_path} length {len(raw)} B does not match {expected_size} B."
+        got_sha = hashlib.sha256(raw).hexdigest()
+        if got_sha != expected_sha:
+            return False, b"", f"Pulled {stock_path} SHA-256 mismatch ({got_sha} != {expected_sha})."
+        return True, raw, ""
+
+    def _load_ram_sepolicy(self, policy_bytes: bytes, *, expect_extended: bool, timeout: float = 5.0) -> tuple[bool, str]:
+        """Stage a verified policy image in RAM/scratch and load it through `init` (`ctl.loadrc`)."""
+        import secrets
+
+        stage_dir = f"{DEVICE_SCRATCH}/selinux_stage"
+        trigger_prop = "debug.odji.sepolicy"
+        nonce = secrets.token_hex(8)
+        rc_bytes = f"on property:{trigger_prop}={nonce}\n    copy {stage_dir}/policy /sys/fs/selinux/load\n".encode("ascii")
+        pol_sha = hashlib.sha256(policy_bytes).hexdigest()
+        rc_sha = hashlib.sha256(rc_bytes).hexdigest()
+
+        try:
+            prep_cmd = (
+                "if [ -L /data/local/tmp ] || [ -L /data/local/tmp/odji ]; then echo SYMLINK; exit 1; fi; "
+                f"mkdir -p {DEVICE_SCRATCH} && [ -d {DEVICE_SCRATCH} ] && [ ! -L {DEVICE_SCRATCH} ] && "
+                f"[ -w {DEVICE_SCRATCH} ] && [ -x {DEVICE_SCRATCH} ]"
+            )
+            r_prep = self.shell(prep_cmd, timeout=10.0)
+            if r_prep.returncode != 0:
+                if "SYMLINK" in (r_prep.stdout or ""):
+                    return False, f"Refusing SELinux staging: /data/local/tmp or {DEVICE_SCRATCH} is a symlink."
+                return False, (
+                    f"Cannot write {DEVICE_SCRATCH} over root ADB ({(r_prep.stderr or r_prep.stdout or 'Permission denied').strip()}). "
+                    "Connect once in the app to unlock /data/local/tmp first."
+                )
+            ctx_r = self.shell(f"ls -Zd /data/local/tmp {DEVICE_SCRATCH} 2>/dev/null || true", timeout=5.0)
+            if ":shell_data_file:" in (ctx_r.stdout or ""):
+                return False, (
+                    f"Refusing SELinux staging: {DEVICE_SCRATCH} has label shell_data_file, which init cannot read. "
+                    "Connect once in the app to relabel /data/local/tmp/odji to system_data_file first."
+                )
+
+            mk_cmd = (
+                f"if [ -L /data/local/tmp ] || [ -L {DEVICE_SCRATCH} ]; then exit 2; fi; "
+                f"rm -rf {stage_dir} && umask 077 && mkdir {stage_dir} && chmod 700 {stage_dir} && "
+                f"[ -d {stage_dir} ] && [ ! -L {stage_dir} ]"
+            )
+            r_mk = self.shell(mk_cmd, timeout=10.0)
+            if r_mk.returncode != 0:
+                return False, f"Failed creating isolated staging folder {stage_dir}: {(r_mk.stderr or r_mk.stdout).strip()}"
+
+            with tempfile.TemporaryDirectory() as tmp:
+                local_pol = Path(tmp) / "policy"
+                local_rc = Path(tmp) / "policy.rc"
+                local_pol.write_bytes(policy_bytes)
+                local_rc.write_bytes(rc_bytes)
+                for src, dst_name in ((local_pol, "policy"), (local_rc, "policy.rc")):
+                    rp = self.adb("push", str(src), f"{stage_dir}/{dst_name}", timeout=20.0)
+                    if rp.returncode != 0:
+                        return False, f"adb push {dst_name} failed: {(rp.stderr or rp.stdout).strip()}"
+
+            verify_cmd = (
+                f"[ ! -L /data/local/tmp ] && [ ! -L {DEVICE_SCRATCH} ] && "
+                f"[ -d {stage_dir} ] && [ ! -L {stage_dir} ] && "
+                f"[ -f {stage_dir}/policy ] && [ ! -L {stage_dir}/policy ] && "
+                f"[ -f {stage_dir}/policy.rc ] && [ ! -L {stage_dir}/policy.rc ] && "
+                f"chown -h 0:0 {stage_dir} {stage_dir}/policy {stage_dir}/policy.rc && "
+                f"chmod 700 {stage_dir} && chmod 600 {stage_dir}/policy {stage_dir}/policy.rc && "
+                f"HP=$(sha256sum {stage_dir}/policy) && HR=$(sha256sum {stage_dir}/policy.rc) && "
+                'printf "SHA:%s|%s\\n" "$HP" "$HR"'
+            )
+            rv = self.shell(verify_cmd, timeout=10.0)
+            if rv.returncode != 0 or not (rv.stdout or "").strip().startswith("SHA:"):
+                return False, f"Device staging verification failed: {(rv.stderr or rv.stdout).strip()}"
+            halves = (rv.stdout or "").strip()[4:].split("|", 1)
+            got_pol = halves[0].strip().split()[0].lower() if halves and halves[0].strip() else ""
+            got_rc = halves[1].strip().split()[0].lower() if len(halves) == 2 and halves[1].strip() else ""
+            if got_pol != pol_sha or got_rc != rc_sha:
+                return False, "Staged SELinux policy or init script SHA-256 mismatch on device."
+
+            r_reset = self.shell(f"setprop {trigger_prop} 0 && setprop ctl.loadrc {stage_dir}/policy.rc", timeout=10.0)
+            if r_reset.returncode != 0:
+                return False, f"Failed requesting init ctl.loadrc: {(r_reset.stderr or r_reset.stdout).strip()}"
+            time.sleep(0.25)
+            r_trig = self.shell(f"setprop {trigger_prop} {nonce}", timeout=10.0)
+            if r_trig.returncode != 0:
+                return False, f"Failed triggering SELinux policy load: {(r_trig.stderr or r_trig.stdout).strip()}"
+
+            deadline = time.monotonic() + max(0.5, timeout)
+            last_mode = "unknown"
+            while True:
+                ok_m, mode, _detail = self.query_selinux_mode()
+                if ok_m:
+                    last_mode = mode
+                    if expect_extended and mode in ("Enforcing (extended)", "Permissive"):
+                        return True, ""
+                    if not expect_extended and mode == "Enforcing":
+                        return True, ""
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+            target_desc = "extended" if expect_extended else "stock"
+            return False, f"Timed out waiting for init to load {target_desc} SELinux policy (mode stayed {last_mode!r})."
+        finally:
+            self._cleanup_selinux_stage()
+
+    def _cleanup_selinux_stage(self) -> None:
+        try:
+            self.shell(
+                f"setprop debug.odji.sepolicy 0 >/dev/null 2>&1 || true; rm -rf {DEVICE_SCRATCH}/selinux_stage",
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+
+    def enable_runtime_permissive(self) -> tuple[bool, str]:
+        """Opt-in RAM-only switch to SELinux Permissive on verified N3 `01.00.0900` (resets on reboot)."""
+        with _DJI_SERVICES_LOCK:
+            compat = check_device_compatibility(self, allow_unknown_firmware=False)
+            if not compat.ok:
+                return False, compat.reason
+            ok_m, mode, detail = self.query_selinux_mode()
+            if not ok_m:
+                return False, detail
+            try:
+                if mode == "Permissive":
+                    return True, detail
+
+                stock_bytes: bytes | None = None
+                if mode == "Enforcing":
+                    ok_p, pulled, err_p = self._pull_stock_sepolicy()
+                    if not ok_p:
+                        return False, err_p
+                    try:
+                        extended_bytes = extend_sepolicy(pulled)
+                    except (PolicyFormatError, TypeError) as exc:
+                        return False, f"Refusing SELinux load: invalid stock policy ({exc})."
+                    stock_bytes = pulled
+                    ok_l, err_l = self._load_ram_sepolicy(extended_bytes, expect_extended=True)
+                    if not ok_l:
+                        return False, err_l
+
+                r_set = self.shell("setenforce 0", timeout=8.0)
+                ok_after, mode_after, detail_after = self.query_selinux_mode()
+                if r_set.returncode != 0 or not ok_after or mode_after != "Permissive":
+                    if stock_bytes is not None:
+                        try:
+                            self._load_ram_sepolicy(stock_bytes, expect_extended=False)
+                        except Exception:
+                            pass
+                    why = (r_set.stderr or r_set.stdout or detail_after).strip()
+                    return False, f"setenforce 0 did not switch SELinux to Permissive ({why})."
+                self._log("SELinux switched to Permissive in RAM (resets to Enforcing on reboot).")
+                return True, detail_after
+            finally:
+                self._cleanup_selinux_stage()
+
+    def disable_runtime_permissive(self) -> tuple[bool, str]:
+        """Restore SELinux Enforcing and reload the stock `/vendor` policy in RAM."""
+        with _DJI_SERVICES_LOCK:
+            compat = check_device_compatibility(self, allow_unknown_firmware=False)
+            if not compat.ok:
+                return False, compat.reason
+            ok_m, mode, detail = self.query_selinux_mode()
+            if not ok_m:
+                return False, detail
+            try:
+                if mode == "Enforcing":
+                    return True, detail
+
+                if mode == "Permissive":
+                    r_set = self.shell("setenforce 1", timeout=8.0)
+                    ok_enf, mode_enf, detail_enf = self.query_selinux_mode()
+                    if r_set.returncode != 0 or not ok_enf or mode_enf not in ("Enforcing (extended)", "Enforcing"):
+                        why = (r_set.stderr or r_set.stdout or detail_enf).strip()
+                        return False, f"Refusing to unload extended policy while still Permissive ({why})."
+                    if mode_enf == "Enforcing":
+                        return True, detail_enf
+
+                ok_p, stock_bytes, err_p = self._pull_stock_sepolicy()
+                if not ok_p:
+                    return False, (
+                        f"SELinux is Enforcing, but reading stock policy failed ({err_p}); "
+                        "reboot goggles to restore the stock policy."
+                    )
+                try:
+                    validate_sepolicy(stock_bytes)
+                except (PolicyFormatError, TypeError) as exc:
+                    return False, (
+                        f"SELinux is Enforcing, but stock policy failed validation ({exc}); "
+                        "reboot goggles to restore the stock policy."
+                    )
+
+                ok_l, err_l = self._load_ram_sepolicy(stock_bytes, expect_extended=False)
+                if not ok_l:
+                    return False, (
+                        f"SELinux is Enforcing, but reloading stock policy did not complete ({err_l}); "
+                        "reboot goggles to restore the stock policy."
+                    )
+                ok_final, mode_final, detail_final = self.query_selinux_mode()
+                if not ok_final or mode_final != "Enforcing":
+                    return False, "SELinux is Enforcing, but the stock policy did not replace the extended one; reboot to restore."
+                self._log("SELinux restored to stock Enforcing in RAM.")
+                return True, detail_final
+            finally:
+                self._cleanup_selinux_stage()
