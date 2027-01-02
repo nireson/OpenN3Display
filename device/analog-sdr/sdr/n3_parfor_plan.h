@@ -19,8 +19,12 @@
 
 #include <stdint.h>
 
-#define N3_DEC_CPUS_DEFAULT 0x7u   /* Cores 0-2: the decode thread and both helpers (Core 3: n3_analog_disp) */
-#define N3_DEC_CPUS_CORES12 0x6u   /* Cores 1-2 only, opt-in exp_dec_cores12: off Core 0 (USB3 FIFO 45, I/Q FIFO 38) */
+/* Cores 1-2: the decode thread and one helper, off Core 0 (USB3 FIFO 45, I/Q FIFO 38, the xhci interrupt). On Cores
+ * 0-2 the decode threads also ran on Core 0, and its real-time load reached 903 of the kernel's 950 ms a second with a
+ * strong picture; in flight it reached 950 and DJI's kernel sent the receiver signal 37 (issue 81). On Cores 1-2:
+ * Core 0 at most 751 ms, Cores 1-2 685, dec_us 9.9 ms against 10.0 (QUAD4R, 10 MHz, bench, ANALOG_RESEARCH §57). */
+#define N3_DEC_CPUS_DEFAULT  0x6u
+#define N3_DEC_CPUS_CORES012 0x7u   /* Cores 0-2 and three threads, as until v0.7.1: the file dec_cores012, for comparisons */
 #define N3_PARFOR_MIN_ROWS  24     /* fewer rows: the caller alone; 24 rows = 8 a slice on three threads */
 #define N3_PARFOR_BATCH      4     /* at least six batches per shared job, no extra wakeups */
 
