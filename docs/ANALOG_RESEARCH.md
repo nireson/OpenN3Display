@@ -2551,15 +2551,15 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 |---|---|---|
 | `IQ_SPSC_CHUNK` 32 KiB → 8 KiB | on | — |
 | FM discriminator step 5: no carried dependency for tiles without a blanked sample (`n3_iq_lut_hold`) | on (output byte-identical) | — |
-| `parfor_dispatch`: three threads from 24 rows on (was 45) | on (output byte-identical) | — |
-| Decode thread and parfor helpers on Cores 1-2 (`0x6u`), parfor in two | off | `exp_dec_cores12` |
+| `parfor_dispatch`: three threads from 24 rows on (was 45); since §57 two, on the two cores of the default mask | on (output byte-identical) | — |
+| Decode thread and parfor helpers on Cores 1-2 (`0x6u`), parfor in two | off then, **the default since §57** | then `exp_dec_cores12`, which does nothing now; `dec_cores012` is the way back to `0x7u` |
 | 8 decoder strips per field | off | `exp_strips8` |
 | Pre-staging split over three cores | off | `exp_prestage_par` |
 
 ### 40.1 QUAD4R I/Q path: Core 0 contention, the hand-over chunk and the LUT step
 
 - **Who runs on Core 0.** Since `08cd30d`, `iq_demod_main` runs on Core 0 (`set_cpu_affinity(0x1u)`, `SCHED_FIFO 38`), under the USB3 reader (`SCHED_FIFO 45`). §39.2 and the AGENT_KT §3 table said Cores 1-2. That was the first version; the Core 0 placement was live-verified on 2026-12-21 (AGENT_KT §7.2 item 3). The decode thread and both parfor helpers (`SCHED_FIFO 30`) have mask `7u`, Cores 0-2, so in QUAD4R the slice that lands on Core 0 can be preempted by the I/Q thread, and the parfor barrier waits for it.
-- **Why the decode mask stays `7u` by default.** §11.5 measured three FIFO decode threads pinned to Cores 1-2 (`6u`): `dec_us` went from 7.5 to **45.5 ms**. Three threads at one FIFO priority on two cores do not time-slice, so the third slice waits for a whole slice. The cost per field is then 2/3 of the work instead of 1/3 (or 1/2 with a two-way split). Pinning to `6u` with a three-way split would repeat that. So `0x6u` is now the opt-in `exp_dec_cores12`. With it, `n3_parfor_helpers()` sees two cores and wakes one helper: the split is two-way and the second helper never runs. A two-way split on Cores 1-2 beats a three-way split on Cores 0-2 only when the I/Q thread takes more than about a third of Core 0 while the decoder runs. That is a bench question, and the flag answers it without a rebuild.
+- **Why the decode mask stayed `7u` by default here (replaced by §57: the default is `6u` now, and the file `exp_dec_cores12` is gone).** §11.5 measured three FIFO decode threads pinned to Cores 1-2 (`6u`): `dec_us` went from 7.5 to **45.5 ms**. Three threads at one FIFO priority on two cores do not time-slice, so the third slice waits for a whole slice. The cost per field is then 2/3 of the work instead of 1/3 (or 1/2 with a two-way split). Pinning to `6u` with a three-way split would repeat that. So `0x6u` is now the opt-in `exp_dec_cores12`. With it, `n3_parfor_helpers()` sees two cores and wakes one helper: the split is two-way and the second helper never runs. A two-way split on Cores 1-2 beats a three-way split on Cores 0-2 only when the I/Q thread takes more than about a third of Core 0 while the decoder runs. That is a bench question, and the flag answers it without a rebuild.
 - **`IQ_SPSC_CHUNK` 32 KiB → 8 KiB.** This is the most I/Q the I/Q thread takes from `g_iq_ring` per stage call. At 30.72 MB/s (QUAD 10 MHz) 32 KiB is **1.07 ms** of samples and 8 KiB is **0.27 ms**. FM bytes reach `g_bb_ring`, and with them the decoder's `rows_ready`, in smaller steps. Each Core 0 burst of the I/Q thread that can preempt a decode slice is also about 4 times shorter. The ring stays 1 MiB (34 ms). 8 KiB is 16 whole demod tiles of 256 two-byte samples and divides the ring, so tile alignment is unchanged. The cost is about 4 times more stage calls (one atomic store and one loop turn each). `test_iq_thread.py` runs the chunked hand-over verbatim and gets the synchronous stage's bytes for any USB split.
 - **FM discriminator, step 5 (`sdr/n3_iq_demod.h`).** The LUT and blank-hold loop carried `pang` from sample to sample: a table load, then a `csel` on it, then the next sample. On the in-order A55 that is a load-use chain of about 6 cycles a sample. A NEON gather from the 4 KiB `lut64` is not possible (`tbl` reaches 64 bytes). Step 4 now also ORs the 8-lane index vectors (`vorrq_u16`, then `vmaxvq_u16` on the blank bit; the scalar tail ORs too). A tile without a blanked sample takes `n3_iq_lut_hold()`'s fast path: plain lookups, four independent loads per turn, and the last output becomes `pang`. A tile with a blank keeps the serial loop. That covers every tile with the blanker off, and every tile of a clean carrier. Result [offline]: the scalar and emulated-NEON builds of `test_n3_iq_pipeline.c` both give digest **`bf25f7a9`**, the same as v0.6.3 before the change, now pinned in `test_iq_mrc.py`. The new case 5b checks the kernel against the serial reference over 2,000 tiles, lengths 0-256, blanks sparse, in runs and at both ends: **0 mismatches**, 576 fast and 1,424 blanked tiles. The ARM64 daemon has 3 `umaxv` instructions (1 before).
 
@@ -3975,3 +3975,34 @@ timeout -s KILL 6 taskset 1 chrt -f 1 sh -c 'trap ":" 37; while :; do :; done'
 - **No result yet:** signal 37 in normal unforced flight, 5-minute runs, repeated receiver restarts up to the limit of 3, and PAL. The full list with pass marks is [AGENT_KT.md](AGENT_KT.md) §7.2 items 19 and 20.
 
 ---
+
+## 57. Why Core 0 reached the real-time limit, and the decode threads off it (issue 81, 2026-12-29)
+
+v0.7.1 lets the receiver live through signal 37 (§56.6). This section is about why the signal came: one core had too much real-time work.
+
+- **What happened.** In a flight on v0.7.0 the goggles showed "no signal" and a black screen while the drone still sent. The receiver's log stopped with no error. The kernel log (`/blackbox/system/kmsg.log`) showed `sched: RT throttling activated` for `odji_s2_sdr_dae`, then `rt_throttle send signal:37 to task:odji_s2_sdr_dae ... to dump user stack!`.
+- **Why Core 0.** The kernel lets the real-time threads of one core use 950 ms of each second, counted together. Core 0 runs the USB3 reader (FIFO 45), the I/Q thread (FIFO 38) and the xhci interrupt thread (FIFO 50). The decode thread and its two helpers (FIFO 30) had mask `7u` (Cores 0-2), so they also ran on Core 0 part of the time. The budget in `sdr/n3_rt_budget.h` never fired (`rtdrop=0`), because it limits each thread on its own, not each core.
+
+Bench, one N3, QUAD4R, 10 MHz, NTSC, R8. Each core's real-time time from `/proc/sched_debug` (`rt_rq[N].rt_time`) about once a second, and each thread's run time from `/proc/<pid>/task/<tid>/schedstat` over 35 to 60 s:
+
+| | Core 0 peak | Cores 1-2 peak | Core 3 peak | `dec_us` | fps, `late` |
+|---|---|---|---|---|---|
+| Decode mask `7u`, strong picture (-20 dB) | 903 ms/s | 694 | 733 | 10.0 ms | 60, 0 |
+| Decode mask `7u`, drone off | 759 | 521 | 679 | 9.2 ms | 60, 0 |
+| Decode mask `6u` (parfor in two), strong picture | 751 | 685 | 699 | 9.9 ms | 60, 0 |
+
+With a strong picture on `7u`: I/Q 46 % and the USB reader 15 % (both on Core 0 only), decode 60 %, the helpers 59 % and 27 % (Cores 0-2), the renderer 63 % (Core 3). On `6u`: decode 68 %, one helper 62 %, the second helper idle; 130 % in all against 145 %. Without a picture the helpers mostly wait, so a locked picture is the heavy case. In the flight the picture weakened and `dec_us` rose to 11.3 ms, which added the last 50 ms on Core 0.
+
+**Change.** The decode threads run on Cores 1-2 by default (`N3_DEC_CPUS_DEFAULT 0x6u`), and parfor splits in two. §11.5 still holds: three threads on two cores are slow, and `n3_parfor_helpers()` never wakes the second helper on a two-core mask. The file `dec_cores012` brings back mask `7u` for comparisons. The old opt-in file `exp_dec_cores12` no longer does anything.
+
+- `[OFFLINE]` `tests/test_parfor_plan.py`: the default mask leaves out Cores 0 and 3, and the opt-in file is read before the threads start.
+- `[LIVE]` The bench table above, on a v0.7.0-based build with the same mask change.
+- `[LIVE]` One session without the cable on the same build (2026-12-29, R1, QUAD4R, 315 s): 60 fps throughout, `late=1` twice, `rtd=0,0,0,0`. It ended when the goggles were switched off.
+- **Not yet tested:** this change on top of v0.7.1 on goggles; a long flight; DUAL and 20 MHz with mask `6u`; a weak picture on the bench.
+
+**Checked against our own logs before the merge (2027-01-01, `[OFFLINE]`).** 9,401 different `[perf]` lines of the runs of December 2026, all on mask `7u`, one N3:
+
+- **Core 0 is not lighter at 20 MHz.** The I/Q thread takes a median of 47 % there, the same as with QUAD at 10 MHz. In the second of issue 81 (20 MHz QUAD) Core 0 had 151 ms of USB, 448 of I/Q, 89 of the xhci interrupt, and 262 of decoding. Without the decoding that is 688 ms.
+- **A weak picture needs more decoding.** The three decode threads together: median 136 % of a core with 20 MHz QUAD, 150 % in the weak-signal runs, at most 172 % (DUAL 173 %) as an average over about 2 s. In the second of issue 81 they took 188 %.
+- **So Cores 1-2 have little room in that worst case.** 188 % of decoding and 14 % of other real-time work make 91 to 101 % for each of the two cores, depending on whether two threads need 11 % less than three, as on the bench above. What changes is who pays: the limit of the decode thread itself (`n3_rt_budget.h`, 75 %) comes first and costs pictures, while Core 0 goes on reading the radio.
+- `[MODEL]` A scheduler model fitted to the bench table above, 40 s at the highest load of our logs (173 %): 10 of 2,400 fields lost with the bench's saving, 116 without it (57 fps). Without the saving an ordinary weak picture also loses some (about 58 fps). Only goggles can tell which it is: AGENT_KT §7.2 item 5.

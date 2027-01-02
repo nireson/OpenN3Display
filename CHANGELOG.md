@@ -23,6 +23,9 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - A Persistent Root that had switched itself off left its script and logs in `/cache/upgrade_test`. They go too. A start command for another program's script stays; before, Uninstall could delete it.
   - Some files were only removed if something else of the app was found as well. Everything Uninstall removes from `/data` is now also looked for.
   - The messages no longer say "100% stock": the app doesn't look for other mods.
+- **Changed: the processor core that reads the radio no longer decodes pictures too** (#85 by nireson). In issue 81 that core reached the system's limit for real-time work, and the receiver ended in flight.
+  - On the bench (Quad, 10 MHz, strong picture) its peak load fell from 903 to 751 ms a second, of 950 allowed, at the same 60 pictures a second. `[LIVE]`, on a build based on v0.7.0
+  - Not yet tried on goggles: 20 MHz, Dual, and a weak picture. The file `dec_cores012` brings the old layout back for comparisons.
 - **Fixed: two waits on the goggles never saw what they waited for.** The goggles' `grep` finds nothing when it gets two `-e` patterns, seen on an N3 on 2026-12-30; both commands now use one `-E` pattern. `[OFFLINE]`
   - Stopping a recording from the PC while the recorder still started didn't wait for it.
   - When the goggles refused to open `/vendor` for the menu install, the app waited until its time was up and then named a timeout, not the reason.

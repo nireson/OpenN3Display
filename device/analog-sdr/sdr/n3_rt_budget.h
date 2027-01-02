@@ -18,7 +18,8 @@
  * load can sit above 65 % for over a second, so it drains at 75 % with a smaller 120 ms bucket instead:
  * 750 + 120 + one check interval is still under 900 ms of real-time CPU in any one second.
  *
- * The decode thread gets the same numbers. It does its third of the rows, everything between the parallel stages and
+ * The decode thread gets the same numbers. It does its share of the rows (a third on Cores 0-2, half on the default
+ * Cores 1-2 since ANALOG_RESEARCH §57), everything between the parallel stages and
  * the deinterlacer: about 11 ms a field, or 66 % at 59.94 fields/s (worked out from the time between drops in the
  * [perf] logs of 2026-12-23, not measured directly). At 65 % its bucket filled slowly in every mode, and in normal
  * scheduling it still needed about 63 %, so the bucket took 5 to 10 s to empty: the slow stretches of DUAL. */
